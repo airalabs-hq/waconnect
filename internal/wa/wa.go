@@ -399,10 +399,14 @@ func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string)
 	}
 	var waMsg *waE2E.Message
 	if rt := strings.TrimSpace(replyToID); rt != "" {
+		var orig *db.Message
+		if m.db != nil {
+			orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
+		}
 		waMsg = &waE2E.Message{
 			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 				Text:        proto.String(text),
-				ContextInfo: &waE2E.ContextInfo{StanzaID: proto.String(rt)},
+				ContextInfo: buildReplyContextInfo(target, cli.Store.ID.ToNonAD(), rt, orig),
 			},
 		}
 	} else {
@@ -443,12 +447,68 @@ func (m *Manager) SendReaction(ctx context.Context, chatJID, targetMsgID, emoji 
 	if err != nil {
 		return "", err
 	}
-	msg := cli.BuildReaction(target, cli.Store.ID.ToNonAD(), targetMsgID, emoji)
+	var orig *db.Message
+	if m.db != nil {
+		orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), targetMsgID)
+	}
+	sender := resolveReactionSender(target, cli.Store.ID.ToNonAD(), orig)
+	msg := cli.BuildReaction(target, sender, targetMsgID, emoji)
 	resp, err := cli.SendMessage(ctx, target, msg)
 	if err != nil {
 		return "", fmt.Errorf("whatsapp reaction failed: %w", err)
 	}
 	return resp.ID, nil
+}
+
+// resolveReactionSender determines the target message's original sender JID for
+// whatsmeow's BuildReaction/BuildMessageKey contract: own JID sets FromMe=true,
+// while another sender's JID sets FromMe=false (and Participant in groups).
+func resolveReactionSender(chat, ownJID types.JID, orig *db.Message) types.JID {
+	if orig != nil {
+		if orig.FromMe {
+			return ownJID.ToNonAD()
+		}
+		if s := strings.TrimSpace(orig.SenderJID); s != "" {
+			if parsed, err := types.ParseJID(s); err == nil && !parsed.IsEmpty() {
+				return parsed.ToNonAD()
+			}
+		}
+		if chat.Server == types.DefaultUserServer || chat.Server == types.HiddenUserServer {
+			return chat.ToNonAD()
+		}
+	}
+	// If the message isn't in local SQLite, default to the DM peer (or own JID for groups).
+	if chat.Server == types.DefaultUserServer || chat.Server == types.HiddenUserServer {
+		return chat.ToNonAD()
+	}
+	return ownJID.ToNonAD()
+}
+
+// buildReplyContextInfo populates ContextInfo with Participant (required for
+// group quote-replies) and QuotedMessage preview when the original message is known.
+func buildReplyContextInfo(chat, ownJID types.JID, replyToID string, orig *db.Message) *waE2E.ContextInfo {
+	ci := &waE2E.ContextInfo{StanzaID: proto.String(replyToID)}
+	if orig == nil {
+		return ci
+	}
+	var participant string
+	switch {
+	case orig.FromMe:
+		if !ownJID.IsEmpty() {
+			participant = ownJID.ToNonAD().String()
+		}
+	case strings.TrimSpace(orig.SenderJID) != "":
+		participant = strings.TrimSpace(orig.SenderJID)
+	case chat.Server == types.DefaultUserServer || chat.Server == types.HiddenUserServer:
+		participant = chat.ToNonAD().String()
+	}
+	if participant != "" {
+		ci.Participant = proto.String(participant)
+	}
+	if quoted := firstNonEmpty(orig.Body, orig.MediaCaption, orig.MediaFilename); quoted != "" {
+		ci.QuotedMessage = &waE2E.Message{Conversation: proto.String(quoted)}
+	}
+	return ci
 }
 
 func (m *Manager) Close() {
