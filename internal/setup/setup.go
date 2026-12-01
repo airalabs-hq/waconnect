@@ -116,7 +116,7 @@ func LoadOrCreateTokens(dataDir string) (mcp.Tokens, error) {
 	}
 	t := mcp.Tokens{Full: randToken("wac"), ReadOnly: randToken("wac_ro")}
 	b, _ := json.MarshalIndent(t, "", "  ")
-	if err := os.WriteFile(p, append(b, '\n'), 0o600); err != nil {
+	if err := atomicWriteFile(p, append(b, '\n'), 0o600); err != nil {
 		return mcp.Tokens{}, err
 	}
 	return t, nil
@@ -130,7 +130,19 @@ func randToken(prefix string) string {
 
 func WriteDaemonMeta(dataDir string, m DaemonMeta) error {
 	b, _ := json.MarshalIndent(m, "", "  ")
-	return os.WriteFile(filepath.Join(dataDir, "daemon.json"), append(b, '\n'), 0o600)
+	return atomicWriteFile(filepath.Join(dataDir, "daemon.json"), append(b, '\n'), 0o600)
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	tmp := fmt.Sprintf("%s.wac.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func ReadDaemonMeta(dataDir string) (*DaemonMeta, error) {
@@ -544,7 +556,7 @@ func upsertCodexTOML(path, exePath, token string) error {
 			if endIdx < len(existing) && existing[endIdx] == '\n' {
 				endIdx++
 			}
-			return os.WriteFile(path, []byte(existing[:start]+block+existing[endIdx:]), 0o600)
+			return atomicWriteFile(path, []byte(existing[:start]+block+existing[endIdx:]), 0o600)
 		}
 	}
 	if existing != "" && !strings.HasSuffix(existing, "\n") {
@@ -553,7 +565,7 @@ func upsertCodexTOML(path, exePath, token string) error {
 	if existing != "" {
 		existing += "\n"
 	}
-	return os.WriteFile(path, []byte(existing+block), 0o600)
+	return atomicWriteFile(path, []byte(existing+block), 0o600)
 }
 
 func fileExists(p string) bool {
