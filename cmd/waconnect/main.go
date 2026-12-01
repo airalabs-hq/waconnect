@@ -293,9 +293,20 @@ func cmdStdio(args []string) error {
 		return cfg.MCPURL(), nil
 	}
 
+	refreshToken := func() string {
+		t, err := setup.LoadOrCreateTokens(resolvedDir)
+		if err != nil {
+			return ""
+		}
+		if strings.HasPrefix(tok, "wac_ro_") {
+			return t.ReadOnly
+		}
+		return t.Full
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	return mcp.RunStdioProxy(ctx, resolveEp, ensureDaemon, tok, os.Stdin, os.Stdout)
+	return mcp.RunStdioProxy(ctx, resolveEp, ensureDaemon, refreshToken, tok, os.Stdin, os.Stdout)
 }
 
 func cmdStatus(args []string) error {
@@ -316,13 +327,10 @@ func cmdStatus(args []string) error {
 	}
 	deadline := time.Now().Add(*waitDur)
 	for {
-		res, err := mcp.CallTool(context.Background(), cfg.MCPURL(), tokens.Full, "wa_brief", map[string]any{
-			"hours": 24, "only_direct": true, "messages_per_chat": 0, "limit": 1,
-		})
+		txt, err := mcp.ReadResource(context.Background(), cfg.MCPURL(), tokens.Full, "whatsapp://status")
 		if err != nil {
 			return fmt.Errorf("daemon not reachable at %s (run `waconnect connect` first): %w", cfg.MCPURL(), err)
 		}
-		txt := extractText(res)
 		var out map[string]any
 		_ = json.Unmarshal([]byte(txt), &out)
 		paired, _ := out["paired"].(bool)
