@@ -42,6 +42,8 @@ func main() {
 		err = cmdStatus(args)
 	case "export":
 		err = cmdExport(args)
+	case "firewall":
+		err = cmdFirewall(args)
 	case "stdio":
 		err = cmdStdio(args)
 	case "serve":
@@ -71,6 +73,7 @@ Usage:
   waconnect pair [flags]      Print terminal QR code or generate an 8-digit phone pairing code
   waconnect status [flags]    Check WhatsApp & sync status via whatsapp://status (--wait 120s)
   waconnect export [flags]    Export a chat or full archive to md, json, jsonl, csv, or txt
+  waconnect firewall <cmd>    Manage privacy firewall (list, block <chat>, unblock <chat>)
   waconnect stdio [flags]     Self-healing stdio-to-HTTP MCP proxy shim
   waconnect serve [flags]     Run the background MCP + WhatsApp daemon in foreground
   waconnect stop              Stop the background daemon
@@ -479,6 +482,114 @@ func cmdExport(args []string) error {
 	}
 	fmt.Printf("Exported %d messages (%d chats, %d bytes) as %s -> %s\n", res.MessageCount, res.ChatCount, res.Bytes, res.Format, res.Path)
 	return nil
+}
+
+func cmdFirewall(args []string) error {
+	fs := flag.NewFlagSet("firewall", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
+	_ = fs.Parse(args)
+
+	rest := fs.Args()
+	action := "list"
+	var target string
+	if len(rest) >= 1 {
+		action = strings.ToLower(strings.TrimSpace(rest[0]))
+	}
+	if len(rest) >= 2 {
+		target = strings.TrimSpace(strings.Join(rest[1:], " "))
+	}
+
+	cfg, err := setup.LoadConfig(*dir, "")
+	if err != nil {
+		return err
+	}
+	database, err := db.Open(cfg.AppDBPath())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = database.Close() }()
+
+	ctx := context.Background()
+	switch action {
+	case "list":
+	case "block":
+		if target == "" {
+			return fmt.Errorf("usage: waconnect firewall block <chat>")
+		}
+		exact, cands := database.ResolveChat(target)
+		if exact == nil && len(cands) > 0 {
+			var b strings.Builder
+			fmt.Fprintf(&b, "ambiguous chat %q — specify exact JID or full name:", target)
+			for _, c := range cands {
+				fmt.Fprintf(&b, "\n  - %s (%s)", c.Name, c.JID)
+			}
+			return errors.New(b.String())
+		}
+		if exact == nil {
+			return fmt.Errorf("no chat matched %q", target)
+		}
+		if err := database.SetChatBlocked(ctx, exact.JID, true); err != nil {
+			return err
+		}
+		fmt.Printf("Blocked %s (%s)\n", exact.Name, exact.JID)
+	case "unblock":
+		if target == "" {
+			return fmt.Errorf("usage: waconnect firewall unblock <chat>")
+		}
+		var resolvedJID string
+		if strings.Contains(target, "@") {
+			resolvedJID = database.ResolveLID(target)
+		} else {
+			blockedList, err := database.BlockedChats(ctx)
+			if err != nil {
+				return err
+			}
+			tLow := strings.ToLower(target)
+			tDigits := stripDigits(target)
+			for _, b := range blockedList {
+				if strings.EqualFold(b.JID, target) || strings.EqualFold(b.Name, target) ||
+					strings.Contains(strings.ToLower(b.JID), tLow) ||
+					strings.Contains(strings.ToLower(b.Name), tLow) ||
+					(tDigits != "" && (strings.Contains(b.Phone, tDigits) || strings.Contains(b.JID, tDigits))) {
+					resolvedJID = b.JID
+					break
+				}
+			}
+			if resolvedJID == "" {
+				return fmt.Errorf("no blocked chat matched %q (run `waconnect firewall list` to see blocked chats)", target)
+			}
+		}
+		if err := database.SetChatBlocked(ctx, resolvedJID, false); err != nil {
+			return err
+		}
+		fmt.Printf("Unblocked %s\n", resolvedJID)
+	default:
+		return fmt.Errorf("unknown firewall action %q (expected list, block, or unblock)", action)
+	}
+
+	blocked, err := database.BlockedChats(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Blocked chats (%d):\n", len(blocked))
+	for _, ch := range blocked {
+		if ch.Name != "" && ch.Name != ch.JID {
+			fmt.Printf("  - %s (%s)\n", ch.Name, ch.JID)
+		} else {
+			fmt.Printf("  - %s\n", ch.JID)
+		}
+	}
+	return nil
+}
+
+func stripDigits(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func extractText(res *sdkmcp.CallToolResult) string {
