@@ -27,11 +27,9 @@
 <br />
 
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/hero-light.svg" />
-    <img src=".github/assets/hero-dark.svg" alt="waconnect AI agent session, sub-millisecond benchmarks, and multi-agent local hub" width="100%" />
-  </picture>
+  <img src=".github/assets/demo.gif" alt="waconnect product walkthrough: 1-second install, inline QR pairing in chat, zero-hop WhatsApp brief and media download, OTP redaction, and safe human-confirmed send" width="100%" />
+  <br />
+  <sub><b>1 · Connect in 1s</b> &nbsp;→&nbsp; <b>2 · Inline QR in chat</b> &nbsp;→&nbsp; <b>3 · Zero-hop brief, media &amp; OTP scrub</b> &nbsp;→&nbsp; <b>4 · Safe human-confirmed send</b></sub>
 </div>
 
 <br />
@@ -174,11 +172,11 @@ Most WhatsApp MCP servers force an agent to chain **3–5 sequential tool calls*
 
 | Operation | Latency | Wire / Memory | Why It's Fast |
 | :--- | :---: | :---: | :--- |
-| `tools/list` (all 8 tools) | **`0.13 ms`** | **`4,397 B`** (~1,100 tok) | Explicit minimal JSON schemas, zero `outputSchema` bloat |
-| `ResolveChat` (fuzzy / typo) | **`161 ns`** | **`152 B` · 2 allocs** | Pre-built O(1) in-memory directory + Levenshtein index |
-| `wa_brief` (full HTTP RPC) | **`0.40 ms`** | **`1,613 B`** (~403 tok) | Pre-prepared zero-join SQLite statements, zero `structuredContent` duplication |
-| `wa_chat` (thread read) | **`0.55 ms`** | **`2,733 B`** | Indexed thread scan + single-lock O(1) contact & group sender resolution |
-| `wa_search` (FTS5 + context) | **`2.32 ms`** | **`1,704 B`** | `porter unicode61` FTS5 across text, captions & filenames + prefix fallback |
+| `tools/list` (all 8 tools) | **`0.25 ms`** | **`4,397 B`** (~1,100 tok) | Explicit minimal JSON schemas, zero `outputSchema` bloat |
+| `ResolveChat` (fuzzy / typo) | **`82.9 ns`** | **`152 B` · 2 allocs** | Pre-built O(1) in-memory directory + Levenshtein index |
+| `wa_brief` (full HTTP RPC) | **`0.37 ms`** | **`1,613 B`** (~403 tok) | Pre-prepared zero-join SQLite statements, zero `structuredContent` duplication |
+| `wa_chat` (thread read) | **`0.51 ms`** | **`2,733 B`** | Indexed thread scan + single-lock O(1) contact & group sender resolution |
+| `wa_search` (FTS5 + context) | **`2.34 ms`** | **`1,704 B`** | `porter unicode61` FTS5 across text, captions & filenames + prefix fallback |
 
 Additional agent-ergonomics guardrails built in:
 - **Smart 1-turn read disambiguation** — Read tools immediately return the top match plus an `Also matched:` hint instead of forcing a retry; write tools (`wa_send`, `wa_manage`, `wa_firewall`) strictly refuse ambiguity.
