@@ -107,7 +107,11 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 
 	var ctxInfo *waE2E.ContextInfo
 	if rt := strings.TrimSpace(replyToID); rt != "" {
-		ctxInfo = &waE2E.ContextInfo{StanzaID: proto.String(rt)}
+		var orig *db.Message
+		if m.db != nil {
+			orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
+		}
+		ctxInfo = buildReplyContextInfo(target, cli.Store.ID.ToNonAD(), rt, orig)
 	}
 	fileName := filepath.Base(fp)
 	var waMsg *waE2E.Message
@@ -278,8 +282,16 @@ func (m *Manager) RevokeMessage(ctx context.Context, chatJID, msgID string) (str
 	return resp.ID, nil
 }
 
-// DownloadMedia decrypts and downloads an attachment from WhatsApp CDN into destDir.
+// DownloadMedia decrypts and downloads an attachment from WhatsApp CDN into destDir,
+// reusing cached files on disk and writing atomically via a temporary file.
 func (m *Manager) DownloadMedia(ctx context.Context, msg db.Message, destDir string) (string, []byte, error) {
+	outPath := mediaFilePath(destDir, msg.ChatJID, msg.ID, msg.MediaFilename, msg.MediaMime, msg.MsgType)
+	if info, err := os.Stat(outPath); err == nil && !info.IsDir() && info.Size() > 0 {
+		if cached, err := os.ReadFile(outPath); err == nil {
+			return outPath, cached, nil
+		}
+	}
+
 	cli, err := m.connectedClient()
 	if err != nil {
 		return "", nil, err
@@ -303,12 +315,15 @@ func (m *Manager) DownloadMedia(ctx context.Context, msg db.Message, destDir str
 	if err != nil {
 		return "", nil, fmt.Errorf("whatsapp media download failed: %w", err)
 	}
-	if err := os.MkdirAll(destDir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		return "", nil, err
 	}
-	name := safeDownloadName(msg.MediaFilename, msg.ID, msg.MediaMime, msg.MsgType)
-	outPath := filepath.Join(destDir, name)
-	if err := os.WriteFile(outPath, data, 0o600); err != nil {
+	tmpPath := outPath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		return "", nil, err
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return "", nil, err
 	}
 	return outPath, data, nil
@@ -629,6 +644,32 @@ func parseFlexibleDuration(s string) (time.Duration, error) {
 	return d, nil
 }
 
+func mediaFilePath(destDir, chatJID, msgID, filename, mimeType, msgType string) string {
+	chatDir := safePathToken(chatJID, "chat")
+	idTok := safePathToken(msgID, "msg")
+	name := safeDownloadName(filename, idTok, mimeType, msgType)
+	if strings.TrimSpace(filename) != "" && !strings.HasPrefix(name, idTok+"_") {
+		name = idTok + "_" + name
+	}
+	return filepath.Join(destDir, chatDir, name)
+}
+
+func safePathToken(raw, fallback string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	clean := strings.Trim(b.String(), "._")
+	if clean == "" {
+		return fallback
+	}
+	return clean
+}
+
 func safeDownloadName(filename, msgID, mimeType, msgType string) string {
 	base := filepath.Base(strings.TrimSpace(filename))
 	if base == "" || base == "." || base == "/" {
@@ -650,7 +691,7 @@ func safeDownloadName(filename, msgID, mimeType, msgType string) string {
 				ext = ".bin"
 			}
 		}
-		base = msgType + "_" + msgID + ext
+		base = safePathToken(msgType, "media") + "_" + safePathToken(msgID, "msg") + ext
 	}
 	// Strip unsafe path chars.
 	var b strings.Builder
@@ -663,7 +704,7 @@ func safeDownloadName(filename, msgID, mimeType, msgType string) string {
 	}
 	clean := strings.TrimLeft(b.String(), ".")
 	if clean == "" {
-		clean = "media_" + msgID
+		clean = "media_" + safePathToken(msgID, "msg")
 	}
 	return clean
 }
