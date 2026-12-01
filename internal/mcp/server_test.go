@@ -44,6 +44,18 @@ func (m *mockWA) SendReaction(_ context.Context, chatJID, targetMsgID, emoji str
 	return "mock_react_1", nil
 }
 
+func (m *mockWA) DownloadMedia(_ context.Context, chatJID, msgID string) (wa.DownloadResult, error) {
+	return wa.DownloadResult{
+		FilePath: "/tmp/waconnect_mock/" + msgID + ".pdf",
+		MimeType: "application/pdf",
+		Filename: msgID + ".pdf",
+		MsgType:  "document",
+		Caption:  "Invoice OTP 994411",
+		Bytes:    1234,
+		Cached:   false,
+	}, nil
+}
+
 func (m *mockWA) Status() wa.StatusSnapshot {
 	m.mu.Lock()
 	paired := m.paired
@@ -152,14 +164,14 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	ts, _, mwa, tokens := setupTestServer(t, false)
 	ctx := context.Background()
 
-	// 1. Scoped tool counts: read_only=3, full=6.
+	// 1. Scoped tool counts: read_only=4, full=7.
 	roTools, err := mcp.ListTools(ctx, ts.URL+"/mcp", tokens.ReadOnly)
-	if err != nil || len(roTools) != 3 {
-		t.Fatalf("expected 3 tools for read_only, got %d (err=%v): %v", len(roTools), err, roTools)
+	if err != nil || len(roTools) != 4 {
+		t.Fatalf("expected 4 tools for read_only, got %d (err=%v): %v", len(roTools), err, roTools)
 	}
 	fullTools, err := mcp.ListTools(ctx, ts.URL+"/mcp", tokens.Full)
-	if err != nil || len(fullTools) != 6 {
-		t.Fatalf("expected 6 tools for full, got %d (err=%v): %v", len(fullTools), err, fullTools)
+	if err != nil || len(fullTools) != 7 {
+		t.Fatalf("expected 7 tools for full, got %d (err=%v): %v", len(fullTools), err, fullTools)
 	}
 
 	// 2. wa_pair returns inline PNG ImageContent + Unicode QR TextContent.
@@ -233,6 +245,21 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	searchTxt := extractText(searchRes)
 	if !strings.Contains(searchTxt, "context_before") || !strings.Contains(searchTxt, "Checking CI pipeline status") {
 		t.Fatalf("wa_search context missing: %s", searchTxt)
+	}
+
+	// 6b. wa_download resolves chat, scrubs OTP in caption, and respects privacy firewall.
+	dlRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_download", map[string]any{
+		"chat": "Rahul Sharma", "message_id": "m1",
+	})
+	dlTxt := extractText(dlRes)
+	if err != nil || !strings.Contains(dlTxt, "/tmp/waconnect_mock/m1.pdf") || strings.Contains(dlTxt, "994411") || !strings.Contains(dlTxt, "[REDACTED_OTP]") {
+		t.Fatalf("wa_download failed: err=%v body=%s", err, dlTxt)
+	}
+	dlBlocked, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_download", map[string]any{
+		"chat": "911111111111@s.whatsapp.net", "message_id": "m2",
+	})
+	if err == nil && (dlBlocked == nil || !dlBlocked.IsError) {
+		t.Fatalf("expected wa_download on blocked chat to fail, got: %s", extractText(dlBlocked))
 	}
 
 	// 7. wa_send refuses ambiguous "Rahul" and returns candidates without sending.

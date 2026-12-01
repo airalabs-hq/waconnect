@@ -56,6 +56,7 @@ type Message struct {
 	MediaCaption  string `json:"media_caption,omitempty"`
 	MediaMime     string `json:"media_mime,omitempty"`
 	MediaFilename string `json:"media_filename,omitempty"`
+	MediaMeta     string `json:"-"`
 	Transcript    string `json:"transcript,omitempty"`
 	ReplyToID     string `json:"reply_to_id,omitempty"`
 }
@@ -239,6 +240,7 @@ func (d *DB) migrate(ctx context.Context) error {
 			media_caption TEXT NOT NULL DEFAULT '',
 			media_mime TEXT NOT NULL DEFAULT '',
 			media_filename TEXT NOT NULL DEFAULT '',
+			media_meta TEXT NOT NULL DEFAULT '',
 			transcript TEXT NOT NULL DEFAULT '',
 			reply_to_id TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (chat_jid, id)
@@ -294,7 +296,31 @@ func (d *DB) migrate(ctx context.Context) error {
 			return fmt.Errorf("migrate: %w\nSQL: %s", err, s)
 		}
 	}
+	// Idempotent column migration for existing databases created before media_meta was added.
+	if err := d.ensureColumn(ctx, "messages", "media_meta", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (d *DB) ensureColumn(ctx context.Context, table, column, colDef string) error {
+	rows, err := d.w.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == column {
+			return nil
+		}
+	}
+	_, err = d.w.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, colDef))
+	return err
 }
 
 func (d *DB) loadCaches(ctx context.Context) error {
@@ -612,7 +638,7 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 		}
 		nStmt, err := tx.PrepareContext(ctx, `
 			UPDATE chats SET name = ?, updated_at = ?
-			WHERE jid = ? AND (name = '' OR name = jid OR name = phone)
+			WHERE jid = ? AND is_group = 0 AND (name = '' OR name = jid OR name = phone OR name LIKE '%∙∙%' OR ? != '')
 		`)
 		if err != nil {
 			_ = cStmt.Close()
@@ -628,7 +654,7 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 				return err
 			}
 			if disp := c.DisplayName(); disp != "" && disp != c.JID {
-				_, _ = nStmt.ExecContext(ctx, disp, now, c.JID)
+				_, _ = nStmt.ExecContext(ctx, disp, now, c.JID, c.FullName)
 			}
 		}
 		_ = cStmt.Close()
@@ -669,12 +695,13 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 	latestByChat := make(map[string]Message, 32)
 	if len(b.Messages) > 0 {
 		mStmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO messages(chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO messages(chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, media_meta, transcript, reply_to_id)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(chat_jid, id) DO UPDATE SET
-				sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+				sender_name = CASE WHEN excluded.sender_name != '' AND excluded.sender_name NOT LIKE '%@%' THEN excluded.sender_name ELSE messages.sender_name END,
 				body = CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
 				media_caption = CASE WHEN excluded.media_caption != '' THEN excluded.media_caption ELSE messages.media_caption END,
+				media_meta = CASE WHEN excluded.media_meta != '' THEN excluded.media_meta ELSE messages.media_meta END,
 				transcript = CASE WHEN excluded.transcript != '' THEN excluded.transcript ELSE messages.transcript END
 		`)
 		if err != nil {
@@ -699,7 +726,7 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 				continue
 			}
 			if _, err := mStmt.ExecContext(ctx, m.ChatJID, m.ID, m.SenderJID, m.SenderName, boolInt(m.FromMe),
-				m.Timestamp, m.MsgType, m.Body, m.MediaCaption, m.MediaMime, m.MediaFilename, m.Transcript, m.ReplyToID); err != nil {
+				m.Timestamp, m.MsgType, m.Body, m.MediaCaption, m.MediaMime, m.MediaFilename, m.MediaMeta, m.Transcript, m.ReplyToID); err != nil {
 				_ = mStmt.Close()
 				_ = cStmt.Close()
 				return err
@@ -758,7 +785,7 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 			cur.BusinessName = c.BusinessName
 		}
 		d.contactsByJID[c.JID] = cur
-		if ch, ok := d.chatsByJID[c.JID]; ok && (ch.Name == "" || ch.Name == ch.JID || ch.Name == ch.Phone) {
+		if ch, ok := d.chatsByJID[c.JID]; ok && !ch.IsGroup && (ch.Name == "" || ch.Name == ch.JID || ch.Name == ch.Phone || strings.Contains(ch.Name, "∙∙") || cur.FullName != "") {
 			if disp := cur.DisplayName(); disp != "" && disp != cur.JID {
 				ch.Name = disp
 				d.chatsByJID[c.JID] = ch
@@ -850,18 +877,30 @@ func (d *DB) GetChat(ctx context.Context, jid string) (*Chat, error) {
 	return &c, nil
 }
 
+const resolvedSenderSQL = `
+	CASE
+		WHEN m.from_me = 1 THEN 'Me'
+		WHEN COALESCE(ct.full_name, '') != '' THEN ct.full_name
+		WHEN COALESCE(ct.business_name, '') != '' THEN ct.business_name
+		WHEN COALESCE(ct.push_name, '') != '' THEN ct.push_name
+		WHEN m.sender_name != '' AND m.sender_name NOT LIKE '%@%' THEN m.sender_name
+		ELSE m.sender_jid
+	END`
+
 func (d *DB) GetMessage(ctx context.Context, chatJID, msgID string) (*Message, error) {
 	resolved := d.ResolveLID(chatJID)
 	row := d.r.QueryRowContext(ctx, `
-		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
-		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
-		FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, `+resolvedSenderSQL+`, m.from_me, m.timestamp,
+		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.media_meta, m.transcript, m.reply_to_id
+		FROM messages m
+		LEFT JOIN chats c ON c.jid = m.chat_jid
+		LEFT JOIN contacts ct ON ct.jid = m.sender_jid
 		WHERE m.chat_jid = ? AND m.id = ? LIMIT 1
 	`, resolved, msgID)
 	var m Message
 	var fromMe int
 	if err := row.Scan(&m.ChatJID, &m.ChatName, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
-		&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID); err != nil {
+		&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.MediaMeta, &m.Transcript, &m.ReplyToID); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -963,9 +1002,11 @@ func (d *DB) ReadThread(ctx context.Context, chatJID string, limit int, afterTS,
 	resolved := d.ResolveLID(chatJID)
 	args := []any{resolved}
 	query := `
-		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
+		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, ` + resolvedSenderSQL + `, m.from_me, m.timestamp,
 		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
-		FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+		FROM messages m
+		LEFT JOIN chats c ON c.jid = m.chat_jid
+		LEFT JOIN contacts ct ON ct.jid = m.sender_jid
 		WHERE m.chat_jid = ?
 	`
 	if afterTS > 0 {
@@ -1064,10 +1105,11 @@ func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat,
 	}
 
 	mediaRows, err := d.scanMessages(ctx, `
-		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
+		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, `+resolvedSenderSQL+`, m.from_me, m.timestamp,
 		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
 		FROM messages m
 		LEFT JOIN chats c ON c.jid = m.chat_jid
+		LEFT JOIN contacts ct ON ct.jid = m.sender_jid
 		WHERE COALESCE(c.blocked, 0) = 0 AND m.timestamp >= ? AND m.msg_type IN ('voice_note', 'audio', 'document', 'image', 'video')
 		ORDER BY m.timestamp DESC LIMIT 10
 	`, since)
@@ -1110,8 +1152,8 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 	}
 	if sender := strings.TrimSpace(opt.Sender); sender != "" {
 		like := "%" + sender + "%"
-		conds = append(conds, "(m.sender_name LIKE ? OR m.sender_jid LIKE ?)")
-		args = append(args, like, like)
+		conds = append(conds, "(m.sender_name LIKE ? OR m.sender_jid LIKE ? OR COALESCE(ct.full_name, '') LIKE ? OR COALESCE(ct.push_name, '') LIKE ? OR COALESCE(ct.business_name, '') LIKE ?)")
+		args = append(args, like, like, like, like, like)
 	}
 	if mt := strings.ToLower(strings.TrimSpace(opt.MsgType)); mt != "" {
 		if mt == "link" {
@@ -1131,14 +1173,15 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 	}
 
 	sqlStr := fmt.Sprintf(`
-		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
+		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, %s, m.from_me, m.timestamp,
 		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
 		FROM messages m
 		%s
 		LEFT JOIN chats c ON c.jid = m.chat_jid
+		LEFT JOIN contacts ct ON ct.jid = m.sender_jid
 		WHERE %s
 		ORDER BY m.timestamp DESC LIMIT ?
-	`, joinFTS, strings.Join(conds, " AND "))
+	`, resolvedSenderSQL, joinFTS, strings.Join(conds, " AND "))
 	argsWithLim := append(append([]any(nil), args...), opt.Limit)
 
 	msgs, err := d.scanMessages(ctx, sqlStr, argsWithLim...)
@@ -1149,11 +1192,13 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 		likeArgs := append([]any{like, like, like}, args[1:]...)
 		likeArgs = append(likeArgs, opt.Limit)
 		fallbackSQL := fmt.Sprintf(`
-			SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
+			SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, %s, m.from_me, m.timestamp,
 			       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
-			FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+			FROM messages m
+			LEFT JOIN chats c ON c.jid = m.chat_jid
+			LEFT JOIN contacts ct ON ct.jid = m.sender_jid
 			WHERE %s ORDER BY m.timestamp DESC LIMIT ?
-		`, strings.Join(conds, " AND "))
+		`, resolvedSenderSQL, strings.Join(conds, " AND "))
 		msgs, err = d.scanMessages(ctx, fallbackSQL, likeArgs...)
 	}
 	if err != nil {
@@ -1166,9 +1211,11 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 		hit := SearchHit{Message: msgs[i]}
 		if opt.ContextMessages > 0 {
 			before, _ := d.scanMessages(ctx, `
-				SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
+				SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, `+resolvedSenderSQL+`, m.from_me, m.timestamp,
 				       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
-				FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+				FROM messages m
+				LEFT JOIN chats c ON c.jid = m.chat_jid
+				LEFT JOIN contacts ct ON ct.jid = m.sender_jid
 				WHERE m.chat_jid = ? AND (m.timestamp < ? OR (m.timestamp = ? AND m.id < ?))
 				ORDER BY m.timestamp DESC, m.id DESC LIMIT ?
 			`, msgs[i].ChatJID, msgs[i].Timestamp, msgs[i].Timestamp, msgs[i].ID, opt.ContextMessages)
@@ -1179,9 +1226,11 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 				redactMessage(&before[j])
 			}
 			after, _ := d.scanMessages(ctx, `
-				SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
+				SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, `+resolvedSenderSQL+`, m.from_me, m.timestamp,
 				       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
-				FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+				FROM messages m
+				LEFT JOIN chats c ON c.jid = m.chat_jid
+				LEFT JOIN contacts ct ON ct.jid = m.sender_jid
 				WHERE m.chat_jid = ? AND (m.timestamp > ? OR (m.timestamp = ? AND m.id > ?))
 				ORDER BY m.timestamp ASC, m.id ASC LIMIT ?
 			`, msgs[i].ChatJID, msgs[i].Timestamp, msgs[i].Timestamp, msgs[i].ID, opt.ContextMessages)

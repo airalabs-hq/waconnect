@@ -1,9 +1,13 @@
 package wa
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/airalabs-hq/waconnect/internal/db"
 )
@@ -65,5 +69,36 @@ func TestBuildReplyContextInfo(t *testing.T) {
 	}
 	if ci.GetQuotedMessage().GetConversation() != "Ship at 9pm?" {
 		t.Fatalf("unexpected QuotedMessage: %q", ci.GetQuotedMessage().GetConversation())
+	}
+}
+
+func TestExtractMediaMetaAndDownloadable(t *testing.T) {
+	docMsg := &waE2E.Message{
+		DocumentMessage: &waE2E.DocumentMessage{
+			DirectPath:    proto.String("/v/t62.7119-24/12345"),
+			MediaKey:      []byte{1, 2, 3, 4},
+			FileSHA256:    []byte{5, 6, 7, 8},
+			FileEncSHA256: []byte{9, 10, 11, 12},
+			FileLength:    proto.Uint64(4096),
+			Mimetype:      proto.String("application/pdf"),
+			FileName:      proto.String("CNV Ledger Apr-Nov.pdf"),
+			Caption:       proto.String("Monthly tally"),
+		},
+	}
+	msgType, _, caption, mimeType, filename, metaJSON, _, skip := extractContent(docMsg)
+	if skip || msgType != "document" || caption != "Monthly tally" || mimeType != "application/pdf" || filename != "CNV Ledger Apr-Nov.pdf" {
+		t.Fatalf("unexpected extractContent: type=%q cap=%q mime=%q file=%q skip=%v", msgType, caption, mimeType, filename, skip)
+	}
+	var meta mediaMeta
+	if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
+		t.Fatalf("unmarshal mediaMeta: %v", err)
+	}
+	dl, err := buildDownloadable(meta)
+	if err != nil || dl.GetDirectPath() != "/v/t62.7119-24/12345" {
+		t.Fatalf("buildDownloadable failed: dl=%+v err=%v", dl, err)
+	}
+	p := mediaFilePath("/tmp/media", "120363@g.us", "MSG1", filename, mimeType, msgType)
+	if !strings.HasSuffix(p, "MSG1_CNV_Ledger_Apr-Nov.pdf") {
+		t.Fatalf("unexpected mediaFilePath: %s", p)
 	}
 }

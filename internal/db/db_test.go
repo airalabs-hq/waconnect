@@ -101,10 +101,29 @@ func TestResolveChatBriefAndContextSearch(t *testing.T) {
 		t.Fatal("missing m2 hit")
 	}
 
-	// GetMessage fetches a stored message by chat + ID (including via @lid).
-	gotMsg, err := d.GetMessage(ctx, "999999@lid", "s1")
-	if err != nil || gotMsg == nil || gotMsg.SenderJID != "911111111111@s.whatsapp.net" {
-		t.Fatalf("GetMessage via @lid failed: msg=%+v err=%v", gotMsg, err)
+	// GetMessage fetches a stored message by chat + ID (including via @lid) and preserves media_meta.
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Contacts: []db.Contact{{JID: "914444444444@s.whatsapp.net", Phone: "914444444444", FullName: "Chitra Accounts"}},
+		Messages: []db.Message{{
+			ChatJID: "120363000000@g.us", ID: "hist1",
+			SenderJID: "914444444444@s.whatsapp.net", SenderName: "914444444444@s.whatsapp.net",
+			Timestamp: now - 5, MsgType: "document", MediaFilename: "tally.pdf",
+			MediaMeta: `{"direct_path":"/v/t62","media_type":"document"}`,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotMsg, err := d.GetMessage(ctx, "120363000000@g.us", "hist1")
+	if err != nil || gotMsg == nil || gotMsg.SenderName != "Chitra Accounts" || gotMsg.MediaMeta == "" {
+		t.Fatalf("GetMessage contact join / media_meta failed: msg=%+v err=%v", gotMsg, err)
+	}
+	thread, err := d.ReadThread(ctx, "120363000000@g.us", 10, 0, 0)
+	if err != nil || len(thread) != 1 || thread[0].SenderName != "Chitra Accounts" {
+		t.Fatalf("ReadThread contact join failed: %+v err=%v", thread, err)
+	}
+	lidMsg, err := d.GetMessage(ctx, "999999@lid", "s1")
+	if err != nil || lidMsg == nil || lidMsg.SenderJID != "911111111111@s.whatsapp.net" {
+		t.Fatalf("GetMessage via @lid failed: msg=%+v err=%v", lidMsg, err)
 	}
 	if missing, err := d.GetMessage(ctx, "912222222222@s.whatsapp.net", "does_not_exist"); err != nil || missing != nil {
 		t.Fatalf("expected nil for missing message, got msg=%+v err=%v", missing, err)

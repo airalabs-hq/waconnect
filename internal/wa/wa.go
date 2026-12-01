@@ -3,9 +3,12 @@ package wa
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
+	"mime"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -38,10 +41,21 @@ type StatusSnapshot struct {
 	UpdatedAt   int64  `json:"updated_at"`
 }
 
+type DownloadResult struct {
+	FilePath string `json:"file_path"`
+	MimeType string `json:"mime_type,omitempty"`
+	Filename string `json:"filename,omitempty"`
+	MsgType  string `json:"msg_type"`
+	Caption  string `json:"caption,omitempty"`
+	Bytes    int    `json:"bytes"`
+	Cached   bool   `json:"cached"`
+}
+
 // Controller abstracts WhatsApp operations for the MCP server and tests.
 type Controller interface {
 	SendText(ctx context.Context, chatJID, text, replyToID string) (string, error)
 	SendReaction(ctx context.Context, chatJID, targetMsgID, emoji string) (string, error)
+	DownloadMedia(ctx context.Context, chatJID, msgID string) (DownloadResult, error)
 	Status() StatusSnapshot
 	RestartPairing(ctx context.Context) error
 	PairWithPhone(ctx context.Context, phone string) (string, error)
@@ -52,6 +66,7 @@ type Controller interface {
 // Manager owns the single whatsmeow Linked Device lifecycle and batched SQLite sync.
 type Manager struct {
 	sessionDBPath string
+	mediaDir      string
 	db            *db.DB
 	logger        *log.Logger
 
@@ -74,6 +89,7 @@ func NewManager(sessionDBPath string, database *db.DB, logger *log.Logger) *Mana
 	}
 	return &Manager{
 		sessionDBPath: sessionDBPath,
+		mediaDir:      filepath.Join(filepath.Dir(sessionDBPath), "media"),
 		db:            database,
 		logger:        logger,
 		state:         "disconnected",
@@ -442,6 +458,71 @@ func buildReplyContextInfo(chat, ownJID types.JID, replyToID string, orig *db.Me
 	return ci
 }
 
+func (m *Manager) DownloadMedia(ctx context.Context, chatJID, msgID string) (DownloadResult, error) {
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" {
+		return DownloadResult{}, fmt.Errorf("message_id is required")
+	}
+	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	if err != nil {
+		return DownloadResult{}, err
+	}
+	msg, err := m.db.GetMessage(ctx, target.ToNonAD().String(), msgID)
+	if err != nil {
+		return DownloadResult{}, err
+	}
+	if msg == nil {
+		return DownloadResult{}, fmt.Errorf("message %q not found in chat %q", msgID, target.ToNonAD().String())
+	}
+	if strings.TrimSpace(msg.MediaMeta) == "" {
+		return DownloadResult{}, fmt.Errorf("no downloadable media metadata stored for message %q (type=%s; older messages synced before media_meta support require a fresh HistorySync or new message)", msgID, msg.MsgType)
+	}
+	var meta mediaMeta
+	if err := json.Unmarshal([]byte(msg.MediaMeta), &meta); err != nil {
+		return DownloadResult{}, fmt.Errorf("corrupt media metadata: %w", err)
+	}
+	outPath := mediaFilePath(m.mediaDir, target.ToNonAD().String(), msg.ID, msg.MediaFilename, msg.MediaMime, msg.MsgType)
+	if info, err := os.Stat(outPath); err == nil && info.Size() > 0 {
+		return DownloadResult{
+			FilePath: outPath, MimeType: msg.MediaMime, Filename: filepath.Base(outPath),
+			MsgType: msg.MsgType, Caption: msg.MediaCaption, Bytes: int(info.Size()), Cached: true,
+		}, nil
+	}
+
+	m.mu.RLock()
+	cli := m.client
+	m.mu.RUnlock()
+	if cli == nil || cli.Store == nil || cli.Store.ID == nil {
+		return DownloadResult{}, fmt.Errorf("whatsapp is not paired — call wa_pair first")
+	}
+	if !cli.IsConnected() {
+		return DownloadResult{}, fmt.Errorf("whatsapp daemon is disconnected")
+	}
+	dl, err := buildDownloadable(meta)
+	if err != nil {
+		return DownloadResult{}, err
+	}
+	data, err := cli.Download(ctx, dl)
+	if err != nil {
+		return DownloadResult{}, fmt.Errorf("whatsapp media download failed: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
+		return DownloadResult{}, fmt.Errorf("create media dir: %w", err)
+	}
+	tmpPath := outPath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		return DownloadResult{}, fmt.Errorf("write media file: %w", err)
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return DownloadResult{}, fmt.Errorf("save media file: %w", err)
+	}
+	return DownloadResult{
+		FilePath: outPath, MimeType: msg.MediaMime, Filename: filepath.Base(outPath),
+		MsgType: msg.MsgType, Caption: msg.MediaCaption, Bytes: len(data), Cached: false,
+	}, nil
+}
+
 func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -469,6 +550,13 @@ func (m *Manager) handleEvent(rawEvt any) {
 		cli := m.client
 		m.mu.Unlock()
 		go m.syncGroups(cli)
+		go m.syncContacts(cli)
+
+	case *events.AppStateSyncComplete:
+		m.mu.RLock()
+		cli := m.client
+		m.mu.RUnlock()
+		go m.syncContacts(cli)
 
 	case *events.Disconnected:
 		m.mu.Lock()
@@ -539,6 +627,39 @@ func (m *Manager) syncGroups(cli *whatsmeow.Client) {
 		}
 	}
 	_ = m.db.UpsertChats(ctx, chats)
+}
+
+func (m *Manager) syncContacts(cli *whatsmeow.Client) {
+	if cli == nil || cli.Store == nil || cli.Store.Contacts == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	all, err := cli.Store.Contacts.GetAllContacts(ctx)
+	if err != nil || len(all) == 0 {
+		return
+	}
+	contacts := make([]db.Contact, 0, len(all))
+	for jid, info := range all {
+		if jid.IsEmpty() {
+			continue
+		}
+		full := firstNonEmpty(info.FullName, info.FirstName)
+		if full == "" && info.PushName == "" && info.BusinessName == "" {
+			continue
+		}
+		jidStr := m.normalizeJID(ctx, jid, nil)
+		if jidStr == "" {
+			continue
+		}
+		contacts = append(contacts, db.Contact{
+			JID: jidStr, Phone: phoneOf(jidStr),
+			FullName: full, PushName: info.PushName, BusinessName: info.BusinessName,
+		})
+	}
+	if len(contacts) > 0 {
+		_ = m.db.UpsertBatch(ctx, db.Batch{Contacts: contacts})
+	}
 }
 
 func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync) {
@@ -627,7 +748,7 @@ func (m *Manager) parseEventMsgWithLIDs(ctx context.Context, evt *events.Message
 	if chatJID == "" {
 		return nil, nil
 	}
-	msgType, body, caption, mime, filename, replyTo, skip := extractContent(evt.Message)
+	msgType, body, caption, mimeType, filename, mediaMetaJSON, replyTo, skip := extractContent(evt.Message)
 	if skip {
 		return nil, nil
 	}
@@ -648,7 +769,7 @@ func (m *Manager) parseEventMsgWithLIDs(ctx context.Context, evt *events.Message
 	return &db.Message{
 		ChatJID: chatJID, ID: evt.Info.ID, SenderJID: senderJID, SenderName: senderName,
 		FromMe: evt.Info.IsFromMe, Timestamp: ts, MsgType: msgType, Body: body,
-		MediaCaption: caption, MediaMime: mime, MediaFilename: filename, ReplyToID: replyTo,
+		MediaCaption: caption, MediaMime: mimeType, MediaFilename: filename, MediaMeta: mediaMetaJSON, ReplyToID: replyTo,
 	}, contact
 }
 
@@ -684,7 +805,138 @@ func resolveWithLocal(database *db.DB, local map[string]string, jid string) stri
 	return database.ResolveLID(jid)
 }
 
-func extractContent(msg *waE2E.Message) (msgType, body, caption, mime, filename, replyTo string, skip bool) {
+type mediaMeta struct {
+	DirectPath    string `json:"direct_path,omitempty"`
+	MediaKey      []byte `json:"media_key,omitempty"`
+	FileSHA256    []byte `json:"file_sha256,omitempty"`
+	FileEncSHA256 []byte `json:"file_enc_sha256,omitempty"`
+	FileLength    uint64 `json:"file_length,omitempty"`
+	MediaType     string `json:"media_type,omitempty"`
+}
+
+func encodeMediaMeta(kind string, dl whatsmeow.DownloadableMessage, fileLen uint64) string {
+	if dl == nil || strings.TrimSpace(dl.GetDirectPath()) == "" {
+		return ""
+	}
+	b, err := json.Marshal(mediaMeta{
+		DirectPath:    dl.GetDirectPath(),
+		MediaKey:      dl.GetMediaKey(),
+		FileSHA256:    dl.GetFileSHA256(),
+		FileEncSHA256: dl.GetFileEncSHA256(),
+		FileLength:    fileLen,
+		MediaType:     kind,
+	})
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func buildDownloadable(meta mediaMeta) (whatsmeow.DownloadableMessage, error) {
+	if strings.TrimSpace(meta.DirectPath) == "" {
+		return nil, fmt.Errorf("missing media direct_path")
+	}
+	switch meta.MediaType {
+	case "image":
+		return &waE2E.ImageMessage{
+			DirectPath: proto.String(meta.DirectPath), MediaKey: meta.MediaKey,
+			FileSHA256: meta.FileSHA256, FileEncSHA256: meta.FileEncSHA256, FileLength: proto.Uint64(meta.FileLength),
+		}, nil
+	case "video":
+		return &waE2E.VideoMessage{
+			DirectPath: proto.String(meta.DirectPath), MediaKey: meta.MediaKey,
+			FileSHA256: meta.FileSHA256, FileEncSHA256: meta.FileEncSHA256, FileLength: proto.Uint64(meta.FileLength),
+		}, nil
+	case "audio", "voice_note":
+		return &waE2E.AudioMessage{
+			DirectPath: proto.String(meta.DirectPath), MediaKey: meta.MediaKey,
+			FileSHA256: meta.FileSHA256, FileEncSHA256: meta.FileEncSHA256, FileLength: proto.Uint64(meta.FileLength),
+		}, nil
+	case "document":
+		return &waE2E.DocumentMessage{
+			DirectPath: proto.String(meta.DirectPath), MediaKey: meta.MediaKey,
+			FileSHA256: meta.FileSHA256, FileEncSHA256: meta.FileEncSHA256, FileLength: proto.Uint64(meta.FileLength),
+		}, nil
+	case "sticker":
+		return &waE2E.StickerMessage{
+			DirectPath: proto.String(meta.DirectPath), MediaKey: meta.MediaKey,
+			FileSHA256: meta.FileSHA256, FileEncSHA256: meta.FileEncSHA256, FileLength: proto.Uint64(meta.FileLength),
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported media_type %q", meta.MediaType)
+	}
+}
+
+func mediaFilePath(baseDir, chatJID, msgID, filename, mimeType, msgType string) string {
+	safeChat := sanitizeFileSegment(chatJID)
+	safeID := sanitizeFileSegment(msgID)
+	safeName := sanitizeFileSegment(filepath.Base(strings.TrimSpace(filename)))
+	if safeName == "" || safeName == "." || safeName == "_" {
+		ext := extensionForMedia(mimeType, msgType)
+		safeName = safeID + ext
+	} else {
+		safeName = safeID + "_" + safeName
+	}
+	return filepath.Join(baseDir, safeChat, safeName)
+}
+
+func sanitizeFileSegment(s string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(s) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "._")
+	if len(out) > 100 {
+		out = out[:100]
+	}
+	return out
+}
+
+func extensionForMedia(mimeType, msgType string) string {
+	clean := strings.TrimSpace(strings.Split(mimeType, ";")[0])
+	switch strings.ToLower(clean) {
+	case "image/jpeg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/webp":
+		return ".webp"
+	case "application/pdf":
+		return ".pdf"
+	case "audio/ogg":
+		return ".ogg"
+	case "audio/mpeg":
+		return ".mp3"
+	case "audio/mp4":
+		return ".m4a"
+	case "video/mp4":
+		return ".mp4"
+	}
+	if clean != "" {
+		if exts, err := mime.ExtensionsByType(clean); err == nil && len(exts) > 0 {
+			return exts[0]
+		}
+	}
+	switch msgType {
+	case "image":
+		return ".jpg"
+	case "video":
+		return ".mp4"
+	case "voice_note", "audio":
+		return ".ogg"
+	case "sticker":
+		return ".webp"
+	default:
+		return ".bin"
+	}
+}
+
+func extractContent(msg *waE2E.Message) (msgType, body, caption, mimeType, filename, mediaMetaJSON, replyTo string, skip bool) {
 	for _, inner := range []*waE2E.Message{
 		msg.GetEphemeralMessage().GetMessage(),
 		msg.GetViewOnceMessage().GetMessage(),
@@ -698,37 +950,38 @@ func extractContent(msg *waE2E.Message) (msgType, body, caption, mime, filename,
 	}
 	switch {
 	case msg.GetConversation() != "":
-		return "text", msg.GetConversation(), "", "", "", "", false
+		return "text", msg.GetConversation(), "", "", "", "", "", false
 	case msg.GetExtendedTextMessage() != nil:
 		e := msg.GetExtendedTextMessage()
-		return "text", e.GetText(), "", "", "", e.GetContextInfo().GetStanzaID(), false
+		return "text", e.GetText(), "", "", "", "", e.GetContextInfo().GetStanzaID(), false
 	case msg.GetImageMessage() != nil:
 		im := msg.GetImageMessage()
-		return "image", "", im.GetCaption(), im.GetMimetype(), "", im.GetContextInfo().GetStanzaID(), false
+		return "image", "", im.GetCaption(), im.GetMimetype(), "", encodeMediaMeta("image", im, im.GetFileLength()), im.GetContextInfo().GetStanzaID(), false
 	case msg.GetVideoMessage() != nil:
 		vm := msg.GetVideoMessage()
-		return "video", "", vm.GetCaption(), vm.GetMimetype(), "", vm.GetContextInfo().GetStanzaID(), false
+		return "video", "", vm.GetCaption(), vm.GetMimetype(), "", encodeMediaMeta("video", vm, vm.GetFileLength()), vm.GetContextInfo().GetStanzaID(), false
 	case msg.GetAudioMessage() != nil:
 		am := msg.GetAudioMessage()
 		t := "audio"
 		if am.GetPTT() {
 			t = "voice_note"
 		}
-		return t, fmt.Sprintf("[%s, %ds]", t, am.GetSeconds()), "", am.GetMimetype(), "", am.GetContextInfo().GetStanzaID(), false
+		return t, fmt.Sprintf("[%s, %ds]", t, am.GetSeconds()), "", am.GetMimetype(), "", encodeMediaMeta(t, am, am.GetFileLength()), am.GetContextInfo().GetStanzaID(), false
 	case msg.GetDocumentMessage() != nil:
 		dm := msg.GetDocumentMessage()
-		return "document", "", dm.GetCaption(), dm.GetMimetype(), firstNonEmpty(dm.GetFileName(), dm.GetTitle()), dm.GetContextInfo().GetStanzaID(), false
+		return "document", "", dm.GetCaption(), dm.GetMimetype(), firstNonEmpty(dm.GetFileName(), dm.GetTitle()), encodeMediaMeta("document", dm, dm.GetFileLength()), dm.GetContextInfo().GetStanzaID(), false
 	case msg.GetLocationMessage() != nil:
 		lm := msg.GetLocationMessage()
-		return "location", fmt.Sprintf("[Location: %s (%.5f, %.5f)]", firstNonEmpty(lm.GetName(), lm.GetAddress(), "pin"), lm.GetDegreesLatitude(), lm.GetDegreesLongitude()), "", "", "", "", false
+		return "location", fmt.Sprintf("[Location: %s (%.5f, %.5f)]", firstNonEmpty(lm.GetName(), lm.GetAddress(), "pin"), lm.GetDegreesLatitude(), lm.GetDegreesLongitude()), "", "", "", "", "", false
 	case msg.GetContactMessage() != nil:
-		return "contact", fmt.Sprintf("[Contact: %s]", msg.GetContactMessage().GetDisplayName()), "", "", "", "", false
+		return "contact", fmt.Sprintf("[Contact: %s]", msg.GetContactMessage().GetDisplayName()), "", "", "", "", "", false
 	case msg.GetPollCreationMessage() != nil:
-		return "poll", fmt.Sprintf("[Poll: %s]", msg.GetPollCreationMessage().GetName()), "", "", "", "", false
+		return "poll", fmt.Sprintf("[Poll: %s]", msg.GetPollCreationMessage().GetName()), "", "", "", "", "", false
 	case msg.GetStickerMessage() != nil:
-		return "sticker", "[Sticker]", "", "", "", "", false
+		sm := msg.GetStickerMessage()
+		return "sticker", "[Sticker]", "", sm.GetMimetype(), "", encodeMediaMeta("sticker", sm, sm.GetFileLength()), "", false
 	default:
-		return "", "", "", "", "", "", true
+		return "", "", "", "", "", "", "", true
 	}
 }
 

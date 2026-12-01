@@ -105,16 +105,17 @@ func (s *Service) buildServer(full bool) *sdkmcp.Server {
 		mode = "read_send"
 	}
 	srv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "waconnect", Version: Version}, &sdkmcp.ServerOptions{
-		Instructions: "Zero-hop pure-MCP WhatsApp hub. All tools accept natural names, phone numbers, JIDs, or @lids directly (no separate resolve step needed). Start with wa_brief for connection status + daily inbox catch-up; use wa_chat to browse or read any person/group in 1 call; use wa_search with relative dates (e.g. '7d', 'today') and context_messages; call wa_pair if unpaired; always confirm recipient + exact wording in chat before calling wa_send.",
+		Instructions: "Zero-hop pure-MCP WhatsApp hub. All tools accept natural names, phone numbers, JIDs, or @lids directly (no separate resolve step needed). Start with wa_brief for connection status + daily inbox catch-up; use wa_chat to browse or read any person/group in 1 call; use wa_search with relative dates (e.g. '7d', 'today') and context_messages; use wa_download to fetch an image, PDF, document, or voice note locally on demand; call wa_pair if unpaired; always confirm recipient + exact wording in chat before calling wa_send.",
 	})
 
-	// 3 Read-only composite tools
+	// 4 Read-only composite tools
 	s.regBrief(srv, mode)
 	s.regChat(srv)
 	s.regSearch(srv)
+	s.regDownload(srv)
 
 	if full {
-		// +3 Action/Admin tools = 6 total
+		// +3 Action/Admin tools = 7 total
 		s.regSend(srv)
 		s.regPair(srv)
 		s.regFirewall(srv)
@@ -423,7 +424,65 @@ func (s *Service) regSearch(srv *sdkmcp.Server) {
 	})
 }
 
-// --- Tool 4: wa_send (1-call unambiguous send or emoji reaction) ---
+// --- Tool 4: wa_download (on-demand local media download for image/PDF/document/voice_note) ---
+
+type downloadArgs struct {
+	Chat      string `json:"chat" jsonschema:"Chat name, phone number, JID, or @lid containing the message"`
+	MessageID string `json:"message_id" jsonschema:"Message ID of the image, document, PDF, video, or voice note to download"`
+}
+
+type downloadOut struct {
+	Ambiguous  bool      `json:"ambiguous,omitempty"`
+	Candidates []db.Chat `json:"candidates,omitempty"`
+	ChatJID    string    `json:"chat_jid,omitempty"`
+	ChatName   string    `json:"chat_name,omitempty"`
+	MessageID  string    `json:"message_id,omitempty"`
+	FilePath   string    `json:"file_path,omitempty"`
+	MimeType   string    `json:"mime_type,omitempty"`
+	Filename   string    `json:"filename,omitempty"`
+	MsgType    string    `json:"msg_type,omitempty"`
+	Caption    string    `json:"caption,omitempty"`
+	Bytes      int       `json:"bytes,omitempty"`
+	Cached     bool      `json:"cached,omitempty"`
+}
+
+func (s *Service) regDownload(srv *sdkmcp.Server) {
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "wa_download",
+		Description: "Download a WhatsApp image, PDF/document, video, or voice note to local disk on demand (cached under ~/.waconnect/media/) and return its local file_path.",
+		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args downloadArgs) (*sdkmcp.CallToolResult, downloadOut, error) {
+		target := strings.TrimSpace(args.Chat)
+		msgID := strings.TrimSpace(args.MessageID)
+		if target == "" || msgID == "" {
+			return nil, downloadOut{}, fmt.Errorf("chat and message_id are required")
+		}
+		if s.db.IsBlocked(target) {
+			return nil, downloadOut{}, fmt.Errorf("chat %q is blocked by privacy firewall", target)
+		}
+		exact, candidates := s.db.ResolveChat(target)
+		if exact == nil && len(candidates) > 0 {
+			return nil, downloadOut{Ambiguous: true, Candidates: candidates}, nil
+		}
+		if exact == nil {
+			return nil, downloadOut{}, fmt.Errorf("no chat found matching %q", target)
+		}
+		if s.db.IsBlocked(exact.JID) {
+			return nil, downloadOut{}, fmt.Errorf("chat %q is blocked by privacy firewall", exact.JID)
+		}
+		res, err := s.ctrl.DownloadMedia(ctx, exact.JID, msgID)
+		if err != nil {
+			return nil, downloadOut{}, err
+		}
+		return nil, downloadOut{
+			ChatJID: exact.JID, ChatName: exact.Name, MessageID: msgID,
+			FilePath: res.FilePath, MimeType: res.MimeType, Filename: res.Filename,
+			MsgType: res.MsgType, Caption: db.RedactOTP(res.Caption), Bytes: res.Bytes, Cached: res.Cached,
+		}, nil
+	})
+}
+
+// --- Tool 5: wa_send (1-call unambiguous send or emoji reaction) ---
 
 type sendArgs struct {
 	Chat       string `json:"chat" jsonschema:"Recipient name, phone number, JID, or @lid (refuses and lists candidates if ambiguous)"`
