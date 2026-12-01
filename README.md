@@ -12,7 +12,7 @@
 - **Download media & view photos (`wa_media`):** Decrypt and download synced images, videos, voice notes/audio, stickers, and documents to `~/.waconnect/downloads/` by `chat` + `message_id` — returning the local file path, MIME/size, and inline image previews for vision-capable AI agents.
 - **Send messages, media, locations, polls, reactions & edit/delete (`wa_send`):** Send text, quote-replies, emoji reactions, file/media uploads (image, video, audio/voice note, document), location pins, and native WhatsApp polls — plus edit or delete/revoke your own sent messages (strictly refuses ambiguous recipients, asks confirmation in chat first, and enforces 2s / 15-hr rate limits).
 - **Manage chats, contacts & groups (`wa_manage`):** Mark chats read/unread, archive/unarchive, mute/unmute (with duration), pin/unpin, star/unstar messages, set disappearing message timers (`off`/`24h`/`7d`/`90d`), send typing indicators, fetch profile picture URLs, check if phone numbers are on WhatsApp (`check_whatsapp`), and manage groups (`group_info`, `group_create`, `group_rename`, `group_description`, `group_add`, `group_remove`, `group_promote`, `group_demote`, `group_invite_link`, `group_leave`).
-- **Protect your privacy & guard against prompt injection (`wa_firewall`):** Block or unblock specific chats/groups from AI access directly in chat (enforced across reads, search, media downloads, exports, sends, and management), auto-scrub OTP/2FA codes (`[REDACTED_OTP]`), wrap untrusted chat text in `<whatsapp_messages>` delimiters, or wire an agent in strict `read_only` mode.
+- **Protect your privacy & guard against prompt injection (`wa_firewall`):** Block specific chats/groups from AI access directly in chat (enforced across reads, search, media downloads, exports, sends, and management — while **unblocking is CLI-only** via `waconnect firewall unblock <chat>` so prompt injection can never expose hidden chats), auto-scrub OTP/2FA codes (`[REDACTED_OTP]`), wrap untrusted chat text in `<whatsapp_messages>` delimiters, pass stdio tokens via `WACONNECT_TOKEN` env (out of `ps`), or wire an agent in strict `read_only` mode.
 - **Pair WhatsApp right inside chat (`wa_pair`):** Link your account with an inline scannable PNG + text QR code or an 8-digit phone pairing code, and reset/relink sessions anytime (no separate web UI).
 - **Full MCP Spec ergonomics across all AI agents:** Exposes 8 polymorphic zero-hop tools (`4` in `read_only`), 2 resources (`whatsapp://status`, `whatsapp://brief`), dynamic resource template `whatsapp://chat/{chat}`, and 3 built-in workflow prompts (`catch_up`, `chat_digest`, `draft_reply`) shared locally across Claude Code, Claude Desktop, Cursor, Antigravity, Codex, Gemini CLI, VS Code, and OpenClaw.
 
@@ -74,7 +74,7 @@ Most WhatsApp MCP servers force an LLM to chain **3–5 sequential tool calls** 
 | `wa_send` | `read_send` | Send text, quote-reply, media/file upload, location pin, poll, emoji reaction, or edit/delete your own message (refuses if ambiguous; confirm first). |
 | `wa_manage` | `read_send` | Mark read/unread, archive, mute, pin, star, set disappearing timer, typing presence, profile pic, `check_whatsapp`, and full group management. |
 | `wa_pair` | `read_send` | Inline PNG QR image + compact text QR, or 8-digit phone pairing code, right inside chat. |
-| `wa_firewall` | `read_send` | List, block, or unblock chats by name, phone, or JID directly in chat. |
+| `wa_firewall` | `read_send` | List or block chats by name, phone, or JID directly in chat (unblocking is CLI-only for security). |
 
 - **Resources & Template:** `whatsapp://status` (JSON), `whatsapp://brief` (24h Markdown brief), `whatsapp://chat/{chat}` (dynamic thread reader by name/phone/JID)
 - **Workflow Prompts:** `catch_up`, `chat_digest`, `draft_reply`
@@ -90,6 +90,7 @@ waconnect pair                                # Print compact QR in terminal if 
 waconnect pair --phone 919876543210           # Link using an 8-digit phone code
 waconnect status                              # Inspect WhatsApp & sync status via whatsapp://status
 waconnect export --chat "Rahul" --format md   # Export a chat (or omit --chat for full archive) to md/json/jsonl/csv/txt
+waconnect firewall list                       # List blocked chats (block/unblock via `waconnect firewall unblock <chat>`)
 waconnect stop                                # Stop the background daemon
 ```
 
