@@ -196,15 +196,29 @@ func TestSecurityHardening(t *testing.T) {
 		t.Fatalf("expected 401 for unauthenticated /mcp, got %d", resp.StatusCode)
 	}
 
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/healthz", nil)
-	req.Host = "evil-rebind.example.com:18742"
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+	for _, host := range []string{"evil-rebind.example.com:18742", "[::1].evil.com:18742", "127.0.0.1.evil.com:18742"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/healthz", nil)
+		req.Host = host
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-loopback Host %q, got %d", host, resp.StatusCode)
+		}
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected 403 for non-loopback Host header, got %d", resp.StatusCode)
+	for _, host := range []string{"127.0.0.1:18742", "localhost:18742", "[::1]:18742"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/healthz", nil)
+		req.Host = host
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for loopback Host %q, got %d", host, resp.StatusCode)
+		}
 	}
 }
 
@@ -334,6 +348,21 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	})
 	if err != nil || !strings.Contains(extractText(reactRes), "Reacted 👍") || len(mwa2.reacted) != 1 {
 		t.Fatalf("wa_send react failed: err=%v (%s)", err, extractText(reactRes))
+	}
+
+	// 8b. Unreact via react_emoji="remove", invalid coordinates, and partial location fail cleanly without consuming quota.
+	ts3, _, mwa3, tok3 := setupTestServer(t, true)
+	badLoc, err := mcp.CallTool(ctx, ts3.URL+"/mcp", tok3.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "latitude": 120.0, "longitude": 77.5,
+	})
+	if err != nil || badLoc == nil || !badLoc.IsError || !strings.Contains(extractText(badLoc), "Invalid coordinates") {
+		t.Fatalf("expected invalid coordinate error, got err=%v res=%+v", err, badLoc)
+	}
+	unreactRes, err := mcp.CallTool(ctx, ts3.URL+"/mcp", tok3.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "reply_to_id": "m1", "react_emoji": "remove",
+	})
+	if err != nil || unreactRes.IsError || !strings.Contains(extractText(unreactRes), "Removed reaction") || len(mwa3.reacted) != 1 || mwa3.reacted[0].Emoji != "" {
+		t.Fatalf("expected unreact to send empty emoji, got err=%v body=%s reacted=%+v", err, extractText(unreactRes), mwa3.reacted)
 	}
 
 	// 9. wa_firewall blocks by name via MCP, refuses MCP unblock (CLI-only), and respects CLI/DB unblock immediately.
