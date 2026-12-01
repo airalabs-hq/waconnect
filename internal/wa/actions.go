@@ -53,8 +53,8 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	if err != nil {
 		return "", fmt.Errorf("stat %q: %w", fp, err)
 	}
-	if info.IsDir() {
-		return "", fmt.Errorf("%q is a directory, not a file", fp)
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", fp)
 	}
 	if info.Size() > maxUploadBytes {
 		return "", fmt.Errorf("file exceeds 64 MiB limit (%d bytes)", info.Size())
@@ -299,6 +299,9 @@ func (m *Manager) DownloadMedia(ctx context.Context, msg db.Message, destDir str
 	if msg.MediaDirectPath == "" || len(msg.MediaKey) == 0 {
 		return "", nil, fmt.Errorf("media download metadata not stored for message %q (only messages synced on v0.6.0+ carry decryption keys)", msg.ID)
 	}
+	if msg.MediaFileLength > maxUploadBytes {
+		return "", nil, fmt.Errorf("media attachment %q exceeds 64 MiB download limit (%d bytes)", msg.ID, msg.MediaFileLength)
+	}
 	var mt whatsmeow.MediaType
 	var mms string
 	switch msg.MsgType {
@@ -397,7 +400,10 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
 		_ = m.db.SetChatArchived(ctx, canonical, arch)
-		return fmt.Sprintf("%sd %s", strings.Title(action), canonical), nil
+		if arch {
+			return fmt.Sprintf("Archived %s", canonical), nil
+		}
+		return fmt.Sprintf("Unarchived %s", canonical), nil
 
 	case "mute", "unmute":
 		mute := action == "mute"
@@ -443,7 +449,10 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		if err := cli.SendAppState(ctx, appstate.BuildStar(target, sender, msgID, req.FromMe, action == "star")); err != nil {
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
-		return fmt.Sprintf("%sred message %s in %s", strings.Title(action), msgID, canonical), nil
+		if action == "star" {
+			return fmt.Sprintf("Starred message %s in %s", msgID, canonical), nil
+		}
+		return fmt.Sprintf("Unstarred message %s in %s", msgID, canonical), nil
 
 	case "disappearing":
 		var timer time.Duration
