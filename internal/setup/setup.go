@@ -296,7 +296,7 @@ func DetectInstalledTargets(home string) []string {
 	if os.Getenv("CODEX_SANDBOX") != "" || os.Getenv("CODEX_HOME") != "" {
 		add("codex")
 	}
-	if os.Getenv("ANTIGRAVITY_CLI") != "" || dirExists(filepath.Join(home, ".gemini", "antigravity")) {
+	if os.Getenv("ANTIGRAVITY_CLI") != "" || dirExists(filepath.Join(home, ".gemini", "config")) || dirExists(filepath.Join(home, ".gemini", "antigravity")) {
 		add("antigravity")
 	}
 	if _, err := exec.LookPath("claude"); err == nil || fileExists(filepath.Join(home, ".claude.json")) {
@@ -333,9 +333,11 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		"headers": map[string]string{"Authorization": "Bearer " + token},
 	}
 	// Omit hardcoded --endpoint so the stdio shim always auto-discovers the active daemon port.
+	// Pass the Bearer token via env rather than CLI args so it stays out of process listings.
 	stdioSnippet := map[string]any{
 		"command": exePath,
-		"args":    []string{"stdio", "--token", token},
+		"args":    []string{"stdio"},
+		"env":     map[string]string{"WACONNECT_TOKEN": token},
 	}
 	res := TargetResult{Agent: target, HTTPConfig: httpSnippet, StdioConfig: stdioSnippet}
 
@@ -374,7 +376,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		}
 
 	case "antigravity":
-		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")
+		res.Transport, res.ConfigPath = "stdio", antigravityMCPConfigPath(home)
 		res.ReloadHint = "Reload MCP servers in Antigravity."
 		if !dryRun {
 			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
@@ -456,6 +458,18 @@ func normalizeTarget(t string) string {
 	}
 }
 
+func antigravityMCPConfigPath(home string) string {
+	v2Path := filepath.Join(home, ".gemini", "config", "mcp_config.json")
+	if fileExists(v2Path) || dirExists(filepath.Join(home, ".gemini", "config")) {
+		return v2Path
+	}
+	legacyPath := filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")
+	if fileExists(legacyPath) {
+		return legacyPath
+	}
+	return v2Path
+}
+
 func claudeDesktopConfigPath(home string) string {
 	switch runtime.GOOS {
 	case "darwin":
@@ -517,7 +531,7 @@ func upsertCodexTOML(path, exePath, token string) error {
 	}
 	const beginMarker = "# BEGIN waconnect"
 	const endMarker = "# END waconnect"
-	block := fmt.Sprintf("%s\n[mcp_servers.whatsapp]\ncommand = %q\nargs = [\"stdio\", \"--token\", %q]\n%s\n",
+	block := fmt.Sprintf("%s\n[mcp_servers.whatsapp]\ncommand = %q\nargs = [\"stdio\"]\n\n[mcp_servers.whatsapp.env]\nWACONNECT_TOKEN = %q\n%s\n",
 		beginMarker, exePath, token, endMarker)
 
 	existing := ""
