@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/airalabs-hq/waconnect/internal/mcp"
@@ -214,7 +215,21 @@ func isAddrFree(addr string) bool {
 
 func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Health, bool, error) {
 	if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
-		return h, false, nil
+		if h.Version == "" || h.Version == mcp.Version {
+			return h, false, nil
+		}
+		if m, mErr := ReadDaemonMeta(cfg.DataDir); mErr == nil && m.PID > 0 {
+			if proc, pErr := os.FindProcess(m.PID); pErr == nil {
+				_ = proc.Signal(syscall.SIGTERM)
+				stopDeadline := time.Now().Add(2500 * time.Millisecond)
+				for time.Now().Before(stopDeadline) {
+					if _, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil {
+						break
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+			}
+		}
 	}
 	if !cfg.ExplicitAddr {
 		if picked, err := PickAvailableLoopbackAddr(cfg.BindAddr); err == nil {
