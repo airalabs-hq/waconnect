@@ -1,6 +1,6 @@
 ---
 name: waconnect
-description: Connect this AI agent to the user's local personal WhatsApp via the 100% pure-MCP waconnect hub, pair via inline QR right in chat, triage unreplied chats, search history, manage the privacy firewall, and send messages safely.
+description: Connect this AI agent to the user's local personal WhatsApp via the zero-hop pure-MCP waconnect hub, pair via inline QR right in chat, run 1-call inbox briefs, search with context, manage the privacy firewall, and send messages or reactions safely.
 ---
 
 # waconnect Skill
@@ -18,15 +18,13 @@ Use this skill when the user wants to connect their WhatsApp account or interact
    ```bash
    ~/.local/bin/waconnect connect --agent auto --json
    ```
-4. If `"status": "awaiting_qr_scan"`, call the `wa_pair` MCP tool in chat to show the scannable QR code (or `wa_pair(phone="<digits>")` for an 8-digit phone code), then confirm with `wa_status` (or `waconnect status --wait 120s --json`).
+4. If `"status": "awaiting_qr_scan"`, call `wa_pair` in chat to show the scannable QR code (or `wa_pair(phone="<digits>")` for an 8-digit phone code), then confirm with `wa_brief` (or `waconnect status --wait 120s --json`).
 
-## Tool Playbook
+## Zero-Hop Tool Playbook
 
-- **Pair / relink WhatsApp in chat:** `wa_pair` (QR image + text QR, or `phone` for 8-digit code, or `reset: true`)
-- **Check health / permissions:** `wa_status`
-- **Daily triage:** `wa_unreplied` (`only_direct: true` for 1-on-1 messages first)
-- **Find a person or group:** `wa_resolve_contact` or `wa_list_chats`
-- **Read context:** `wa_read_thread` (or `wa_group_digest` for noisy groups)
-- **Search history:** `wa_search` (FTS5 across messages, captions, transcripts)
-- **Manage blocked chats:** `wa_firewall` (`list`, `block`, `unblock`)
-- **Send message:** `wa_send_message` — always confirm the exact recipient and message wording with the user in chat first.
+- **Status + daily brief in 1 call:** `wa_brief`
+- **Read any person/group or browse chats:** `wa_chat` (pass `chat="Rahul"`, optional `hours=24` or `after="7d"`; omit `chat` to list/filter chats)
+- **Search with context:** `wa_search` (FTS5 `query`, `chat`, `sender`, `msg_type="voice_note|document|link"`, `after="7d"`, `context_messages=2`)
+- **Pair / relink WhatsApp in chat:** `wa_pair`
+- **Hide/unhide sensitive chats:** `wa_firewall` (`action="list|block|unblock"`, `chat="Mom"`)
+- **Send or react:** `wa_send` (`chat`, `body` or `react_emoji` + `reply_to_id`) — always confirm recipient and exact wording with the user in chat first.
