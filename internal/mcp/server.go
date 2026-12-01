@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,7 +24,7 @@ import (
 )
 
 const (
-	Version            = "0.6.1"
+	Version            = "0.6.2"
 	maxPayloadRunes    = 12000
 	maxBatchChatsRead  = 5
 	maxInlineImageByte = 512 * 1024
@@ -870,12 +871,19 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			return textResult(fmt.Sprintf("Edited message %s in %s (id:%s)", args.EditMessageID, label, id)), nil
 
 		case strings.TrimSpace(args.ReactEmoji) != "":
-			id, err := s.ctrl.SendReaction(ctx, exact.JID, args.ReplyToID, args.ReactEmoji)
+			emoji := strings.TrimSpace(args.ReactEmoji)
+			if strings.EqualFold(emoji, "remove") || strings.EqualFold(emoji, "none") {
+				emoji = ""
+			}
+			id, err := s.ctrl.SendReaction(ctx, exact.JID, args.ReplyToID, emoji)
 			if err != nil {
 				return errResult(fmt.Sprintf("Reaction failed: %v", err)), nil
 			}
 			s.recordSend()
-			return textResult(fmt.Sprintf("Reacted %s in %s to %s (id:%s)", args.ReactEmoji, label, args.ReplyToID, id)), nil
+			if emoji == "" {
+				return textResult(fmt.Sprintf("Removed reaction in %s on %s (id:%s)", label, args.ReplyToID, id)), nil
+			}
+			return textResult(fmt.Sprintf("Reacted %s in %s to %s (id:%s)", emoji, label, args.ReplyToID, id)), nil
 
 		case strings.TrimSpace(args.FilePath) != "":
 			capText := firstNonEmpty(args.Caption, args.Body)
@@ -886,15 +894,25 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			s.recordSend()
 			return textResult(fmt.Sprintf("Sent media %s to %s (id:%s)", filepath.Base(args.FilePath), label, id)), nil
 
-		case args.Latitude != nil && args.Longitude != nil:
-			id, err := s.ctrl.SendLocation(ctx, exact.JID, *args.Latitude, *args.Longitude, args.LocationName, args.Address)
+		case args.Latitude != nil || args.Longitude != nil:
+			if args.Latitude == nil || args.Longitude == nil {
+				return errResult("Both `latitude` and `longitude` are required when sending a location."), nil
+			}
+			lat, lon := *args.Latitude, *args.Longitude
+			if lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+				return errResult(fmt.Sprintf("Invalid coordinates (latitude=%.5f, longitude=%.5f): latitude must be -90..90 and longitude -180..180.", lat, lon)), nil
+			}
+			id, err := s.ctrl.SendLocation(ctx, exact.JID, lat, lon, args.LocationName, args.Address)
 			if err != nil {
 				return errResult(fmt.Sprintf("Location send failed: %v", err)), nil
 			}
 			s.recordSend()
-			return textResult(fmt.Sprintf("Sent location (%.5f, %.5f) to %s (id:%s)", *args.Latitude, *args.Longitude, label, id)), nil
+			return textResult(fmt.Sprintf("Sent location (%.5f, %.5f) to %s (id:%s)", lat, lon, label, id)), nil
 
-		case strings.TrimSpace(args.PollQuestion) != "":
+		case strings.TrimSpace(args.PollQuestion) != "" || len(args.PollOptions) > 0:
+			if strings.TrimSpace(args.PollQuestion) == "" {
+				return errResult("Parameter `poll_question` is required when sending a poll."), nil
+			}
 			id, err := s.ctrl.SendPoll(ctx, exact.JID, args.PollQuestion, args.PollOptions, args.PollMaxChoices)
 			if err != nil {
 				return errResult(fmt.Sprintf("Poll send failed: %v", err)), nil
@@ -1545,13 +1563,13 @@ func writeHTTPErr(w http.ResponseWriter, status int, msg string) {
 }
 
 func isLoopbackHost(host string) bool {
-	if strings.HasPrefix(host, "[::1]") {
-		return true
+	h := strings.ToLower(strings.TrimSpace(host))
+	if parsed, _, err := net.SplitHostPort(h); err == nil {
+		h = parsed
+	} else if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
 	}
-	if idx := strings.LastIndex(host, ":"); idx != -1 {
-		host = host[:idx]
-	}
-	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
 func clamp(val, def, max int) int {
