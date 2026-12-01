@@ -25,9 +25,14 @@
 
 If a user gave you this GitHub link and asked you to **"connect to this"**, follow these exact non-blocking steps:
 
-1. **Install the single pure-Go binary** (zero Python, Node, Docker, web UI, or `gcc` needed):
+1. **Install the prebuilt static binary in ~1 second** (zero Go, Python, Node, Docker, or web UI needed):
    ```bash
+   # macOS / Linux
    curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
+   ```
+   ```powershell
+   # Windows (PowerShell)
+   irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
    ```
    *(If you already cloned this repo locally, run `./install.sh` or `CGO_ENABLED=0 go build -o ~/.local/bin/waconnect ./cmd/waconnect`.)*
 
@@ -45,12 +50,12 @@ If a user gave you this GitHub link and asked you to **"connect to this"**, foll
 
 ## Why `waconnect` Is Fast for LLMs
 
-Most WhatsApp MCP servers force an LLM to chain **3–5 sequential tool calls** (`list_chats` → `resolve_contact` → `read_thread` → `get_context`) and pay schema-reflection overhead on every request. `waconnect` is engineered for **1-turn LLM execution**:
+Most WhatsApp MCP servers force an LLM to chain **3–5 sequential tool calls** (`list_chats` → `resolve_contact` → `read_thread` → `get_context`) and flood context windows with verbose JSON schemas and duplicate payloads. `waconnect` **v0.4.0** is engineered for **1-turn, ultra-low-token execution** (measured live on a 16,490-message / 430-chat SQLite DB):
 
-- **Zero-Hop Composite Tools (6 total, 3 in `read_only`):** Pass natural names (`chat="Rahul"`), phone numbers, `@lids`, and relative dates (`after="7d"`, `"today"`) directly — resolved in **<50 µs** from an in-memory directory cache without extra tool turns.
-- **2 Pre-Built Cached MCP Server Singletons + Native Resources (`whatsapp://status`, `whatsapp://brief`):** Zero per-request JSON-schema reflection or SQLite auth lookups.
-- **Split WAL Pools + FTS5 Triggers + Batched `HistorySync`:** Dedicated concurrent read pool (`query_only=1`), automatic FTS5 triggers, and single-transaction batch sync (`~61 ms` per 1,000 messages, `<5 ms` FTS5 search, `~0.6 ms` thread reads).
-- **Hardened & Self-Healing:** Mandatory Bearer tokens on `127.0.0.1`, loopback `Host`/`Origin` DNS-rebinding guards, OTP scrubbing (`[REDACTED_OTP]`), in-chat privacy firewall (`wa_firewall`), and a self-healing `stdio` proxy (`waconnect stdio --token ...`).
+- **Zero `outputSchema` / No 2× Payload Duplication:** `tools/list` dropped **4.4×** (`17.3 KB` → **`3.9 KB`**, ~983 tokens) and default `wa_brief` dropped **33.7×** (`52.4 KB` → **`1.56 KB`**, ~388 tokens, **0.7–2.1 ms** warm) via compact LLM-native text formatting.
+- **Zero-Hop Composite Tools (6 total, 3 in `read_only`) + Native Resources (`whatsapp://status`, `whatsapp://brief`):** Pass natural names (`chat="Rahul"`), phone numbers, `@lids`, and relative dates (`after="7d"`, `"today"`) directly — resolved in **~84 µs** from an in-memory directory cache synced from your WhatsApp contacts & groups (`wa_chat` read: **`2.4 KB`**, **~2–4 ms**; `wa_search` FTS5: **`1.7 KB`**, **0.6–0.9 ms**).
+- **Split WAL Pools + Partial Indexes + FTS5 Triggers + Batched `HistorySync`:** Dedicated concurrent read pool (`query_only=1`), single-transaction batch sync (`~20.4 ms` per 1,000 messages), `Brief` (`~1.05 ms`), and `FTS5WithContext` (`~4.56 ms`).
+- **Hardened & Self-Healing:** Mandatory Bearer tokens on `127.0.0.1`, loopback `Host`/`Origin` DNS-rebinding guards, OTP scrubbing (`[REDACTED_OTP]`), in-chat privacy firewall (`wa_firewall`), auto-upgrading daemon, and a self-healing `stdio` proxy (`waconnect stdio --token ...`) that auto-refreshes tokens on `401`.
 
 ---
 
