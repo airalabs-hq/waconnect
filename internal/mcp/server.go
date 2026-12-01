@@ -19,7 +19,7 @@ import (
 	"github.com/airalabs-hq/waconnect/internal/wa"
 )
 
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 // Tokens holds the two static Bearer tokens (full access vs read-only).
 type Tokens struct {
@@ -105,7 +105,7 @@ func (s *Service) buildServer(full bool) *sdkmcp.Server {
 		mode = "read_send"
 	}
 	srv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "waconnect", Version: Version}, &sdkmcp.ServerOptions{
-		Instructions: "Zero-hop pure-MCP WhatsApp hub. All tools accept natural names, phone numbers, JIDs, or @lids directly (no separate resolve step needed). Start with wa_brief for connection status + daily inbox catch-up; use wa_chat to browse or read any person/group in 1 call; use wa_search with relative dates (e.g. '7d', 'today') and context_messages; call wa_pair if unpaired; always confirm recipient + exact wording in chat before calling wa_send.",
+		Instructions: "Pure-MCP WhatsApp hub. Tools accept names, phones, JIDs, or @lids directly. Use wa_brief for status + inbox catch-up; wa_chat to read/browse chats; wa_search for FTS5 history search; wa_pair if unpaired; confirm recipient & exact text before wa_send.",
 	})
 
 	// 3 Read-only composite tools
@@ -134,10 +134,10 @@ func (s *Service) regResources(srv *sdkmcp.Server, mode string) {
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
 		snap := s.ctrl.Status()
-		b, _ := json.MarshalIndent(map[string]any{
+		b, _ := json.Marshal(map[string]any{
 			"state": snap.State, "paired": snap.Paired, "connected": snap.Connected,
 			"phone": snap.Phone, "push_name": snap.PushName, "mode": mode, "stats": s.db.Stats(ctx),
-		}, "", "  ")
+		})
 		return &sdkmcp.ReadResourceResult{
 			Contents: []*sdkmcp.ResourceContents{{URI: req.Params.URI, MIMEType: "application/json", Text: string(b)}},
 		}, nil
@@ -146,154 +146,189 @@ func (s *Service) regResources(srv *sdkmcp.Server, mode string) {
 	srv.AddResource(&sdkmcp.Resource{
 		URI:         "whatsapp://brief",
 		Name:        "24h WhatsApp Inbox Brief",
-		Description: "Live 24-hour snapshot of unreplied direct chats, active groups, and recent media",
-		MIMEType:    "application/json",
+		Description: "Compact 24h inbox snapshot (unreplied DMs, active groups, recent media)",
+		MIMEType:    "text/markdown",
 	}, func(ctx context.Context, req *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
-		brief, err := s.db.Brief(ctx, 24, false, 3, 15)
+		txt, err := s.buildBriefText(ctx, mode, 24, false, 1, 8)
 		if err != nil {
 			return nil, err
 		}
-		b, _ := json.MarshalIndent(brief, "", "  ")
 		return &sdkmcp.ReadResourceResult{
-			Contents: []*sdkmcp.ResourceContents{{URI: req.Params.URI, MIMEType: "application/json", Text: string(b)}},
+			Contents: []*sdkmcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/markdown", Text: txt}},
 		}, nil
 	})
+}
+
+func textResult(s string) *sdkmcp.CallToolResult {
+	return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: s}}}
 }
 
 // --- Tool 1: wa_brief (1-call status + daily catch-up) ---
 
 type briefArgs struct {
-	Hours           int  `json:"hours,omitempty" jsonschema:"Lookback window in hours for active groups and media (default 24, max 168)"`
-	OnlyDirect      bool `json:"only_direct,omitempty" jsonschema:"If true, omit group activity and return only 1-on-1 unreplied chats"`
-	MessagesPerChat int  `json:"messages_per_chat,omitempty" jsonschema:"Recent messages embedded inline per chat (default 3, max 10, 0 for counts only)"`
-	Limit           int  `json:"limit,omitempty" jsonschema:"Max unreplied chats and groups to include (default 15, max 50)"`
-}
-
-type briefOut struct {
-	State           string             `json:"state"`
-	Paired          bool               `json:"paired"`
-	Connected       bool               `json:"connected"`
-	Phone           string             `json:"phone,omitempty"`
-	PushName        string             `json:"push_name,omitempty"`
-	Mode            string             `json:"mode"`
-	Stats           db.Stats           `json:"stats"`
-	UnrepliedDirect []db.BriefChatItem `json:"unreplied_direct"`
-	ActiveGroups    []db.BriefChatItem `json:"active_groups,omitempty"`
-	RecentMedia     []db.Message       `json:"recent_media,omitempty"`
-	NextStep        string             `json:"next_step,omitempty"`
+	Hours           int  `json:"hours,omitempty" jsonschema:"Lookback hours (default 24, max 168)"`
+	OnlyDirect      bool `json:"only_direct,omitempty" jsonschema:"Unreplied 1-on-1 DMs only"`
+	MessagesPerChat *int `json:"messages_per_chat,omitempty" jsonschema:"Messages per chat (default 1, 0=none, max 10)"`
+	Limit           int  `json:"limit,omitempty" jsonschema:"Max chats (default 8, max 50)"`
 }
 
 func (s *Service) regBrief(srv *sdkmcp.Server, mode string) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	sdkmcp.AddTool[briefArgs, any](srv, &sdkmcp.Tool{
 		Name:        "wa_brief",
-		Description: "1-call WhatsApp status + inbox brief: returns connection state, sync counts, unreplied direct chats (with recent messages inline), active groups, and recent media.",
+		Description: "WhatsApp status + compact inbox brief (unreplied DMs, active groups, recent media).",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args briefArgs) (*sdkmcp.CallToolResult, briefOut, error) {
-		snap := s.ctrl.Status()
-		msgsPer := args.MessagesPerChat
-		if msgsPer == 0 && args.Limit == 0 && args.Hours == 0 && !args.OnlyDirect {
-			msgsPer = 3
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args briefArgs) (*sdkmcp.CallToolResult, any, error) {
+		msgsPer := 1
+		if args.MessagesPerChat != nil {
+			msgsPer = *args.MessagesPerChat
 		}
-		data, err := s.db.Brief(ctx, args.Hours, args.OnlyDirect, msgsPer, args.Limit)
+		txt, err := s.buildBriefText(ctx, mode, args.Hours, args.OnlyDirect, msgsPer, args.Limit)
 		if err != nil {
-			return nil, briefOut{}, err
+			return nil, nil, err
 		}
-		out := briefOut{
-			State: snap.State, Paired: snap.Paired, Connected: snap.Connected,
-			Phone: snap.Phone, PushName: snap.PushName, Mode: mode,
-			Stats: data.Stats, UnrepliedDirect: data.UnrepliedDirect,
-			ActiveGroups: data.ActiveGroups, RecentMedia: data.RecentMedia,
-		}
-		if !snap.Paired {
-			out.NextStep = "WhatsApp is not linked yet. Call wa_pair to show a scannable QR code in chat (or pass phone='<countrycode+number>' for an 8-digit pairing code)."
-		}
-		return nil, out, nil
+		return textResult(txt), nil, nil
 	})
+}
+
+func (s *Service) buildBriefText(ctx context.Context, mode string, hours int, onlyDirect bool, msgsPerChat, limit int) (string, error) {
+	snap := s.ctrl.Status()
+	data, err := s.db.Brief(ctx, hours, onlyDirect, msgsPerChat, limit)
+	if err != nil {
+		return "", err
+	}
+	if hours <= 0 || hours > 168 {
+		hours = 24
+	}
+	now := time.Now()
+	phone := snap.Phone
+	if phone == "" {
+		phone = "-"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Status: %s | paired=%v connected=%v | mode=%s | phone=%s\n", snap.State, snap.Paired, snap.Connected, mode, phone)
+	fmt.Fprintf(&b, "Synced: %d chats, %d msgs, %d contacts, %d blocked\n",
+		data.Stats.Chats, data.Stats.Messages, data.Stats.Contacts, data.Stats.BlockedChats)
+	if !snap.Paired {
+		b.WriteString("Next: Call wa_pair for an inline QR code (or wa_pair(phone='<country+digits>') for an 8-digit code).\n")
+	}
+
+	if len(data.UnrepliedDirect) > 0 {
+		fmt.Fprintf(&b, "\nUnreplied direct (%d):\n", len(data.UnrepliedDirect))
+		for _, item := range data.UnrepliedDirect {
+			unread := ""
+			if item.Chat.UnreadCount > 0 {
+				unread = fmt.Sprintf(", %d unread", item.Chat.UnreadCount)
+			}
+			fmt.Fprintf(&b, "- %s (wait %s%s):\n", fmtChatLabel(item.Chat.Name, item.Chat.JID), fmtWait(item.WaitingMinutes), unread)
+			if len(item.RecentMessages) > 0 {
+				for _, m := range item.RecentMessages {
+					fmt.Fprintf(&b, "  %s\n", fmtCompactMsg(m, now, false, 180))
+				}
+			} else if item.Chat.LastMessageText != "" {
+				fmt.Fprintf(&b, "  %s\n", db.RedactOTP(item.Chat.LastMessageText))
+			}
+		}
+	} else {
+		b.WriteString("\nUnreplied direct (0)\n")
+	}
+
+	if len(data.ActiveGroups) > 0 {
+		fmt.Fprintf(&b, "\nActive groups (%dh, %d):\n", hours, len(data.ActiveGroups))
+		for _, g := range data.ActiveGroups {
+			part := ""
+			if len(g.Participants) > 0 {
+				part = " [" + strings.Join(g.Participants, ", ") + "]"
+			}
+			fmt.Fprintf(&b, "- %s (%d msgs%s):\n", fmtChatLabel(g.Chat.Name, g.Chat.JID), g.MessageCount, part)
+			for _, m := range g.RecentMessages {
+				fmt.Fprintf(&b, "  %s\n", fmtCompactMsg(m, now, false, 160))
+			}
+		}
+	}
+
+	if len(data.RecentMedia) > 0 {
+		fmt.Fprintf(&b, "\nRecent media (%dh, %d):\n", hours, len(data.RecentMedia))
+		for _, m := range data.RecentMedia {
+			fmt.Fprintf(&b, "- %s\n", fmtCompactMsg(m, now, true, 160))
+		}
+	}
+	return strings.TrimRight(b.String(), "\n"), nil
 }
 
 // --- Tool 2: wa_chat (1-call universal chat reader, digest, resolver & browser) ---
 
 type chatArgs struct {
-	Chat       string `json:"chat,omitempty" jsonschema:"Contact name, phone number, JID, or @lid (auto-resolved; omit to browse recent chats)"`
-	Query      string `json:"query,omitempty" jsonschema:"Optional name/phone filter when browsing chats (chat omitted)"`
-	OnlyGroups bool   `json:"only_groups,omitempty" jsonschema:"When browsing chats, return only groups"`
-	OnlyDirect bool   `json:"only_direct,omitempty" jsonschema:"When browsing chats, return only 1-on-1 direct chats"`
-	Hours      int    `json:"hours,omitempty" jsonschema:"Optional digest lookback window in hours (e.g. 24)"`
-	After      string `json:"after,omitempty" jsonschema:"Start time filter (e.g. '24h', '7d', 'today', 'yesterday', '2026-11-30', or RFC3339)"`
-	Before     string `json:"before,omitempty" jsonschema:"End time cursor/filter (same formats as after)"`
-	Limit      int    `json:"limit,omitempty" jsonschema:"Max messages or chats to return (default 30, max 150)"`
-}
-
-type formattedMsg struct {
-	ID         string `json:"id"`
-	Time       string `json:"time"`
-	Timestamp  int64  `json:"timestamp"`
-	Sender     string `json:"sender"`
-	FromMe     bool   `json:"from_me"`
-	Type       string `json:"type"`
-	Text       string `json:"text,omitempty"`
-	Caption    string `json:"caption,omitempty"`
-	Filename   string `json:"filename,omitempty"`
-	Transcript string `json:"transcript,omitempty"`
-	ReplyToID  string `json:"reply_to_id,omitempty"`
-	ChatJID    string `json:"chat_jid,omitempty"`
-	ChatName   string `json:"chat_name,omitempty"`
-}
-
-type chatOut struct {
-	Ambiguous    bool            `json:"ambiguous,omitempty"`
-	Candidates   []db.Chat       `json:"candidates,omitempty"`
-	Chat         *db.Chat        `json:"chat,omitempty"`
-	Summary      *db.ChatSummary `json:"summary,omitempty"`
-	Participants []string        `json:"participants,omitempty"`
-	Messages     []formattedMsg  `json:"messages,omitempty"`
-	Chats        []db.Chat       `json:"chats,omitempty"`
-	Contacts     []db.Contact    `json:"contacts,omitempty"`
-	Count        int             `json:"count"`
+	Chat       string `json:"chat,omitempty" jsonschema:"Name, phone, JID, or @lid (omit to list chats)"`
+	Query      string `json:"query,omitempty" jsonschema:"Filter chats by name/phone"`
+	OnlyGroups bool   `json:"only_groups,omitempty" jsonschema:"Groups only"`
+	OnlyDirect bool   `json:"only_direct,omitempty" jsonschema:"1-on-1 DMs only"`
+	Hours      int    `json:"hours,omitempty" jsonschema:"Digest lookback hours"`
+	After      string `json:"after,omitempty" jsonschema:"Start time ('24h', '7d', 'today', '2026-11-30')"`
+	Before     string `json:"before,omitempty" jsonschema:"End time"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"Max items (default 25/20, max 150)"`
 }
 
 func (s *Service) regChat(srv *sdkmcp.Server) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	sdkmcp.AddTool[chatArgs, any](srv, &sdkmcp.Tool{
 		Name:        "wa_chat",
-		Description: "1-call universal chat tool: pass a person/group name, phone, or JID in `chat` to auto-resolve and read chronological messages (with optional `hours`/`after` digest window), or omit `chat` to list/search chats and contacts.",
+		Description: "Resolve name/phone/JID in `chat` and read messages, or omit `chat` to list/search chats.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args chatArgs) (*sdkmcp.CallToolResult, chatOut, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args chatArgs) (*sdkmcp.CallToolResult, any, error) {
+		now := time.Now()
 		target := strings.TrimSpace(args.Chat)
 		if target == "" {
 			chats, err := s.db.ListChats(ctx, db.ListFilter{
-				Query: args.Query, OnlyGroups: args.OnlyGroups, OnlyDirect: args.OnlyDirect, Limit: clamp(args.Limit, 25, 100),
+				Query: args.Query, OnlyGroups: args.OnlyGroups, OnlyDirect: args.OnlyDirect, Limit: clamp(args.Limit, 20, 100),
 			})
 			if err != nil {
-				return nil, chatOut{}, err
-			}
-			for i := range chats {
-				chats[i].LastMessageText = db.RedactOTP(chats[i].LastMessageText)
+				return nil, nil, err
 			}
 			var contacts []db.Contact
 			if strings.TrimSpace(args.Query) != "" {
 				contacts, _ = s.db.ResolveContact(ctx, args.Query, 10)
 			}
-			return nil, chatOut{Chats: chats, Contacts: contacts, Count: len(chats)}, nil
+			var b strings.Builder
+			fmt.Fprintf(&b, "Chats (%d):\n", len(chats))
+			for _, c := range chats {
+				tag := "DM"
+				if c.IsGroup {
+					tag = "group"
+				}
+				unread := ""
+				if c.UnreadCount > 0 {
+					unread = fmt.Sprintf(", unread:%d", c.UnreadCount)
+				}
+				who := "Them"
+				if c.LastMessageFromMe {
+					who = "Me"
+				}
+				prev := db.RedactOTP(truncateRunes(strings.TrimSpace(c.LastMessageText), 90))
+				fmt.Fprintf(&b, "- %s [%s%s] [%s] %s: %s\n",
+					fmtChatLabel(c.Name, c.JID), tag, unread, fmtCompactTime(c.LastMessageAt, now), who, prev)
+			}
+			if len(contacts) > 0 {
+				fmt.Fprintf(&b, "\nContacts matching %q (%d):\n", args.Query, len(contacts))
+				for _, ct := range contacts {
+					fmt.Fprintf(&b, "- %s (%s)\n", ct.DisplayName(), ct.JID)
+				}
+			}
+			return textResult(strings.TrimRight(b.String(), "\n")), nil, nil
 		}
 
 		if s.db.IsBlocked(target) {
-			return nil, chatOut{}, fmt.Errorf("chat %q is blocked by privacy firewall", target)
+			return nil, nil, fmt.Errorf("chat %q is blocked by privacy firewall", target)
 		}
 		exact, candidates := s.db.ResolveChat(target)
 		if exact == nil && len(candidates) > 0 {
-			for i := range candidates {
-				candidates[i].LastMessageText = db.RedactOTP(candidates[i].LastMessageText)
-			}
-			return nil, chatOut{Ambiguous: true, Candidates: candidates, Count: len(candidates)}, nil
+			return textResult(formatAmbiguous("chat", target, candidates, now)), nil, nil
 		}
 		if exact == nil {
-			return nil, chatOut{}, fmt.Errorf("no chat or contact found matching %q", target)
+			return nil, nil, fmt.Errorf("no chat or contact found matching %q", target)
 		}
 		if s.db.IsBlocked(exact.JID) {
-			return nil, chatOut{}, fmt.Errorf("chat %q is blocked by privacy firewall", exact.JID)
+			return nil, nil, fmt.Errorf("chat %q is blocked by privacy firewall", exact.JID)
 		}
 
-		now := time.Now()
 		var afterTS, beforeTS int64
 		if args.Hours > 0 {
 			afterTS = now.Add(-time.Duration(clamp(args.Hours, 1, 720)) * time.Hour).Unix()
@@ -301,200 +336,187 @@ func (s *Service) regChat(srv *sdkmcp.Server) {
 		if strings.TrimSpace(args.After) != "" {
 			ts, err := db.ParseTimeSpec(args.After, now)
 			if err != nil {
-				return nil, chatOut{}, err
+				return nil, nil, err
 			}
 			afterTS = ts
 		}
 		if strings.TrimSpace(args.Before) != "" {
 			ts, err := db.ParseTimeSpec(args.Before, now)
 			if err != nil {
-				return nil, chatOut{}, err
+				return nil, nil, err
 			}
 			beforeTS = ts
 		}
 
-		msgs, err := s.db.ReadThread(ctx, exact.JID, clamp(args.Limit, 30, 150), afterTS, beforeTS)
+		msgs, err := s.db.ReadThread(ctx, exact.JID, clamp(args.Limit, 25, 150), afterTS, beforeTS)
 		if err != nil {
-			return nil, chatOut{}, err
+			return nil, nil, err
 		}
-		seen := map[string]bool{}
-		var parts []string
-		for _, m := range msgs {
-			name := m.SenderName
-			if name == "" {
-				name = m.SenderJID
-			}
-			if name != "" && !seen[name] {
-				seen[name] = true
-				parts = append(parts, name)
-			}
-		}
-		exact.LastMessageText = db.RedactOTP(exact.LastMessageText)
 		sum := s.db.ChatSummary(ctx, exact.JID)
-		return nil, chatOut{
-			Chat: exact, Summary: &sum, Participants: parts,
-			Messages: fmtMsgs(msgs, false), Count: len(msgs),
-		}, nil
+		var b strings.Builder
+		fmt.Fprintf(&b, "Chat: %s | total:%d | showing:%d\n", fmtChatLabel(exact.Name, exact.JID), sum.MessageCount, len(msgs))
+		if exact.IsGroup && len(msgs) > 0 {
+			seen := map[string]bool{}
+			var parts []string
+			for _, m := range msgs {
+				name := m.SenderName
+				if name == "" {
+					name = m.SenderJID
+				}
+				if name != "" && !seen[name] {
+					seen[name] = true
+					parts = append(parts, name)
+				}
+			}
+			if len(parts) > 0 {
+				fmt.Fprintf(&b, "Participants: %s\n", strings.Join(parts, ", "))
+			}
+		}
+		if len(msgs) == 0 {
+			b.WriteString("\n(no messages in this range)")
+		} else {
+			b.WriteString("\n")
+			for _, m := range msgs {
+				b.WriteString(fmtCompactMsg(m, now, false, 0))
+				b.WriteByte('\n')
+			}
+		}
+		return textResult(strings.TrimRight(b.String(), "\n")), nil, nil
 	})
 }
 
-// --- Tool 3: wa_search (1-call FTS5 + media/date/sender filters + inline surrounding context) ---
+// --- Tool 3: wa_search (1-call FTS5 + media/date/sender filters + optional context) ---
 
 type searchArgs struct {
-	Query           string `json:"query,omitempty" jsonschema:"Full-text search keywords (optional if filtering by chat/sender/msg_type/date)"`
-	Chat            string `json:"chat,omitempty" jsonschema:"Optional chat name, phone, JID, or @lid to scope search"`
-	Sender          string `json:"sender,omitempty" jsonschema:"Optional sender name or JID substring filter"`
-	MsgType         string `json:"msg_type,omitempty" jsonschema:"Optional filter: text, voice_note, audio, document, image, video, link, poll, location"`
-	After           string `json:"after,omitempty" jsonschema:"Start time filter (e.g. '7d', '24h', 'today', 'yesterday', '2026-11-30')"`
-	Before          string `json:"before,omitempty" jsonschema:"End time filter"`
-	ContextMessages int    `json:"context_messages,omitempty" jsonschema:"Messages before/after each hit to include inline (default 1, max 5)"`
-	Limit           int    `json:"limit,omitempty" jsonschema:"Max hits (default 15, max 60)"`
-}
-
-type formattedHit struct {
-	Message       formattedMsg   `json:"message"`
-	ContextBefore []formattedMsg `json:"context_before,omitempty"`
-	ContextAfter  []formattedMsg `json:"context_after,omitempty"`
-}
-
-type searchOut struct {
-	Ambiguous  bool           `json:"ambiguous,omitempty"`
-	Candidates []db.Chat      `json:"candidates,omitempty"`
-	Query      string         `json:"query,omitempty"`
-	Count      int            `json:"count"`
-	Hits       []formattedHit `json:"hits"`
+	Query           string `json:"query,omitempty" jsonschema:"FTS5 search keywords"`
+	Chat            string `json:"chat,omitempty" jsonschema:"Chat name, phone, JID, or @lid"`
+	Sender          string `json:"sender,omitempty" jsonschema:"Sender name or JID"`
+	MsgType         string `json:"msg_type,omitempty" jsonschema:"text, voice_note, audio, document, image, video, link, poll, location"`
+	After           string `json:"after,omitempty" jsonschema:"Start time ('7d', 'today', '2026-11-30')"`
+	Before          string `json:"before,omitempty" jsonschema:"End time"`
+	ContextMessages int    `json:"context_messages,omitempty" jsonschema:"Surrounding lines per hit (default 0, max 5)"`
+	Limit           int    `json:"limit,omitempty" jsonschema:"Max hits (default 10, max 60)"`
 }
 
 func (s *Service) regSearch(srv *sdkmcp.Server) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	sdkmcp.AddTool[searchArgs, any](srv, &sdkmcp.Tool{
 		Name:        "wa_search",
-		Description: "1-call FTS5 search with filters (chat name/JID, sender, msg_type like voice_note/document/link, relative dates like '7d') and inline surrounding context messages.",
+		Description: "FTS5 search with chat, sender, msg_type, and date filters. Set context_messages=1..5 for surrounding lines.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args searchArgs) (*sdkmcp.CallToolResult, searchOut, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args searchArgs) (*sdkmcp.CallToolResult, any, error) {
+		now := time.Now()
 		var chatJID string
 		if c := strings.TrimSpace(args.Chat); c != "" {
 			if s.db.IsBlocked(c) {
-				return nil, searchOut{}, fmt.Errorf("chat %q is blocked by privacy firewall", c)
+				return nil, nil, fmt.Errorf("chat %q is blocked by privacy firewall", c)
 			}
 			exact, candidates := s.db.ResolveChat(c)
 			if exact == nil && len(candidates) > 0 {
-				return nil, searchOut{Ambiguous: true, Candidates: candidates, Count: len(candidates)}, nil
+				return textResult(formatAmbiguous("chat", c, candidates, now)), nil, nil
 			}
 			if exact == nil {
-				return nil, searchOut{}, fmt.Errorf("no chat found matching %q", c)
+				return nil, nil, fmt.Errorf("no chat found matching %q", c)
 			}
 			chatJID = exact.JID
 		}
 
-		now := time.Now()
 		afterTS, err := db.ParseTimeSpec(args.After, now)
 		if err != nil {
-			return nil, searchOut{}, err
+			return nil, nil, err
 		}
 		beforeTS, err := db.ParseTimeSpec(args.Before, now)
 		if err != nil {
-			return nil, searchOut{}, err
+			return nil, nil, err
 		}
-
-		ctxN := args.ContextMessages
-		if ctxN == 0 && strings.TrimSpace(args.Query) != "" {
-			ctxN = 1
+		limit := args.Limit
+		if limit <= 0 {
+			limit = 10
 		}
 		rawHits, err := s.db.SearchMessages(ctx, db.SearchOptions{
 			Query: args.Query, ChatJID: chatJID, Sender: args.Sender, MsgType: args.MsgType,
-			AfterTS: afterTS, BeforeTS: beforeTS, ContextMessages: ctxN, Limit: args.Limit,
+			AfterTS: afterTS, BeforeTS: beforeTS, ContextMessages: args.ContextMessages, Limit: limit,
 		})
 		if err != nil {
-			return nil, searchOut{}, err
+			return nil, nil, err
 		}
-
-		hits := make([]formattedHit, 0, len(rawHits))
-		for _, h := range rawHits {
-			fh := formattedHit{Message: fmtOneMsg(h.Message, true)}
-			if len(h.ContextBefore) > 0 {
-				fh.ContextBefore = fmtMsgs(h.ContextBefore, false)
+		var b strings.Builder
+		fmt.Fprintf(&b, "Search hits (%d):\n", len(rawHits))
+		for i, h := range rawHits {
+			fmt.Fprintf(&b, "%d. %s\n", i+1, fmtCompactMsg(h.Message, now, chatJID == "", 240))
+			for _, m := range h.ContextBefore {
+				fmt.Fprintf(&b, "   prev: %s\n", fmtCompactMsg(m, now, false, 140))
 			}
-			if len(h.ContextAfter) > 0 {
-				fh.ContextAfter = fmtMsgs(h.ContextAfter, false)
+			for _, m := range h.ContextAfter {
+				fmt.Fprintf(&b, "   next: %s\n", fmtCompactMsg(m, now, false, 140))
 			}
-			hits = append(hits, fh)
 		}
-		return nil, searchOut{Query: args.Query, Count: len(hits), Hits: hits}, nil
+		return textResult(strings.TrimRight(b.String(), "\n")), nil, nil
 	})
 }
 
 // --- Tool 4: wa_send (1-call unambiguous send or emoji reaction) ---
 
 type sendArgs struct {
-	Chat       string `json:"chat" jsonschema:"Recipient name, phone number, JID, or @lid (refuses and lists candidates if ambiguous)"`
-	Body       string `json:"body,omitempty" jsonschema:"Text message to send (required unless react_emoji is set)"`
-	ReplyToID  string `json:"reply_to_id,omitempty" jsonschema:"Message ID to quote-reply to (or react to when react_emoji is set)"`
-	ReactEmoji string `json:"react_emoji,omitempty" jsonschema:"Optional emoji reaction (e.g. 👍, ❤️) to apply to reply_to_id"`
-}
-
-type sendOut struct {
-	Status     string    `json:"status"`
-	MessageID  string    `json:"message_id,omitempty"`
-	ChatJID    string    `json:"chat_jid,omitempty"`
-	ChatName   string    `json:"chat_name,omitempty"`
-	Ambiguous  bool      `json:"ambiguous,omitempty"`
-	Candidates []db.Chat `json:"candidates,omitempty"`
+	Chat       string `json:"chat" jsonschema:"Recipient name, phone, JID, or @lid"`
+	Body       string `json:"body,omitempty" jsonschema:"Message text"`
+	ReplyToID  string `json:"reply_to_id,omitempty" jsonschema:"Message ID to reply/react to"`
+	ReactEmoji string `json:"react_emoji,omitempty" jsonschema:"Emoji reaction for reply_to_id"`
 }
 
 func (s *Service) regSend(srv *sdkmcp.Server) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	sdkmcp.AddTool[sendArgs, any](srv, &sdkmcp.Tool{
 		Name:        "wa_send",
-		Description: "Send a WhatsApp message or emoji reaction (accepts name, phone, or JID; refuses if ambiguous). Always confirm recipient and exact wording with the user in chat before calling.",
+		Description: "Send message or emoji reaction (refuses if ambiguous). Confirm recipient & wording first.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args sendArgs) (*sdkmcp.CallToolResult, sendOut, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args sendArgs) (*sdkmcp.CallToolResult, any, error) {
 		target := strings.TrimSpace(args.Chat)
 		if target == "" {
-			return nil, sendOut{}, fmt.Errorf("chat is required")
+			return nil, nil, fmt.Errorf("chat is required")
 		}
 		if s.db.IsBlocked(target) {
-			return nil, sendOut{}, fmt.Errorf("chat %q is blocked by privacy firewall", target)
+			return nil, nil, fmt.Errorf("chat %q is blocked by privacy firewall", target)
 		}
 		exact, candidates := s.db.ResolveChat(target)
 		if exact == nil && len(candidates) > 0 {
-			return nil, sendOut{Status: "ambiguous", Ambiguous: true, Candidates: candidates}, nil
+			return textResult("Ambiguous recipient — NOT sent.\n" + formatAmbiguous("recipient", target, candidates, time.Now())), nil, nil
 		}
 		if exact == nil {
-			return nil, sendOut{}, fmt.Errorf("no recipient found matching %q (pass full phone with country code or JID)", target)
+			return nil, nil, fmt.Errorf("no recipient found matching %q (pass full phone with country code or JID)", target)
 		}
 		if s.db.IsBlocked(exact.JID) {
-			return nil, sendOut{}, fmt.Errorf("chat %q is blocked by privacy firewall", exact.JID)
+			return nil, nil, fmt.Errorf("chat %q is blocked by privacy firewall", exact.JID)
 		}
 		if err := s.checkRateLimit(); err != nil {
-			return nil, sendOut{}, err
+			return nil, nil, err
 		}
 
 		if emoji := strings.TrimSpace(args.ReactEmoji); emoji != "" {
 			msgID, err := s.ctrl.SendReaction(ctx, exact.JID, args.ReplyToID, emoji)
 			if err != nil {
-				return nil, sendOut{}, err
+				return nil, nil, err
 			}
-			return nil, sendOut{Status: "reacted", MessageID: msgID, ChatJID: exact.JID, ChatName: exact.Name}, nil
+			return textResult(fmt.Sprintf("Reacted %s in %s to %s (id:%s)", emoji, fmtChatLabel(exact.Name, exact.JID), args.ReplyToID, msgID)), nil, nil
 		}
 
 		msgID, err := s.ctrl.SendText(ctx, exact.JID, args.Body, args.ReplyToID)
 		if err != nil {
-			return nil, sendOut{}, err
+			return nil, nil, err
 		}
-		return nil, sendOut{Status: "sent", MessageID: msgID, ChatJID: exact.JID, ChatName: exact.Name}, nil
+		return textResult(fmt.Sprintf("Sent to %s (id:%s)", fmtChatLabel(exact.Name, exact.JID), msgID)), nil, nil
 	})
 }
 
 // --- Tool 5: wa_pair (inline PNG + compact Unicode QR or 8-digit phone code) ---
 
 type pairArgs struct {
-	Phone string `json:"phone,omitempty" jsonschema:"Optional international phone number with country code (digits only, e.g. 919876543210) for an 8-digit pairing code"`
-	Reset bool   `json:"reset,omitempty" jsonschema:"If true, unlink any existing session and start a fresh pairing flow"`
+	Phone string `json:"phone,omitempty" jsonschema:"Phone digits with country code (e.g. 919876543210) for 8-digit code"`
+	Reset bool   `json:"reset,omitempty" jsonschema:"Unlink session first"`
 }
 
 func (s *Service) regPair(srv *sdkmcp.Server) {
 	sdkmcp.AddTool[pairArgs, any](srv, &sdkmcp.Tool{
 		Name:        "wa_pair",
-		Description: "Link WhatsApp directly in chat. Returns an inline PNG QR image + compact text QR, or an 8-digit pairing code when phone is provided.",
+		Description: "Link WhatsApp in chat via PNG + text QR or 8-digit phone code.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args pairArgs) (*sdkmcp.CallToolResult, any, error) {
 		phone := strings.TrimSpace(args.Phone)
@@ -561,39 +583,32 @@ func (s *Service) regPair(srv *sdkmcp.Server) {
 
 type firewallArgs struct {
 	Action string `json:"action" jsonschema:"Action: list, block, or unblock"`
-	Chat   string `json:"chat,omitempty" jsonschema:"Chat name, phone number, JID, or @lid to block or unblock"`
-}
-
-type firewallOut struct {
-	Action       string    `json:"action"`
-	ChatJID      string    `json:"chat_jid,omitempty"`
-	Ambiguous    bool      `json:"ambiguous,omitempty"`
-	Candidates   []db.Chat `json:"candidates,omitempty"`
-	BlockedChats []db.Chat `json:"blocked_chats"`
+	Chat   string `json:"chat,omitempty" jsonschema:"Chat name, phone, JID, or @lid"`
 }
 
 func (s *Service) regFirewall(srv *sdkmcp.Server) {
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+	sdkmcp.AddTool[firewallArgs, any](srv, &sdkmcp.Tool{
 		Name:        "wa_firewall",
-		Description: "Manage the privacy firewall in chat: list, block, or unblock a chat by name, phone, or JID.",
+		Description: "Privacy firewall in chat: list, block, or unblock a chat by name, phone, or JID.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), OpenWorldHint: boolPtr(false)},
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args firewallArgs) (*sdkmcp.CallToolResult, firewallOut, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args firewallArgs) (*sdkmcp.CallToolResult, any, error) {
 		action := strings.ToLower(strings.TrimSpace(args.Action))
 		if action == "" {
 			action = "list"
 		}
-		var resolvedJID string
+		var statusLine string
 		switch action {
 		case "list":
+			statusLine = "Firewall status:"
 		case "block", "unblock":
 			c := strings.TrimSpace(args.Chat)
 			if c == "" {
-				return nil, firewallOut{}, fmt.Errorf("chat is required for %q", action)
+				return nil, nil, fmt.Errorf("chat is required for %q", action)
 			}
+			var resolvedJID string
 			if action == "unblock" && strings.Contains(c, "@") {
 				resolvedJID = s.db.ResolveLID(c)
 			} else if action == "unblock" {
-				// Check blocked list directly by name/phone/JID.
 				blockedList, _ := s.db.BlockedChats(ctx)
 				cLow := strings.ToLower(c)
 				for _, b := range blockedList {
@@ -603,30 +618,39 @@ func (s *Service) regFirewall(srv *sdkmcp.Server) {
 					}
 				}
 				if resolvedJID == "" {
-					return nil, firewallOut{}, fmt.Errorf("no blocked chat found matching %q", c)
+					return nil, nil, fmt.Errorf("no blocked chat found matching %q", c)
 				}
 			} else {
 				exact, candidates := s.db.ResolveChat(c)
 				if exact == nil && len(candidates) > 0 {
-					blocked, _ := s.db.BlockedChats(ctx)
-					return nil, firewallOut{Action: action, Ambiguous: true, Candidates: candidates, BlockedChats: blocked}, nil
+					return textResult(formatAmbiguous("chat", c, candidates, time.Now())), nil, nil
 				}
 				if exact == nil {
-					return nil, firewallOut{}, fmt.Errorf("no chat found matching %q", c)
+					return nil, nil, fmt.Errorf("no chat found matching %q", c)
 				}
 				resolvedJID = exact.JID
 			}
 			if err := s.db.SetChatBlocked(ctx, resolvedJID, action == "block"); err != nil {
-				return nil, firewallOut{}, err
+				return nil, nil, err
+			}
+			if action == "block" {
+				statusLine = fmt.Sprintf("Blocked %s", resolvedJID)
+			} else {
+				statusLine = fmt.Sprintf("Unblocked %s", resolvedJID)
 			}
 		default:
-			return nil, firewallOut{}, fmt.Errorf("unknown action %q (expected list, block, or unblock)", action)
+			return nil, nil, fmt.Errorf("unknown action %q (expected list, block, or unblock)", action)
 		}
 		blocked, err := s.db.BlockedChats(ctx)
 		if err != nil {
-			return nil, firewallOut{}, err
+			return nil, nil, err
 		}
-		return nil, firewallOut{Action: action, ChatJID: resolvedJID, BlockedChats: blocked}, nil
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s\nBlocked chats (%d):", statusLine, len(blocked))
+		for _, ch := range blocked {
+			fmt.Fprintf(&b, "\n- %s", fmtChatLabel(ch.Name, ch.JID))
+		}
+		return textResult(b.String()), nil, nil
 	})
 }
 
@@ -705,12 +729,38 @@ func CallTool(ctx context.Context, mcpURL, token, name string, args map[string]a
 	return sess.CallTool(cCtx, &sdkmcp.CallToolParams{Name: name, Arguments: args})
 }
 
-func RunStdioProxy(ctx context.Context, resolveEndpoint func() string, ensureDaemon func() (string, error), token string, in io.Reader, out io.Writer) error {
+func ReadResource(ctx context.Context, mcpURL, token, uri string) (string, error) {
+	cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	sess, err := connectClient(cCtx, mcpURL, token)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = sess.Close() }()
+	res, err := sess.ReadResource(cCtx, &sdkmcp.ReadResourceParams{URI: uri})
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for _, c := range res.Contents {
+		b.WriteString(c.Text)
+	}
+	return b.String(), nil
+}
+
+func RunStdioProxy(ctx context.Context, resolveEndpoint func() string, ensureDaemon func() (string, error), refreshToken func() string, token string, in io.Reader, out io.Writer) error {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return fmt.Errorf("token is required")
 	}
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := &http.Client{
+		Timeout: 60 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        8,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     90 * time.Second,
+		},
+	}
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 
@@ -727,6 +777,12 @@ func RunStdioProxy(ctx context.Context, resolveEndpoint func() string, ensureDae
 		if err != nil && ensureDaemon != nil {
 			if newEp, startErr := ensureDaemon(); startErr == nil && newEp != "" {
 				ep = newEp
+				resp, body, err = postRPC(ctx, client, ep, token, line)
+			}
+		}
+		if err == nil && resp.StatusCode == http.StatusUnauthorized && refreshToken != nil {
+			if newTok := strings.TrimSpace(refreshToken()); newTok != "" && newTok != token {
+				token = newTok
 				resp, body, err = postRPC(ctx, client, ep, token, line)
 			}
 		}
@@ -783,31 +839,131 @@ func writeRPCError(out io.Writer, reqLine []byte, code int, msg string) {
 	}
 }
 
-func fmtOneMsg(m db.Message, includeChat bool) formattedMsg {
+func fmtCompactTime(ts int64, now time.Time) string {
+	if ts <= 0 {
+		return "-"
+	}
+	t := time.Unix(ts, 0).In(now.Location())
+	ny, nm, nd := now.Date()
+	ty, tm, td := t.Date()
+	if ny == ty && nm == tm && nd == td {
+		return t.Format("15:04")
+	}
+	if ts <= now.Unix() && now.Sub(t) < 6*24*time.Hour {
+		return t.Format("Mon 15:04")
+	}
+	if ny == ty {
+		return t.Format("Jan 2 15:04")
+	}
+	return t.Format("2006-01-02 15:04")
+}
+
+func fmtWait(mins int64) string {
+	if mins < 60 {
+		return fmt.Sprintf("%dm", mins)
+	}
+	if mins < 24*60 {
+		return fmt.Sprintf("%dh", mins/60)
+	}
+	return fmt.Sprintf("%dd", mins/(24*60))
+}
+
+func fmtChatLabel(name, jid string) string {
+	if name == "" || name == jid {
+		return jid
+	}
+	return name + " (" + jid + ")"
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "..."
+}
+
+func fmtCompactMsg(m db.Message, now time.Time, includeChat bool, maxRunes int) string {
 	sender := m.SenderName
 	if m.FromMe {
 		sender = "Me"
 	} else if sender == "" {
 		sender = m.SenderJID
 	}
-	fm := formattedMsg{
-		ID: m.ID, Time: time.Unix(m.Timestamp, 0).Format(time.RFC3339), Timestamp: m.Timestamp,
-		Sender: sender, FromMe: m.FromMe, Type: m.MsgType,
-		Text: db.RedactOTP(m.Body), Caption: db.RedactOTP(m.MediaCaption),
-		Filename: m.MediaFilename, Transcript: db.RedactOTP(m.Transcript), ReplyToID: m.ReplyToID,
+
+	body := db.RedactOTP(strings.ReplaceAll(strings.TrimSpace(m.Body), "\n", " "))
+	capText := db.RedactOTP(strings.ReplaceAll(strings.TrimSpace(m.MediaCaption), "\n", " "))
+	trans := db.RedactOTP(strings.ReplaceAll(strings.TrimSpace(m.Transcript), "\n", " "))
+
+	var content string
+	if m.MsgType != "" && m.MsgType != "text" {
+		switch m.MsgType {
+		case "document":
+			if m.MediaFilename != "" {
+				content = "[document: " + m.MediaFilename + "]"
+			} else {
+				content = "[document]"
+			}
+		default:
+			if body != "" {
+				content = body
+			} else {
+				content = "[" + m.MsgType + "]"
+			}
+		}
+		if capText != "" {
+			content += " " + capText
+		}
+		if trans != "" {
+			content += " " + trans
+		}
+	} else {
+		content = body
+		if content == "" && capText != "" {
+			content = capText
+		}
+		if content == "" {
+			content = "[empty]"
+		}
 	}
+	content = truncateRunes(content, maxRunes)
+
+	var b strings.Builder
+	b.WriteByte('[')
+	b.WriteString(fmtCompactTime(m.Timestamp, now))
+	b.WriteString("] ")
+	b.WriteString(sender)
 	if includeChat {
-		fm.ChatJID, fm.ChatName = m.ChatJID, m.ChatName
+		b.WriteString(" in ")
+		b.WriteString(fmtChatLabel(m.ChatName, m.ChatJID))
 	}
-	return fm
+	b.WriteString(": ")
+	b.WriteString(content)
+	if m.ReplyToID != "" {
+		b.WriteString(" (reply:")
+		b.WriteString(m.ReplyToID)
+		b.WriteByte(')')
+	}
+	b.WriteString(" (id:")
+	b.WriteString(m.ID)
+	b.WriteByte(')')
+	return b.String()
 }
 
-func fmtMsgs(msgs []db.Message, includeChat bool) []formattedMsg {
-	out := make([]formattedMsg, 0, len(msgs))
-	for _, m := range msgs {
-		out = append(out, fmtOneMsg(m, includeChat))
+func formatAmbiguous(kind, query string, candidates []db.Chat, now time.Time) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Ambiguous %s %q — specify exact JID or full name:\n", kind, query)
+	for _, c := range candidates {
+		phone := c.Phone
+		if phone == "" {
+			phone = "-"
+		}
+		fmt.Fprintf(&b, "- %s | phone:%s | last:%s\n", fmtChatLabel(c.Name, c.JID), phone, fmtCompactTime(c.LastMessageAt, now))
 	}
-	return out
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func extractBearer(r *http.Request) string {
