@@ -191,6 +191,18 @@ func TestResolveChatBriefAndContextSearch(t *testing.T) {
 	if err := d.UpdateMessageBody(ctx, "915555555555@s.whatsapp.net", "w1", "Edited staging deploy"); err != nil {
 		t.Fatal(err)
 	}
+	if err := d.UpdateMessageBody(ctx, "915555555555@s.whatsapp.net", "img1", "Updated diagram caption"); err != nil {
+		t.Fatal(err)
+	}
+	if editedImg, err := d.GetMessage(ctx, "915555555555@s.whatsapp.net", "img1"); err != nil || editedImg == nil || editedImg.MediaCaption != "Updated diagram caption" || editedImg.Body != "" {
+		t.Fatalf("expected image edit to update media_caption without polluting body, got %+v err=%v", editedImg, err)
+	}
+	if err := d.MarkMessageDeleted(ctx, "915555555555@s.whatsapp.net", "img1"); err != nil {
+		t.Fatal(err)
+	}
+	if chAfterDel, err := d.GetChat(ctx, "915555555555@s.whatsapp.net"); err != nil || chAfterDel == nil || chAfterDel.LastMessageText != "[deleted]" {
+		t.Fatalf("expected chat last_message_preview to refresh to [deleted], got %+v err=%v", chAfterDel, err)
+	}
 	if err := d.MarkMessageDeleted(ctx, "915555555555@s.whatsapp.net", "w1"); err != nil {
 		t.Fatal(err)
 	}
