@@ -10,9 +10,14 @@ Use this skill when the user wants to connect their WhatsApp account or interact
 ## Setup (if WhatsApp MCP tools are not yet loaded)
 
 1. Check if `waconnect` is installed (`command -v waconnect || ls ~/.local/bin/waconnect`).
-2. If missing, run `./install.sh` (from repo checkout) or:
+2. If missing, run `./install.sh` (from repo checkout) or download the zero-dependency prebuilt binary:
    ```bash
+   # macOS / Linux
    curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
+   ```
+   ```powershell
+   # Windows
+   irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
    ```
 3. Run the non-blocking auto-connector:
    ```bash
