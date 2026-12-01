@@ -194,6 +194,65 @@ func TestResolveChatBriefAndContextSearch(t *testing.T) {
 	if err := d.MarkMessageDeleted(ctx, "915555555555@s.whatsapp.net", "w1"); err != nil {
 		t.Fatal(err)
 	}
+
+	// Verify O(1) in-memory group sender resolution (zero SQL JOIN), raw-JID clobber protection,
+	// redacted phone placeholder backfill, and sender search by contact name.
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{
+			{JID: "916666666666@s.whatsapp.net", Phone: "916666666666", Name: "+91∙∙∙∙∙∙∙∙66", LastMessageAt: now - 1},
+		},
+		Contacts: []db.Contact{
+			{JID: "916666666666@s.whatsapp.net", Phone: "916666666666", PushName: "Chitra Push"},
+			{JID: "917777777777@s.whatsapp.net", Phone: "917777777777", FullName: "Chitra Accounts"},
+		},
+		Messages: []db.Message{{
+			ChatJID: "120363000000@g.us", ID: "hist1",
+			SenderJID: "917777777777@s.whatsapp.net", SenderName: "917777777777@s.whatsapp.net",
+			Timestamp: now - 1, MsgType: "document", MediaFilename: "tally.pdf",
+			MediaDirectPath: "/v/t62/doc", MediaKey: []byte{9, 8, 7},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if chRedacted, err := d.GetChat(ctx, "916666666666@s.whatsapp.net"); err != nil || chRedacted == nil || chRedacted.Name != "Chitra Push" {
+		t.Fatalf("expected redacted phone placeholder to be replaced with push name, got %+v err=%v", chRedacted, err)
+	}
+	grpMsg, err := d.GetMessage(ctx, "120363000000@g.us", "hist1")
+	if err != nil || grpMsg == nil || grpMsg.SenderName != "Chitra Accounts" {
+		t.Fatalf("GetMessage in-memory contact resolution failed: msg=%+v err=%v", grpMsg, err)
+	}
+	grpThread, err := d.ReadThread(ctx, "120363000000@g.us", 10, 0, 0)
+	if err != nil || len(grpThread) != 1 || grpThread[0].SenderName != "Chitra Accounts" {
+		t.Fatalf("ReadThread in-memory contact resolution failed: %+v err=%v", grpThread, err)
+	}
+	senderHits, err := d.SearchMessages(ctx, db.SearchOptions{Sender: "Chitra Accounts", Limit: 5})
+	if err != nil || len(senderHits) != 1 || senderHits[0].Message.ID != "hist1" {
+		t.Fatalf("SearchMessages by contact sender name failed: hits=%+v err=%v", senderHits, err)
+	}
+
+	// Verify SyncExternalFirewall picks up CLI block/unblock across separate DB handles immediately.
+	dbPath := t.TempDir() + "/fw_sync.db"
+	d1, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d1.Close()
+	d2, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+
+	_ = d1.SetChatBlocked(ctx, "911111111111@s.whatsapp.net", true)
+	d2.SyncExternalFirewall(ctx)
+	if !d2.IsBlocked("911111111111@s.whatsapp.net") {
+		t.Fatal("expected d2 to observe external block via SyncExternalFirewall")
+	}
+	_ = d2.SetChatBlocked(ctx, "911111111111@s.whatsapp.net", false)
+	d1.SyncExternalFirewall(ctx)
+	if d1.IsBlocked("911111111111@s.whatsapp.net") {
+		t.Fatal("expected d1 to observe external unblock via SyncExternalFirewall")
+	}
 }
 
 func BenchmarkUpsertBatch1000(b *testing.B) {
