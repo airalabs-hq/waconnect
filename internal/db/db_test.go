@@ -3,6 +3,8 @@ package db_test
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -156,6 +158,41 @@ func TestResolveChatBriefAndContextSearch(t *testing.T) {
 	prevs := d.ReplyPreviews(ctx, "915555555555@s.whatsapp.net", []string{"w1"})
 	if prevs["w1"] == "" || prevs["w1"] != "Deployed the staging cluster successfully" {
 		t.Fatalf("unexpected ReplyPreviews: %+v", prevs)
+	}
+
+	// Verify streaming Export (md, json, jsonl, csv, txt) enforces firewall & OTP redaction.
+	expDir := t.TempDir()
+	for _, fm := range []string{"md", "json", "jsonl", "csv", "txt"} {
+		res, err := d.Export(ctx, db.ExportOptions{Format: fm, OutputDir: expDir})
+		if err != nil || res.MessageCount == 0 {
+			t.Fatalf("Export(%s) failed: err=%v res=%+v", fm, err, res)
+		}
+		raw, err := os.ReadFile(res.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "Family secret details") {
+			t.Fatalf("Export(%s) leaked blocked chat!", fm)
+		}
+	}
+
+	// Verify GetMessage returns stored media download pointers + Update/Delete mutations.
+	if err := d.UpsertMessage(ctx, db.Message{
+		ChatJID: "915555555555@s.whatsapp.net", ID: "img1", SenderJID: "915555555555@s.whatsapp.net",
+		Timestamp: now - 2, MsgType: "image", MediaCaption: "Diagram", MediaMime: "image/png",
+		MediaDirectPath: "/v/t62/img", MediaKey: []byte{1, 2, 3}, MediaFileLength: 4096,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotMsg, err := d.GetMessage(ctx, "915555555555@s.whatsapp.net", "img1")
+	if err != nil || gotMsg == nil || gotMsg.MediaDirectPath != "/v/t62/img" || len(gotMsg.MediaKey) != 3 {
+		t.Fatalf("GetMessage missing media pointers: %+v (err=%v)", gotMsg, err)
+	}
+	if err := d.UpdateMessageBody(ctx, "915555555555@s.whatsapp.net", "w1", "Edited staging deploy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkMessageDeleted(ctx, "915555555555@s.whatsapp.net", "w1"); err != nil {
+		t.Fatal(err)
 	}
 }
 
