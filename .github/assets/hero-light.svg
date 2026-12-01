@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 460" width="1040" height="460" fill="none">
+  <defs>
+    <linearGradient id="canvasBgL" x1="0" y1="0" x2="1040" y2="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#f1f5f9"/>
+    </linearGradient>
+    <radialGradient id="topGlowL" cx="24%" cy="0%" r="55%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="rightGlowL" cx="85%" cy="85%" r="50%">
+      <stop offset="0%" stop-color="#0284c7" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0284c7" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="1" y="1" width="1038" height="458" rx="18" fill="url(#canvasBgL)" stroke="#dbe4ee" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1038" height="458" rx="18" fill="url(#topGlowL)"/>
+  <rect x="1" y="1" width="1038" height="458" rx="18" fill="url(#rightGlowL)"/>
+
+  <!-- LEFT WINDOW: AI Agent Chat Session -->
+  <rect x="24" y="24" width="560" height="412" rx="14" fill="#ffffff" stroke="#dbe4ee" stroke-width="1.2"/>
+  <!-- Window chrome -->
+  <rect x="24" y="24" width="560" height="38" rx="14" fill="#f8fafc"/>
+  <rect x="24" y="48" width="560" height="14" fill="#f8fafc"/>
+  <line x1="24" y1="62" x2="584" y2="62" stroke="#e2e8f0" stroke-width="1"/>
+  <circle cx="44" cy="43" r="5" fill="#cbd5e1"/>
+  <circle cx="60" cy="43" r="5" fill="#cbd5e1"/>
+  <circle cx="76" cy="43" r="5" fill="#cbd5e1"/>
+  <text x="96" y="47" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">AI Agent Session</text>
+  <rect x="444" y="33" width="124" height="20" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-opacity="0.35" stroke-width="1"/>
+  <circle cx="458" cy="43" r="3.5" fill="#10b981"/>
+  <text x="468" y="47" fill="#047857" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600">whatsapp · mcp</text>
+
+  <!-- User prompt bubble -->
+  <rect x="116" y="78" width="448" height="38" rx="10" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="132" y="102" fill="#0f172a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">"Catch up on WhatsApp and grab the PDF Rahul sent"</text>
+
+  <!-- Tool call 1 pill -->
+  <rect x="42" y="130" width="290" height="26" rx="7" fill="#ecfdf5" stroke="#10b981" stroke-opacity="0.35" stroke-width="1"/>
+  <circle cx="56" cy="143" r="3.5" fill="#10b981"/>
+  <text x="68" y="147" fill="#047857" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">wa_brief()</text>
+  <text x="158" y="147" fill="#059669" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11">0.40ms · 403 tokens</text>
+
+  <!-- Compact response card -->
+  <rect x="42" y="166" width="522" height="146" rx="10" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="58" y="188" fill="#047857" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600">WA connected · 66 chats · 16,490 msgs · 1 blocked</text>
+  <line x1="58" y1="198" x2="548" y2="198" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="58" y="218" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">UNREPLIED DIRECT (2)</text>
+  <text x="58" y="238" fill="#0f172a" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11.5">• Rahul Sharma (4m): [document: invoice_nov.pdf] Shipping at 9pm?</text>
+  <text x="58" y="256" fill="#334155" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11.5">• Priya Menon (22m): Bank alert — OTP is [REDACTED_OTP]</text>
+  <text x="58" y="280" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">ACTIVE GROUPS (24h)</text>
+  <text x="58" y="298" fill="#334155" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11.5">• Product Team (14 msgs): "v0.6.1 checks passed!" (re "Ready?")</text>
+
+  <!-- Tool call 2 pill -->
+  <rect x="42" y="324" width="356" height="26" rx="7" fill="#ecfdf5" stroke="#10b981" stroke-opacity="0.35" stroke-width="1"/>
+  <circle cx="56" cy="337" r="3.5" fill="#10b981"/>
+  <text x="68" y="341" fill="#047857" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">wa_media("Rahul", "m42")</text>
+  <text x="262" y="341" fill="#059669" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11">saved · cached</text>
+
+  <!-- Result + security pills -->
+  <text x="44" y="376" fill="#0f172a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5">Saved <tspan fill="#0369a1" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11.5">invoice_nov.pdf</tspan> (148 KB). Want me to reply to Rahul?</text>
+
+  <!-- Bottom guardrail badges -->
+  <rect x="42" y="394" width="156" height="24" rx="6" fill="#f1f5f9" stroke="#dbe4ee" stroke-width="1"/>
+  <text x="120" y="410" text-anchor="middle" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">OTP Auto-Scrub</text>
+  <rect x="210" y="394" width="186" height="24" rx="6" fill="#f1f5f9" stroke="#dbe4ee" stroke-width="1"/>
+  <text x="303" y="410" text-anchor="middle" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">CLI-Only Firewall Unblock</text>
+  <rect x="408" y="394" width="156" height="24" rx="6" fill="#f1f5f9" stroke="#dbe4ee" stroke-width="1"/>
+  <text x="486" y="410" text-anchor="middle" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Inline QR in Chat</text>
+
+  <!-- RIGHT COLUMN: Metrics Grid + Local Hub Card -->
+  <!-- Metric 1 -->
+  <rect x="604" y="24" width="200" height="94" rx="14" fill="#ffffff" stroke="#dbe4ee" stroke-width="1.2"/>
+  <text x="622" y="50" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">TOOLS/LIST OVERHEAD</text>
+  <text x="622" y="84" fill="#059669" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="28" font-weight="700">0.13 ms</text>
+  <text x="622" y="104" fill="#64748b" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11">4,397 B · 8 tools</text>
+
+  <!-- Metric 2 -->
+  <rect x="816" y="24" width="200" height="94" rx="14" fill="#ffffff" stroke="#dbe4ee" stroke-width="1.2"/>
+  <text x="834" y="50" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">CHAT RESOLUTION</text>
+  <text x="834" y="84" fill="#0284c7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="28" font-weight="700">161 ns</text>
+  <text x="834" y="104" fill="#64748b" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11">fuzzy · token · typo</text>
+
+  <!-- Metric 3 -->
+  <rect x="604" y="130" width="200" height="94" rx="14" fill="#ffffff" stroke="#dbe4ee" stroke-width="1.2"/>
+  <text x="622" y="156" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">INBOX BRIEF (HTTP)</text>
+  <text x="622" y="190" fill="#0f172a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="28" font-weight="700">0.40 ms</text>
+  <text x="622" y="210" fill="#64748b" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11">1,613 B · 32x leaner</text>
+
+  <!-- Metric 4 -->
+  <rect x="816" y="130" width="200" height="94" rx="14" fill="#ffffff" stroke="#dbe4ee" stroke-width="1.2"/>
+  <text x="834" y="156" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">RUNTIME DEPS</text>
+  <text x="834" y="190" fill="#0f172a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="28" font-weight="700">Zero</text>
+  <text x="834" y="210" fill="#64748b" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11">1 static Go binary</text>
+
+  <!-- Bottom Right Card: Multi-Agent Local Hub -->
+  <rect x="604" y="236" width="412" height="200" rx="14" fill="#ffffff" stroke="#dbe4ee" stroke-width="1.2"/>
+  <text x="624" y="264" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">ONE LOCAL DAEMON · ALL AI AGENTS</text>
+  <rect x="624" y="278" width="372" height="42" rx="9" fill="#ecfdf5" stroke="#10b981" stroke-opacity="0.38" stroke-width="1"/>
+  <circle cx="642" cy="299" r="4.5" fill="#10b981"/>
+  <text x="656" y="303" fill="#064e3b" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="600">127.0.0.1:18742/mcp</text>
+  <text x="844" y="303" fill="#047857" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11">SQLite WAL + FTS5</text>
+
+  <!-- Agent chips row 1 -->
+  <rect x="624" y="336" width="116" height="32" rx="8" fill="#f8fafc" stroke="#dbe4ee" stroke-width="1"/>
+  <text x="682" y="356" text-anchor="middle" fill="#1e293b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500">Claude Code</text>
+
+  <rect x="752" y="336" width="116" height="32" rx="8" fill="#f8fafc" stroke="#dbe4ee" stroke-width="1"/>
+  <text x="810" y="356" text-anchor="middle" fill="#1e293b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500">Cursor</text>
+
+  <rect x="880" y="336" width="116" height="32" rx="8" fill="#f8fafc" stroke="#dbe4ee" stroke-width="1"/>
+  <text x="938" y="356" text-anchor="middle" fill="#1e293b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500">Antigravity</text>
+
+  <!-- Agent chips row 2 -->
+  <rect x="624" y="380" width="88" height="32" rx="8" fill="#f8fafc" stroke="#dbe4ee" stroke-width="1"/>
+  <text x="668" y="400" text-anchor="middle" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500">Codex</text>
+
+  <rect x="722" y="380" width="94" height="32" rx="8" fill="#f8fafc" stroke="#dbe4ee" stroke-width="1"/>
+  <text x="769" y="400" text-anchor="middle" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500">Gemini CLI</text>
+
+  <rect x="826" y="380" width="80" height="32" rx="8" fill="#f8fafc" stroke="#dbe4ee" stroke-width="1"/>
+  <text x="866" y="400" text-anchor="middle" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500">VS Code</text>
+
+  <rect x="916" y="380" width="80" height="32" rx="8" fill="#f8fafc" stroke="#dbe4ee" stroke-width="1"/>
+  <text x="956" y="400" text-anchor="middle" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500">OpenClaw</text>
+</svg>
