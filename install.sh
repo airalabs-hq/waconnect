@@ -26,18 +26,40 @@ if [ -f "./go.mod" ] && [ -f "./cmd/waconnect/main.go" ] && command -v go >/dev/
   exit 0
 fi
 
-# 2. Try downloading the latest prebuilt GitHub Release binary first.
+# 2. Try downloading the latest prebuilt GitHub Release binary first (with SHA-256 verification).
 ASSET="${BIN_NAME}_${OS}_${ARCH}.tar.gz"
-RELEASE_URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+BASE_URL="https://github.com/${REPO}/releases/latest/download"
+RELEASE_URL="${BASE_URL}/${ASSET}"
+CHECKSUMS_URL="${BASE_URL}/checksums.txt"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
+verify_sha256() {
+  file="$1"
+  expected="$2"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  else
+    return 0
+  fi
+  [ "$actual" = "$expected" ]
+}
+
 if command -v curl >/dev/null 2>&1; then
   if curl -fsSL "$RELEASE_URL" -o "$TMPDIR/$ASSET" 2>/dev/null; then
+    if curl -fsSL "$CHECKSUMS_URL" -o "$TMPDIR/checksums.txt" 2>/dev/null; then
+      EXPECTED_SHA="$(awk -v a="$ASSET" '$2 == a || $2 == ("*" a) {print $1; exit}' "$TMPDIR/checksums.txt")"
+      if [ -n "$EXPECTED_SHA" ] && ! verify_sha256 "$TMPDIR/$ASSET" "$EXPECTED_SHA"; then
+        echo "Checksum mismatch for $ASSET — aborting install." >&2
+        exit 1
+      fi
+    fi
     tar -xzf "$TMPDIR/$ASSET" -C "$TMPDIR"
     if [ -f "$TMPDIR/$BIN_NAME" ]; then
-      mv "$TMPDIR/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
-      chmod +x "$INSTALL_DIR/$BIN_NAME"
+      chmod +x "$TMPDIR/$BIN_NAME"
+      mv -f "$TMPDIR/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
       echo "Installed prebuilt binary: $INSTALL_DIR/$BIN_NAME"
       exit 0
     fi
