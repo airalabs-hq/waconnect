@@ -1,0 +1,30 @@
+# waconnect — Agent Quick-Connect Instructions
+
+Goal: Connect the current AI agent to the user's personal WhatsApp via a 100% pure-MCP, single-binary local server (`127.0.0.1:18742`, auto-picks free loopback port if busy).
+
+## Install & Connect (2 non-blocking commands)
+
+1. Install binary (pure Go, zero CGO/Python/Node/Docker/web UI):
+   curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
+   (Or inside a local clone: ./install.sh)
+
+2. Start background daemon, mint a scoped Bearer token, auto-configure this agent, and verify MCP tools:
+   ~/.local/bin/waconnect connect --agent auto --json
+
+## Interpreting Output
+
+- status == "connected":
+  MCP server is running, WhatsApp is paired, and tools/list was verified.
+  Check configured_agents[].reload_hint if your host requires reloading MCP config.
+
+- status == "awaiting_qr_scan":
+  The daemon is running and MCP is wired, but WhatsApp needs a one-time link.
+  1. Call the `wa_pair` MCP tool directly in chat — it returns an inline PNG QR code + compact text QR (or pass `phone="<countrycode+number>"` to `wa_pair` for an 8-digit pairing code).
+  2. Once the user scans/enters the code, call `wa_status` (or run `~/.local/bin/waconnect status --wait 120s --json`) to confirm pairing completed.
+
+## Safe Usage Rules
+
+- Always call `wa_resolve_contact` or `wa_list_chats` to get the exact `chat_jid` before reading or sending.
+- Prefer `wa_unreplied` and `wa_group_digest` over dumping long threads.
+- Always show the recipient and exact message wording to the user and get confirmation in chat before calling `wa_send_message`.
+- Use `wa_firewall` (`list`, `block`, `unblock`) whenever the user asks to hide sensitive chats from AI access.
