@@ -100,6 +100,24 @@ func TestResolveChatBriefAndContextSearch(t *testing.T) {
 	if !foundM2 {
 		t.Fatal("missing m2 hit")
 	}
+
+	// Verify UpsertBatch contact-last ordering upgrades chat name over phone/push name,
+	// and BackfillChatNames populates chats inserted before contacts exist.
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{{JID: "914444444444@s.whatsapp.net", Phone: "914444444444", Name: "914444444444", LastMessageAt: now - 5}},
+		Contacts: []db.Contact{{
+			JID: "914444444444@s.whatsapp.net", Phone: "914444444444", FullName: "Priya Menon",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if exact, _ := d.ResolveChat("Priya Menon"); exact == nil || exact.Name != "Priya Menon" {
+		t.Fatalf("expected UpsertBatch contact-last backfill for Priya Menon, got %+v", exact)
+	}
+	ch, err := d.GetChat(ctx, "914444444444@s.whatsapp.net")
+	if err != nil || ch == nil || ch.Name != "Priya Menon" {
+		t.Fatalf("expected SQLite chat name upgraded to Priya Menon, got %+v (err=%v)", ch, err)
+	}
 }
 
 func BenchmarkUpsertBatch1000(b *testing.B) {
