@@ -7,8 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/airalabs-hq/waconnect/internal/db"
@@ -114,5 +116,98 @@ func TestExtractMediaMetaAndCachedDownload(t *testing.T) {
 	}, destDir)
 	if err != nil || gotPath != p || string(gotBytes) != "cached-pdf-bytes" {
 		t.Fatalf("expected cached download hit, got path=%q bytes=%q err=%v", gotPath, string(gotBytes), err)
+	}
+}
+
+func TestExtractNestedWrapperPollV3AndProtocolEvents(t *testing.T) {
+	// Nested Ephemeral -> DocumentWithCaption -> DocumentMessage
+	nested := &waE2E.Message{
+		EphemeralMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{
+				DocumentWithCaptionMessage: &waE2E.FutureProofMessage{
+					Message: &waE2E.Message{
+						DocumentMessage: &waE2E.DocumentMessage{
+							FileName: proto.String("design_v2.pdf"),
+							Caption:  proto.String("Updated spec"),
+							Mimetype: proto.String("application/pdf"),
+						},
+					},
+				},
+			},
+		},
+	}
+	mt, _, capTxt, _, fname, _, _, skip := extractContent(nested)
+	if skip || mt != "document" || fname != "design_v2.pdf" || capTxt != "Updated spec" {
+		t.Fatalf("nested unwrap failed: type=%q file=%q cap=%q skip=%v", mt, fname, capTxt, skip)
+	}
+
+	// Modern PollCreationMessageV3
+	pollV3 := &waE2E.Message{
+		PollCreationMessageV3: &waE2E.PollCreationMessage{
+			Name: proto.String("Launch time?"),
+			Options: []*waE2E.PollCreationMessage_Option{
+				{OptionName: proto.String("8pm")},
+				{OptionName: proto.String("9pm")},
+			},
+		},
+	}
+	pmt, pbody, _, _, _, _, _, pskip := extractContent(pollV3)
+	if pskip || pmt != "poll" || !strings.Contains(pbody, "Launch time?") || !strings.Contains(pbody, "8pm / 9pm") {
+		t.Fatalf("PollV3 extract failed: type=%q body=%q skip=%v", pmt, pbody, pskip)
+	}
+
+	// Protocol MESSAGE_EDIT and REVOKE update SQLite in place.
+	database, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	ctx := context.Background()
+	peer := types.NewJID("919876543210", types.DefaultUserServer)
+	_ = database.UpsertMessage(ctx, db.Message{
+		ChatJID: peer.String(), ID: "orig_1", SenderJID: peer.String(), SenderName: "Rahul",
+		Timestamp: 1700000000, MsgType: "text", Body: "Initial typo",
+	})
+	mgr := NewManager(filepath.Join(t.TempDir(), "session.db"), database, nil)
+
+	editEvt := &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: peer}},
+		Message: &waE2E.Message{
+			EditedMessage: &waE2E.FutureProofMessage{
+				Message: &waE2E.Message{
+					ProtocolMessage: &waE2E.ProtocolMessage{
+						Type: waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+						Key:  &waCommon.MessageKey{ID: proto.String("orig_1")},
+						EditedMessage: &waE2E.Message{
+							Conversation: proto.String("Fixed text"),
+						},
+					},
+				},
+			},
+		},
+	}
+	if !mgr.applyProtocolEvent(ctx, editEvt, nil) {
+		t.Fatal("expected edit protocol event to be handled")
+	}
+	got, _ := database.GetMessage(ctx, peer.String(), "orig_1")
+	if got == nil || got.Body != "Fixed text" {
+		t.Fatalf("expected updated body 'Fixed text', got %+v", got)
+	}
+
+	revokeEvt := &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: peer}},
+		Message: &waE2E.Message{
+			ProtocolMessage: &waE2E.ProtocolMessage{
+				Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+				Key:  &waCommon.MessageKey{ID: proto.String("orig_1")},
+			},
+		},
+	}
+	if !mgr.applyProtocolEvent(ctx, revokeEvt, nil) {
+		t.Fatal("expected revoke protocol event to be handled")
+	}
+	got2, _ := database.GetMessage(ctx, peer.String(), "orig_1")
+	if got2 == nil || got2.MsgType != "deleted" || got2.Body != "[deleted]" {
+		t.Fatalf("expected deleted message after revoke, got %+v", got2)
 	}
 }
