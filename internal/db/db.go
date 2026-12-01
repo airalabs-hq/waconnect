@@ -62,20 +62,25 @@ type Chat struct {
 }
 
 type Message struct {
-	ChatJID       string `json:"chat_jid"`
-	ChatName      string `json:"chat_name,omitempty"`
-	ID            string `json:"id"`
-	SenderJID     string `json:"sender_jid"`
-	SenderName    string `json:"sender_name"`
-	FromMe        bool   `json:"from_me"`
-	Timestamp     int64  `json:"timestamp"`
-	MsgType       string `json:"msg_type"`
-	Body          string `json:"body"`
-	MediaCaption  string `json:"media_caption,omitempty"`
-	MediaMime     string `json:"media_mime,omitempty"`
-	MediaFilename string `json:"media_filename,omitempty"`
-	Transcript    string `json:"transcript,omitempty"`
-	ReplyToID     string `json:"reply_to_id,omitempty"`
+	ChatJID         string `json:"chat_jid"`
+	ChatName        string `json:"chat_name,omitempty"`
+	ID              string `json:"id"`
+	SenderJID       string `json:"sender_jid"`
+	SenderName      string `json:"sender_name"`
+	FromMe          bool   `json:"from_me"`
+	Timestamp       int64  `json:"timestamp"`
+	MsgType         string `json:"msg_type"`
+	Body            string `json:"body"`
+	MediaCaption    string `json:"media_caption,omitempty"`
+	MediaMime       string `json:"media_mime,omitempty"`
+	MediaFilename   string `json:"media_filename,omitempty"`
+	MediaDirectPath string `json:"-"`
+	MediaKey        []byte `json:"-"`
+	MediaEncSHA256  []byte `json:"-"`
+	MediaSHA256     []byte `json:"-"`
+	MediaFileLength uint64 `json:"media_file_length,omitempty"`
+	Transcript      string `json:"transcript,omitempty"`
+	ReplyToID       string `json:"reply_to_id,omitempty"`
 }
 
 type Contact struct {
@@ -275,7 +280,7 @@ func (d *DB) Close() error {
 func (d *DB) migrate(ctx context.Context) error {
 	var userVer int
 	_ = d.w.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVer)
-	if userVer == 2 {
+	if userVer >= 3 {
 		return nil
 	}
 
@@ -284,6 +289,28 @@ func (d *DB) migrate(ctx context.Context) error {
 		return fmt.Errorf("migrate begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if userVer == 2 {
+		v3Alters := []string{
+			`ALTER TABLE messages ADD COLUMN media_direct_path TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE messages ADD COLUMN media_key BLOB;`,
+			`ALTER TABLE messages ADD COLUMN media_enc_sha256 BLOB;`,
+			`ALTER TABLE messages ADD COLUMN media_sha256 BLOB;`,
+			`ALTER TABLE messages ADD COLUMN media_file_length INTEGER NOT NULL DEFAULT 0;`,
+			`PRAGMA user_version = 3;`,
+		}
+		for _, s := range v3Alters {
+			if _, err := tx.ExecContext(ctx, s); err != nil {
+				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+					return fmt.Errorf("migrate v3: %w\nSQL: %s", err, s)
+				}
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("migrate v3 commit: %w", err)
+		}
+		return nil
+	}
 
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS chats (
@@ -316,6 +343,11 @@ func (d *DB) migrate(ctx context.Context) error {
 			media_caption TEXT NOT NULL DEFAULT '',
 			media_mime TEXT NOT NULL DEFAULT '',
 			media_filename TEXT NOT NULL DEFAULT '',
+			media_direct_path TEXT NOT NULL DEFAULT '',
+			media_key BLOB,
+			media_enc_sha256 BLOB,
+			media_sha256 BLOB,
+			media_file_length INTEGER NOT NULL DEFAULT 0,
 			transcript TEXT NOT NULL DEFAULT '',
 			reply_to_id TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (chat_jid, id)
@@ -372,7 +404,7 @@ func (d *DB) migrate(ctx context.Context) error {
 			VALUES (new.rowid, new.sender_name, new.body, new.media_caption, new.media_filename, new.transcript);
 		END;`,
 		`INSERT INTO messages_fts(messages_fts) VALUES('rebuild');`,
-		`PRAGMA user_version = 2;`,
+		`PRAGMA user_version = 3;`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
@@ -950,12 +982,17 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 	latestByChat := make(map[string]Message, 32)
 	if len(b.Messages) > 0 {
 		mStmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO messages(chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO messages(chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, media_direct_path, media_key, media_enc_sha256, media_sha256, media_file_length, transcript, reply_to_id)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(chat_jid, id) DO UPDATE SET
 				sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
 				body = CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
 				media_caption = CASE WHEN excluded.media_caption != '' THEN excluded.media_caption ELSE messages.media_caption END,
+				media_direct_path = CASE WHEN excluded.media_direct_path != '' THEN excluded.media_direct_path ELSE messages.media_direct_path END,
+				media_key = CASE WHEN excluded.media_key IS NOT NULL AND length(excluded.media_key) > 0 THEN excluded.media_key ELSE messages.media_key END,
+				media_enc_sha256 = CASE WHEN excluded.media_enc_sha256 IS NOT NULL AND length(excluded.media_enc_sha256) > 0 THEN excluded.media_enc_sha256 ELSE messages.media_enc_sha256 END,
+				media_sha256 = CASE WHEN excluded.media_sha256 IS NOT NULL AND length(excluded.media_sha256) > 0 THEN excluded.media_sha256 ELSE messages.media_sha256 END,
+				media_file_length = CASE WHEN excluded.media_file_length > 0 THEN excluded.media_file_length ELSE messages.media_file_length END,
 				transcript = CASE WHEN excluded.transcript != '' THEN excluded.transcript ELSE messages.transcript END
 		`)
 		if err != nil {
@@ -980,7 +1017,9 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 				continue
 			}
 			if _, err := mStmt.ExecContext(ctx, m.ChatJID, m.ID, m.SenderJID, m.SenderName, boolInt(m.FromMe),
-				m.Timestamp, m.MsgType, m.Body, m.MediaCaption, m.MediaMime, m.MediaFilename, m.Transcript, m.ReplyToID); err != nil {
+				m.Timestamp, m.MsgType, m.Body, m.MediaCaption, m.MediaMime, m.MediaFilename,
+				m.MediaDirectPath, m.MediaKey, m.MediaEncSHA256, m.MediaSHA256, int64(m.MediaFileLength),
+				m.Transcript, m.ReplyToID); err != nil {
 				_ = mStmt.Close()
 				_ = cStmt.Close()
 				return err
@@ -1241,6 +1280,79 @@ func (d *DB) GetChat(ctx context.Context, jid string) (*Chat, error) {
 	}
 	c.IsGroup, c.Archived, c.Blocked, c.LastMessageFromMe = isGroup != 0, archived != 0, blocked != 0, fromMe != 0
 	return &c, nil
+}
+
+// GetMessage returns a single message including encrypted media download pointers.
+func (d *DB) GetMessage(ctx context.Context, chatJID, msgID string) (*Message, error) {
+	resolved := d.ResolveLID(chatJID)
+	row := d.r.QueryRowContext(ctx, `
+		SELECT chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body,
+		       media_caption, media_mime, media_filename, media_direct_path, media_key,
+		       media_enc_sha256, media_sha256, media_file_length, transcript, reply_to_id
+		FROM messages WHERE chat_jid = ? AND id = ? LIMIT 1
+	`, resolved, strings.TrimSpace(msgID))
+	var m Message
+	var fromMe int
+	var fileLen int64
+	if err := row.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
+		&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename,
+		&m.MediaDirectPath, &m.MediaKey, &m.MediaEncSHA256, &m.MediaSHA256, &fileLen,
+		&m.Transcript, &m.ReplyToID); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	m.FromMe = fromMe != 0
+	if fileLen > 0 {
+		m.MediaFileLength = uint64(fileLen)
+	}
+	m.ChatName = d.chatNameCached(m.ChatJID)
+	return &m, nil
+}
+
+func (d *DB) UpdateMessageBody(ctx context.Context, chatJID, msgID, newBody string) error {
+	resolved := d.ResolveLID(chatJID)
+	_, err := d.w.ExecContext(ctx, `UPDATE messages SET body = ? WHERE chat_jid = ? AND id = ?`, newBody, resolved, msgID)
+	return err
+}
+
+func (d *DB) MarkMessageDeleted(ctx context.Context, chatJID, msgID string) error {
+	resolved := d.ResolveLID(chatJID)
+	_, err := d.w.ExecContext(ctx, `UPDATE messages SET body = '[deleted]', media_caption = '', msg_type = 'deleted' WHERE chat_jid = ? AND id = ?`, resolved, msgID)
+	return err
+}
+
+func (d *DB) SetChatArchived(ctx context.Context, jid string, archived bool) error {
+	resolved := d.ResolveLID(jid)
+	now := time.Now().Unix()
+	if _, err := d.w.ExecContext(ctx, `UPDATE chats SET archived = ?, updated_at = ? WHERE jid = ?`, boolInt(archived), now, resolved); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if ch, ok := d.chatsByJID[resolved]; ok {
+		ch.Archived = archived
+		d.chatsByJID[resolved] = ch
+		d.rebuildDirIndexLocked()
+	}
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *DB) SetChatUnread(ctx context.Context, jid string, unread int) error {
+	resolved := d.ResolveLID(jid)
+	now := time.Now().Unix()
+	if _, err := d.w.ExecContext(ctx, `UPDATE chats SET unread_count = ?, updated_at = ? WHERE jid = ?`, unread, now, resolved); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if ch, ok := d.chatsByJID[resolved]; ok {
+		ch.UnreadCount = unread
+		d.chatsByJID[resolved] = ch
+		d.rebuildDirIndexLocked()
+	}
+	d.mu.Unlock()
+	return nil
 }
 
 func (d *DB) ChatSummary(ctx context.Context, chatJID string) ChatSummary {
