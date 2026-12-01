@@ -66,6 +66,7 @@ type Manager struct {
 	lastError   string
 	updatedAt   int64
 	pairCancel  context.CancelFunc
+	closed      bool
 }
 
 func NewManager(sessionDBPath string, database *db.DB, logger *log.Logger) *Manager {
@@ -92,19 +93,44 @@ func (m *Manager) initLocked(ctx context.Context, startQR bool) error {
 		m.state, m.lastError, m.updatedAt = "error", err.Error(), time.Now().Unix()
 		return err
 	}
-	if m.client.Store.ID == nil {
+	cli := m.client
+	if cli.Store.ID == nil {
 		m.state, m.lastError, m.updatedAt = "pairing", "", time.Now().Unix()
 		if startQR {
-			return m.startQRLocked()
+			go m.connectAsync(cli, true)
 		}
 		return nil
 	}
 	m.qrCode, m.qrPNG, m.qrASCII, m.pairingCode, m.lastError = "", nil, "", "", ""
-	if err := m.client.Connect(); err != nil {
-		m.state, m.lastError, m.updatedAt = "error", err.Error(), time.Now().Unix()
-		return fmt.Errorf("connect whatsapp: %w", err)
-	}
+	m.state, m.updatedAt = "connecting", time.Now().Unix()
+	go m.connectAsync(cli, false)
 	return nil
+}
+
+// connectAsync dials WhatsApp in the background so the local HTTP/MCP server starts in <100ms
+// while paired status is already known accurately from the local session store.
+func (m *Manager) connectAsync(cli *whatsmeow.Client, startQR bool) {
+	m.mu.Lock()
+	if m.closed || m.client != cli {
+		m.mu.Unlock()
+		return
+	}
+	if startQR {
+		if err := m.startQRLocked(); err != nil {
+			m.state, m.lastError, m.updatedAt = "error", err.Error(), time.Now().Unix()
+		}
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
+	if err := cli.Connect(); err != nil {
+		m.mu.Lock()
+		if !m.closed && m.client == cli {
+			m.state, m.lastError, m.updatedAt = "error", err.Error(), time.Now().Unix()
+		}
+		m.mu.Unlock()
+	}
 }
 
 func (m *Manager) openClientLocked(ctx context.Context) error {
@@ -194,6 +220,9 @@ func (m *Manager) RestartPairing(ctx context.Context) error {
 	if m.client != nil && m.client.Store.ID != nil {
 		return fmt.Errorf("already paired as %s", m.client.Store.ID.User)
 	}
+	if m.state == "pairing" && m.pairCancel != nil {
+		return nil
+	}
 	if m.client == nil {
 		if err := m.openClientLocked(ctx); err != nil {
 			return err
@@ -229,7 +258,20 @@ func (m *Manager) PairWithPhone(ctx context.Context, phone string) (string, erro
 	cli := m.client
 	m.mu.Unlock()
 
-	time.Sleep(1500 * time.Millisecond)
+	// Wait for WebSocket readiness (50ms polling up to 2s) instead of a blind sleep.
+	readyDeadline := time.Now().Add(2 * time.Second)
+	for !cli.IsConnected() && time.Now().Before(readyDeadline) {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-time.After(150 * time.Millisecond):
+	}
 	code, err := cli.PairPhone(ctx, digits, true, whatsmeow.PairClientChrome, "Chrome (macOS)")
 	if err != nil {
 		m.mu.Lock()
@@ -385,6 +427,7 @@ func (m *Manager) SendReaction(ctx context.Context, chatJID, targetMsgID, emoji 
 func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.closed = true
 	if m.pairCancel != nil {
 		m.pairCancel()
 		m.pairCancel = nil
