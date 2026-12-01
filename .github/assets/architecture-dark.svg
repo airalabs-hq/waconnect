@@ -1,48 +1,63 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" fill="none">
-  <rect x="1" y="1" width="958" height="248" rx="16" fill="#0c1218" stroke="#1e293b" stroke-width="1.2"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 272" width="960" height="272" fill="none">
+  <defs>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="0.9" fill="#262C36" opacity="0.65"/>
+    </pattern>
+  </defs>
 
-  <!-- Left: WhatsApp Phone -->
-  <rect x="28" y="46" width="210" height="158" rx="12" fill="#111923" stroke="#263445" stroke-width="1.2"/>
-  <text x="133" y="78" text-anchor="middle" fill="#34d399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">WHATSAPP</text>
-  <text x="133" y="104" text-anchor="middle" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600">Linked Device</text>
-  <text x="133" y="128" text-anchor="middle" fill="#94a3b8" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11">E2EE via whatsmeow</text>
-  <rect x="52" y="148" width="162" height="32" rx="8" fill="#0f2922" stroke="#10b981" stroke-opacity="0.4" stroke-width="1"/>
-  <text x="133" y="168" text-anchor="middle" fill="#6ee7b7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">QR or 8-Digit Code</text>
+  <!-- Outer studio canvas -->
+  <rect x="0.75" y="0.75" width="958.5" height="270.5" rx="16" fill="#0E1116" stroke="#21262D" stroke-width="1.2"/>
+  <rect x="1" y="1" width="958" height="270" rx="16" fill="url(#grid)"/>
 
-  <!-- Connector Left -> Center -->
-  <line x1="238" y1="125" x2="306" y2="125" stroke="#10b981" stroke-width="2" stroke-dasharray="5 4"/>
-  <polygon points="306,125 298,120 298,130" fill="#10b981"/>
-  <polygon points="238,125 246,120 246,130" fill="#10b981"/>
+  <!-- Left: WhatsApp Linked Device -->
+  <rect x="28" y="48" width="212" height="176" rx="14" fill="#14181F" stroke="#262C36" stroke-width="1.2"/>
+  <text x="48" y="80" fill="#8B919C" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="500">WhatsApp</text>
+  <text x="48" y="104" fill="#F5F5F4" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="-0.3">Linked Device</text>
+  <text x="48" y="126" fill="#8B919C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11">E2EE · whatsmeow</text>
+  <line x1="48" y1="145" x2="220" y2="145" stroke="#242A34" stroke-width="1"/>
+  <rect x="48" y="162" width="172" height="36" rx="9" fill="#0E1116" stroke="#242A34" stroke-width="1"/>
+  <text x="134" y="184" text-anchor="middle" fill="#C4C4CC" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500">Inline QR or 8-digit code</text>
+
+  <!-- Bidirectional connector: WhatsApp <-> Daemon -->
+  <line x1="242" y1="136" x2="306" y2="136" stroke="#D4D4D8" stroke-width="1.4" stroke-dasharray="4 4"/>
+  <path d="M300 131.5 L307 136 L300 140.5" stroke="#D4D4D8" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M248 131.5 L241 136 L248 140.5" stroke="#D4D4D8" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
 
   <!-- Center: waconnect Local Hub -->
-  <rect x="308" y="24" width="332" height="202" rx="14" fill="#0e1e1a" stroke="#10b981" stroke-opacity="0.55" stroke-width="1.5"/>
-  <text x="474" y="52" text-anchor="middle" fill="#ecfdf5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700">waconnect Local Daemon</text>
-  <text x="474" y="72" text-anchor="middle" fill="#6ee7b7" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11.5">http://127.0.0.1:18742/mcp</text>
+  <rect x="310" y="24" width="336" height="224" rx="16" fill="#161B23" stroke="#E5E5E2" stroke-width="1.4"/>
+  <text x="332" y="54" fill="#F5F5F4" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="650" letter-spacing="-0.3">waconnect daemon</text>
+  <rect x="526" y="38" width="98" height="22" rx="11" fill="#F5F5F4"/>
+  <text x="575" y="53" text-anchor="middle" fill="#111111" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600">100% local</text>
+  <text x="332" y="75" fill="#8B919C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11">http://127.0.0.1:18742/mcp</text>
 
-  <rect x="330" y="88" width="288" height="34" rx="8" fill="#111a24" stroke="#243242" stroke-width="1"/>
-  <text x="474" y="109" text-anchor="middle" fill="#e2e8f0" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11.5">SQLite WAL · Porter FTS5 · Media Cache</text>
+  <!-- Three crisp inner architecture layers -->
+  <rect x="332" y="92" width="292" height="40" rx="9" fill="#0E1116" stroke="#242A34" stroke-width="1"/>
+  <text x="346" y="116" fill="#F5F5F4" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="550">SQLite WAL &amp; FTS5</text>
+  <text x="610" y="116" text-anchor="end" fill="#8B919C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">media cache</text>
 
-  <rect x="330" y="130" width="288" height="34" rx="8" fill="#111a24" stroke="#243242" stroke-width="1"/>
-  <text x="474" y="151" text-anchor="middle" fill="#e2e8f0" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11.5">O(1) In-Memory Fuzzy Index · 161ns</text>
+  <rect x="332" y="140" width="292" height="40" rx="9" fill="#0E1116" stroke="#242A34" stroke-width="1"/>
+  <text x="346" y="164" fill="#F5F5F4" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="550">O(1) Fuzzy Directory</text>
+  <text x="610" y="164" text-anchor="end" fill="#8B919C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">82.9 ns</text>
 
-  <rect x="330" y="172" width="288" height="34" rx="8" fill="#111a24" stroke="#243242" stroke-width="1"/>
-  <text x="474" y="193" text-anchor="middle" fill="#e2e8f0" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11.5">Firewall · OTP Scrub · Scoped Tokens</text>
+  <rect x="332" y="188" width="292" height="40" rx="9" fill="#0E1116" stroke="#242A34" stroke-width="1"/>
+  <text x="346" y="212" fill="#F5F5F4" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="550">Firewall &amp; OTP Scrub</text>
+  <text x="610" y="212" text-anchor="end" fill="#8B919C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">scoped auth</text>
 
-  <!-- Connectors Center -> Right -->
-  <path d="M640 88 C672 88, 672 72, 704 72" stroke="#38bdf8" stroke-width="2" fill="none"/>
-  <polygon points="704,72 696,67 696,77" fill="#38bdf8"/>
-  <path d="M640 162 C672 162, 672 178, 704 178" stroke="#34d399" stroke-width="2" fill="none"/>
-  <polygon points="704,178 696,173 696,183" fill="#34d399"/>
+  <!-- Clean Bezier Connectors: Daemon -> Agents -->
+  <path d="M646 98 C676 98, 676 80, 704 80" stroke="#525866" stroke-width="1.4" fill="none"/>
+  <path d="M699 75.5 L706 80 L699 84.5" stroke="#525866" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M646 174 C676 174, 676 192, 704 192" stroke="#525866" stroke-width="1.4" fill="none"/>
+  <path d="M699 187.5 L706 192 L699 196.5" stroke="#525866" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
 
-  <!-- Right Top: Streamable HTTP Agents -->
-  <rect x="700" y="28" width="234" height="88" rx="12" fill="#111923" stroke="#263445" stroke-width="1.2"/>
-  <text x="718" y="52" fill="#38bdf8" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600">STREAMABLE HTTP</text>
-  <text x="718" y="74" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Claude Code · Cursor</text>
-  <text x="718" y="96" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Gemini CLI · VS Code · OpenClaw</text>
+  <!-- Right Top: Streamable HTTP -->
+  <rect x="708" y="30" width="224" height="100" rx="14" fill="#14181F" stroke="#262C36" stroke-width="1.2"/>
+  <text x="726" y="56" fill="#8B919C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">Streamable HTTP</text>
+  <text x="726" y="82" fill="#F5F5F4" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="550">Claude Code · Cursor</text>
+  <text x="726" y="104" fill="#C4C4CC" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Gemini CLI · VS Code · OpenClaw</text>
 
-  <!-- Right Bottom: Self-Healing Stdio Agents -->
-  <rect x="700" y="134" width="234" height="88" rx="12" fill="#111923" stroke="#263445" stroke-width="1.2"/>
-  <text x="718" y="158" fill="#34d399" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600">STDIO PROXY (ENV TOKEN)</text>
-  <text x="718" y="180" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Antigravity 2.0 · Codex</text>
-  <text x="718" y="202" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Claude Desktop · Any MCP Host</text>
+  <!-- Right Bottom: Self-Healing Stdio Proxy -->
+  <rect x="708" y="142" width="224" height="100" rx="14" fill="#14181F" stroke="#262C36" stroke-width="1.2"/>
+  <text x="726" y="168" fill="#8B919C" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">stdio proxy · env token</text>
+  <text x="726" y="194" fill="#F5F5F4" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="550">Antigravity 2.0 · Codex</text>
+  <text x="726" y="216" fill="#C4C4CC" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Claude Desktop · Any MCP Host</text>
 </svg>
