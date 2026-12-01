@@ -66,4 +66,15 @@ func TestConfigureTargetsPreservesExistingConfigs(t *testing.T) {
 	if strings.Count(string(tomlRaw), "[mcp_servers.whatsapp]") != 1 || !strings.Contains(string(tomlRaw), "wac_tok2") {
 		t.Fatalf("codex TOML not idempotently updated:\n%s", string(tomlRaw))
 	}
+
+	claudePath := filepath.Join(home, ".claude.json")
+	_ = os.WriteFile(claudePath, []byte(`{"mcpServers":{"other":{"type":"http","url":"http://127.0.0.1:9999"}}}`), 0o600)
+	ccRes := setup.ConfigureTarget("claude-code", home, "/usr/local/bin/waconnect", "http://127.0.0.1:18742/mcp", "wac_cc_tok", false)
+	if !ccRes.Applied || ccRes.Error != "" {
+		t.Fatalf("claude-code configure failed: %+v", ccRes)
+	}
+	ccRaw, _ := os.ReadFile(claudePath)
+	if !strings.Contains(string(ccRaw), `"other"`) || !strings.Contains(string(ccRaw), `Bearer wac_cc_tok`) {
+		t.Fatalf("claude-code config missing expected entries:\n%s", string(ccRaw))
+	}
 }
