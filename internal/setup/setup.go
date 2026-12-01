@@ -226,7 +226,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 					if _, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil {
 						break
 					}
-					time.Sleep(100 * time.Millisecond)
+					time.Sleep(40 * time.Millisecond)
 				}
 			}
 		}
@@ -273,7 +273,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 		if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
 			return h, true, nil
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(40 * time.Millisecond)
 	}
 	return nil, true, fmt.Errorf("daemon failed to become healthy at %s (check %s)", cfg.BaseURL(), cfg.LogPath())
 }
@@ -343,21 +343,12 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 	case "claude-code":
 		res.Transport, res.ConfigPath = "http", filepath.Join(home, ".claude.json")
 		res.ReloadHint = "Open a new Claude Code session (or run /mcp)."
-		if dryRun {
-			return res
-		}
-		if _, err := exec.LookPath("claude"); err == nil {
-			_ = exec.Command("claude", "mcp", "remove", "whatsapp", "-s", "user").Run()
-			if err := exec.Command("claude", "mcp", "add", "--transport", "http", "--scope", "user",
-				"whatsapp", mcpURL, "--header", "Authorization: Bearer "+token).Run(); err == nil {
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", httpSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
 				res.Applied = true
-				return res
 			}
-		}
-		if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", httpSnippet); err != nil {
-			res.Error = err.Error()
-		} else {
-			res.Applied = true
 		}
 
 	case "claude-desktop":
