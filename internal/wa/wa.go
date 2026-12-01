@@ -409,6 +409,7 @@ func (m *Manager) handleEvent(rawEvt any) {
 		cli := m.client
 		m.mu.Unlock()
 		go m.syncGroups(cli)
+		go m.syncContacts(cli)
 
 	case *events.Disconnected:
 		m.mu.Lock()
@@ -454,10 +455,60 @@ func (m *Manager) handleEvent(rawEvt any) {
 		if !evt.JID.IsEmpty() && evt.Action != nil {
 			jidStr := m.normalizeJID(ctx, evt.JID, nil)
 			_ = m.db.UpsertContact(ctx, db.Contact{
-				JID: jidStr, Phone: phoneOf(jidStr), FullName: evt.Action.GetFullName(),
+				JID: jidStr, Phone: phoneOf(jidStr), FullName: firstNonEmpty(evt.Action.GetFullName(), evt.Action.GetFirstName()),
 			})
 		}
+
+	case *events.AppStateSyncComplete:
+		m.mu.RLock()
+		cli := m.client
+		m.mu.RUnlock()
+		go m.syncContacts(cli)
 	}
+}
+
+func (m *Manager) syncContacts(cli *whatsmeow.Client) {
+	if cli == nil || cli.Store == nil || cli.Store.Contacts == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	all, err := cli.Store.Contacts.GetAllContacts(ctx)
+	if err != nil || len(all) == 0 {
+		return
+	}
+	var batch db.Batch
+	batch.Contacts = make([]db.Contact, 0, len(all))
+	for jid, info := range all {
+		if jid.IsEmpty() {
+			continue
+		}
+		clean := jid.ToNonAD()
+		resolved := clean.String()
+		var lidStr string
+		if clean.Server == types.HiddenUserServer {
+			lidStr = resolved
+			if cli.Store.LIDs != nil {
+				if pn, err := cli.Store.LIDs.GetPNForLID(ctx, clean); err == nil && !pn.IsEmpty() {
+					pnStr := pn.ToNonAD().String()
+					batch.LIDs = append(batch.LIDs, [2]string{lidStr, pnStr})
+					resolved = pnStr
+				}
+			}
+			if resolved == lidStr {
+				resolved = m.db.ResolveLID(lidStr)
+			}
+		}
+		batch.Contacts = append(batch.Contacts, db.Contact{
+			JID:          resolved,
+			Phone:        phoneOf(resolved),
+			LID:          lidStr,
+			FullName:     firstNonEmpty(info.FullName, info.FirstName),
+			PushName:     info.PushName,
+			BusinessName: info.BusinessName,
+		})
+	}
+	_ = m.db.UpsertBatch(ctx, batch)
 }
 
 func (m *Manager) syncGroups(cli *whatsmeow.Client) {
