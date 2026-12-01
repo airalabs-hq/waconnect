@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	Version            = "0.6.0"
+	Version            = "0.6.1"
 	maxPayloadRunes    = 12000
 	maxBatchChatsRead  = 5
 	maxInlineImageByte = 512 * 1024
@@ -101,6 +101,7 @@ func (s *Service) Handler() http.Handler {
 			writeHTTPErr(w, http.StatusUnauthorized, "invalid token")
 			return
 		}
+		s.db.SyncExternalFirewall(r.Context())
 		protected.ServeHTTP(w, r)
 	}))
 
@@ -580,14 +581,14 @@ func (s *Service) regChat(srv *sdkmcp.Server) {
 
 func (s *Service) readSingleChatText(ctx context.Context, target string, limit int, afterTS, beforeTS int64, now time.Time) (string, string) {
 	if s.db.IsBlocked(target) {
-		return "", fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry reading it unless the user explicitly asks to unblock it with wa_firewall.", target)
+		return "", fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry reading it unless the user unblocks it via CLI (`waconnect firewall unblock`).", target)
 	}
 	best, also := s.db.ResolveChatForRead(target)
 	if best == nil {
 		return "", fmt.Sprintf("No chat or contact matched %q. Call wa_chat(query=%q) to browse similar names or pass a full phone number/JID.", target, target)
 	}
 	if s.db.IsBlocked(best.JID) {
-		return "", fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry reading it unless the user explicitly asks to unblock it with wa_firewall.", best.JID)
+		return "", fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry reading it unless the user unblocks it via CLI (`waconnect firewall unblock`).", best.JID)
 	}
 
 	msgs, err := s.db.ReadThread(ctx, best.JID, limit, afterTS, beforeTS)
@@ -834,7 +835,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			return errResult("Parameter `chat` is required. Pass recipient name, phone with country code, or JID."), nil
 		}
 		if s.db.IsBlocked(target) {
-			return errResult(fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry sending unless the user explicitly unblocks it with wa_firewall.", target)), nil
+			return errResult(fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry sending unless the user unblocks it via CLI (`waconnect firewall unblock`).", target)), nil
 		}
 		exact, candidates := s.db.ResolveChat(target)
 		if exact == nil && len(candidates) > 0 {
@@ -844,9 +845,9 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			return errResult(fmt.Sprintf("No recipient matched %q. Call wa_chat(query=%q) to find the contact or pass full international phone digits.", target, target)), nil
 		}
 		if s.db.IsBlocked(exact.JID) {
-			return errResult(fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry sending unless the user explicitly unblocks it.", exact.JID)), nil
+			return errResult(fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry sending unless the user unblocks it via CLI (`waconnect firewall unblock`).", exact.JID)), nil
 		}
-		if err := s.checkRateLimit(); err != nil {
+		if err := s.canSend(); err != nil {
 			return errResult(err.Error() + " Do not retry in a tight loop; inform the user."), nil
 		}
 
@@ -857,6 +858,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Delete failed: %v", err)), nil
 			}
+			s.recordSend()
 			return textResult(fmt.Sprintf("Deleted message %s in %s (revoke_id:%s)", args.DeleteMessageID, label, id)), nil
 
 		case strings.TrimSpace(args.EditMessageID) != "":
@@ -864,6 +866,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Edit failed: %v", err)), nil
 			}
+			s.recordSend()
 			return textResult(fmt.Sprintf("Edited message %s in %s (id:%s)", args.EditMessageID, label, id)), nil
 
 		case strings.TrimSpace(args.ReactEmoji) != "":
@@ -871,6 +874,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Reaction failed: %v", err)), nil
 			}
+			s.recordSend()
 			return textResult(fmt.Sprintf("Reacted %s in %s to %s (id:%s)", args.ReactEmoji, label, args.ReplyToID, id)), nil
 
 		case strings.TrimSpace(args.FilePath) != "":
@@ -879,6 +883,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Media send failed: %v", err)), nil
 			}
+			s.recordSend()
 			return textResult(fmt.Sprintf("Sent media %s to %s (id:%s)", filepath.Base(args.FilePath), label, id)), nil
 
 		case args.Latitude != nil && args.Longitude != nil:
@@ -886,6 +891,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Location send failed: %v", err)), nil
 			}
+			s.recordSend()
 			return textResult(fmt.Sprintf("Sent location (%.5f, %.5f) to %s (id:%s)", *args.Latitude, *args.Longitude, label, id)), nil
 
 		case strings.TrimSpace(args.PollQuestion) != "":
@@ -893,6 +899,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Poll send failed: %v", err)), nil
 			}
+			s.recordSend()
 			return textResult(fmt.Sprintf("Sent poll %q to %s (id:%s)", args.PollQuestion, label, id)), nil
 
 		default:
@@ -900,6 +907,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Send failed: %v", err)), nil
 			}
+			s.recordSend()
 			return textResult(fmt.Sprintf("Sent to %s (id:%s)", label, id)), nil
 		}
 	})
@@ -1109,8 +1117,8 @@ type firewallArgs struct {
 func (s *Service) regFirewall(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_firewall",
-		Description: "Privacy firewall: list, block, or unblock a chat.",
-		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","block","unblock"]},"chat":{"type":"string"}}}`),
+		Description: "Privacy firewall: list or block chats (unblocking is CLI-only).",
+		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","block"]},"chat":{"type":"string"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{DestructiveHint: boolPtr(false), IdempotentHint: true},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args firewallArgs
@@ -1125,46 +1133,26 @@ func (s *Service) regFirewall(srv *sdkmcp.Server) {
 		switch action {
 		case "list":
 			statusLine = "Firewall status:"
-		case "block", "unblock":
+		case "block":
 			c := strings.TrimSpace(args.Chat)
 			if c == "" {
-				return errResult(fmt.Sprintf("Parameter `chat` is required for action=%q.", action)), nil
+				return errResult("Parameter `chat` is required for action=\"block\"."), nil
 			}
-			var resolvedJID string
-			if action == "unblock" && strings.Contains(c, "@") {
-				resolvedJID = s.db.ResolveLID(c)
-			} else if action == "unblock" {
-				blockedList, _ := s.db.BlockedChats(ctx)
-				cLow := strings.ToLower(c)
-				for _, b := range blockedList {
-					if strings.EqualFold(b.JID, c) || strings.EqualFold(b.Name, c) || strings.Contains(strings.ToLower(b.Name), cLow) || (b.Phone != "" && strings.Contains(b.Phone, c)) {
-						resolvedJID = b.JID
-						break
-					}
-				}
-				if resolvedJID == "" {
-					return errResult(fmt.Sprintf("No blocked chat matched %q. Call wa_firewall(action='list') to see currently blocked chats.", c)), nil
-				}
-			} else {
-				exact, candidates := s.db.ResolveChat(c)
-				if exact == nil && len(candidates) > 0 {
-					return textResult(formatAmbiguous("chat", c, candidates, time.Now())), nil
-				}
-				if exact == nil {
-					return errResult(fmt.Sprintf("No chat matched %q. Call wa_chat(query=%q) to check exact name/JID.", c, c)), nil
-				}
-				resolvedJID = exact.JID
+			exact, candidates := s.db.ResolveChat(c)
+			if exact == nil && len(candidates) > 0 {
+				return textResult(formatAmbiguous("chat", c, candidates, time.Now())), nil
 			}
-			if err := s.db.SetChatBlocked(ctx, resolvedJID, action == "block"); err != nil {
+			if exact == nil {
+				return errResult(fmt.Sprintf("No chat matched %q. Call wa_chat(query=%q) to check exact name/JID.", c, c)), nil
+			}
+			if err := s.db.SetChatBlocked(ctx, exact.JID, true); err != nil {
 				return errResult(fmt.Sprintf("Firewall update failed: %v", err)), nil
 			}
-			if action == "block" {
-				statusLine = fmt.Sprintf("Blocked %s", resolvedJID)
-			} else {
-				statusLine = fmt.Sprintf("Unblocked %s", resolvedJID)
-			}
+			statusLine = fmt.Sprintf("Blocked %s", exact.JID)
+		case "unblock":
+			return errResult("Unblocking chats is CLI-only to prevent prompt injection from exposing hidden chats. Ask the user to run: waconnect firewall unblock <chat>"), nil
 		default:
-			return errResult(fmt.Sprintf("Unknown action %q. Use action='list', 'block', or 'unblock'.", action)), nil
+			return errResult(fmt.Sprintf("Unknown action %q. Use action='list' or 'block' (unblocking is CLI-only via `waconnect firewall unblock <chat>`).", action)), nil
 		}
 		blocked, err := s.db.BlockedChats(ctx)
 		if err != nil {
@@ -1179,7 +1167,7 @@ func (s *Service) regFirewall(srv *sdkmcp.Server) {
 	})
 }
 
-func (s *Service) checkRateLimit() error {
+func (s *Service) canSend() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -1193,13 +1181,19 @@ func (s *Service) checkRateLimit() error {
 			kept = append(kept, ts)
 		}
 	}
+	s.sends = kept
 	if len(kept) >= 15 {
-		s.sends = kept
 		return fmt.Errorf("hourly send cap reached (15/hr)")
 	}
-	s.sends = append(kept, now)
-	s.lastSend = now
 	return nil
+}
+
+func (s *Service) recordSend() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	s.sends = append(s.sends, now)
+	s.lastSend = now
 }
 
 // --- Client & Self-Healing Stdio Proxy Helpers ---
