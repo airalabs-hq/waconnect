@@ -12,21 +12,39 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite"
 )
 
+type dirEntry struct {
+	chat       Chat
+	namesLower []string
+	tokens     []string
+	digits     string
+}
+
 // DB wraps a WAL SQLite database with split write/read pools, FTS5 triggers,
-// and in-memory O(1)/<50us caches for blocked chats, @lid mappings, and chat/contact resolution.
+// cached prepared read statements, and a pre-built zero-alloc in-memory directory index.
 type DB struct {
 	w *sql.DB // single-writer pool (MaxOpenConns=1)
 	r *sql.DB // concurrent read pool (query_only=1 on file DBs)
+
+	stmtReadThread      *sql.Stmt
+	stmtReadThreadAfter *sql.Stmt
+	stmtCtxBefore       *sql.Stmt
+	stmtCtxAfter        *sql.Stmt
+	stmtCountMessages   *sql.Stmt
+	stmtChatSummary     *sql.Stmt
+	stmtRecentMedia     *sql.Stmt
 
 	mu            sync.RWMutex
 	blocked       map[string]bool
 	lids          map[string]string
 	chatsByJID    map[string]Chat
 	contactsByJID map[string]Contact
+	dirIndex      []dirEntry
+	dirExactName  map[string][]int
 }
 
 type Chat struct {
@@ -88,6 +106,7 @@ type ListFilter struct {
 	OnlyGroups     bool
 	OnlyDirect     bool
 	OnlyUnreplied  bool
+	OnlyNonEmpty   bool
 	IncludeBlocked bool
 	AfterTS        int64
 	Limit          int
@@ -184,6 +203,7 @@ func Open(dbPath string) (*DB, error) {
 		lids:          make(map[string]string),
 		chatsByJID:    make(map[string]Chat),
 		contactsByJID: make(map[string]Contact),
+		dirExactName:  make(map[string][]int),
 	}
 	if err := d.migrate(context.Background()); err != nil {
 		_ = d.Close()
@@ -197,12 +217,51 @@ func Open(dbPath string) (*DB, error) {
 		_ = d.Close()
 		return nil, err
 	}
+	if err := d.prepareHotStatements(context.Background()); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
 	return d, nil
+}
+
+func (d *DB) prepareHotStatements(ctx context.Context) error {
+	var err error
+	const msgCols = `chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id`
+	if d.stmtReadThread, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?`); err != nil {
+		return err
+	}
+	if d.stmtReadThreadAfter, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? AND timestamp >= ? ORDER BY timestamp DESC LIMIT ?`); err != nil {
+		return err
+	}
+	if d.stmtCtxBefore, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? AND (timestamp < ? OR (timestamp = ? AND id < ?)) ORDER BY timestamp DESC, id DESC LIMIT ?`); err != nil {
+		return err
+	}
+	if d.stmtCtxAfter, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? AND (timestamp > ? OR (timestamp = ? AND id > ?)) ORDER BY timestamp ASC, id ASC LIMIT ?`); err != nil {
+		return err
+	}
+	if d.stmtCountMessages, err = d.r.PrepareContext(ctx, `SELECT COUNT(*) FROM messages`); err != nil {
+		return err
+	}
+	if d.stmtChatSummary, err = d.r.PrepareContext(ctx, `SELECT COUNT(*), COALESCE(MIN(timestamp), 0), COALESCE(MAX(timestamp), 0) FROM messages WHERE chat_jid = ?`); err != nil {
+		return err
+	}
+	if d.stmtRecentMedia, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE timestamp >= ? AND msg_type IN ('voice_note', 'audio', 'document', 'image', 'video') ORDER BY timestamp DESC LIMIT 12`); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (d *DB) Close() error {
 	if d == nil {
 		return nil
+	}
+	for _, st := range []*sql.Stmt{
+		d.stmtReadThread, d.stmtReadThreadAfter, d.stmtCtxBefore, d.stmtCtxAfter,
+		d.stmtCountMessages, d.stmtChatSummary, d.stmtRecentMedia,
+	} {
+		if st != nil {
+			_ = st.Close()
+		}
 	}
 	if d.r != nil && d.r != d.w {
 		_ = d.r.Close()
@@ -214,6 +273,18 @@ func (d *DB) Close() error {
 }
 
 func (d *DB) migrate(ctx context.Context) error {
+	var userVer int
+	_ = d.w.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVer)
+	if userVer == 2 {
+		return nil
+	}
+
+	tx, err := d.w.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("migrate begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS chats (
 			jid TEXT PRIMARY KEY,
@@ -254,30 +325,6 @@ func (d *DB) migrate(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_messages_media_ts ON messages(timestamp DESC) WHERE msg_type IN ('voice_note', 'audio', 'document', 'image', 'video');`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_type_ts ON messages(msg_type, timestamp DESC);`,
 
-		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-			sender_name,
-			body,
-			media_caption,
-			transcript,
-			content='messages',
-			content_rowid='rowid',
-			tokenize='unicode61'
-		);`,
-		`CREATE TRIGGER IF NOT EXISTS trg_messages_ai AFTER INSERT ON messages BEGIN
-			INSERT INTO messages_fts(rowid, sender_name, body, media_caption, transcript)
-			VALUES (new.rowid, new.sender_name, new.body, new.media_caption, new.transcript);
-		END;`,
-		`CREATE TRIGGER IF NOT EXISTS trg_messages_ad AFTER DELETE ON messages BEGIN
-			INSERT INTO messages_fts(messages_fts, rowid, sender_name, body, media_caption, transcript)
-			VALUES ('delete', old.rowid, old.sender_name, old.body, old.media_caption, old.transcript);
-		END;`,
-		`CREATE TRIGGER IF NOT EXISTS trg_messages_au AFTER UPDATE ON messages BEGIN
-			INSERT INTO messages_fts(messages_fts, rowid, sender_name, body, media_caption, transcript)
-			VALUES ('delete', old.rowid, old.sender_name, old.body, old.media_caption, old.transcript);
-			INSERT INTO messages_fts(rowid, sender_name, body, media_caption, transcript)
-			VALUES (new.rowid, new.sender_name, new.body, new.media_caption, new.transcript);
-		END;`,
-
 		`CREATE TABLE IF NOT EXISTS contacts (
 			jid TEXT PRIMARY KEY,
 			phone TEXT NOT NULL DEFAULT '',
@@ -295,11 +342,45 @@ func (d *DB) migrate(ctx context.Context) error {
 			phone_jid TEXT NOT NULL,
 			updated_at INTEGER NOT NULL DEFAULT 0
 		);`,
+
+		`DROP TRIGGER IF EXISTS trg_messages_ai;`,
+		`DROP TRIGGER IF EXISTS trg_messages_ad;`,
+		`DROP TRIGGER IF EXISTS trg_messages_au;`,
+		`DROP TABLE IF EXISTS messages_fts;`,
+		`CREATE VIRTUAL TABLE messages_fts USING fts5(
+			sender_name,
+			body,
+			media_caption,
+			media_filename,
+			transcript,
+			content='messages',
+			content_rowid='rowid',
+			tokenize='porter unicode61'
+		);`,
+		`CREATE TRIGGER trg_messages_ai AFTER INSERT ON messages BEGIN
+			INSERT INTO messages_fts(rowid, sender_name, body, media_caption, media_filename, transcript)
+			VALUES (new.rowid, new.sender_name, new.body, new.media_caption, new.media_filename, new.transcript);
+		END;`,
+		`CREATE TRIGGER trg_messages_ad AFTER DELETE ON messages BEGIN
+			INSERT INTO messages_fts(messages_fts, rowid, sender_name, body, media_caption, media_filename, transcript)
+			VALUES ('delete', old.rowid, old.sender_name, old.body, old.media_caption, old.media_filename, old.transcript);
+		END;`,
+		`CREATE TRIGGER trg_messages_au AFTER UPDATE ON messages BEGIN
+			INSERT INTO messages_fts(messages_fts, rowid, sender_name, body, media_caption, media_filename, transcript)
+			VALUES ('delete', old.rowid, old.sender_name, old.body, old.media_caption, old.media_filename, old.transcript);
+			INSERT INTO messages_fts(rowid, sender_name, body, media_caption, media_filename, transcript)
+			VALUES (new.rowid, new.sender_name, new.body, new.media_caption, new.media_filename, new.transcript);
+		END;`,
+		`INSERT INTO messages_fts(messages_fts) VALUES('rebuild');`,
+		`PRAGMA user_version = 2;`,
 	}
 	for _, s := range stmts {
-		if _, err := d.w.ExecContext(ctx, s); err != nil {
+		if _, err := tx.ExecContext(ctx, s); err != nil {
 			return fmt.Errorf("migrate: %w\nSQL: %s", err, s)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("migrate commit: %w", err)
 	}
 	_, _ = d.w.ExecContext(ctx, `PRAGMA optimize;`)
 	return nil
@@ -348,7 +429,82 @@ func (d *DB) loadCaches(ctx context.Context) error {
 			d.lids[lid] = pn
 		}
 	}
-	return lRows.Close()
+	if err := lRows.Close(); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.rebuildDirIndexLocked()
+	d.mu.Unlock()
+	return nil
+}
+
+// rebuildDirIndexLocked pre-computes normalized lowercase names, tokens, digits, and an O(1) exact-name
+// lookup table sorted by LastMessageAt DESC so ResolveChat runs in <10us with near-zero allocations.
+func (d *DB) rebuildDirIndexLocked() {
+	entries := make([]dirEntry, 0, len(d.chatsByJID)+len(d.contactsByJID))
+	addEntry := func(ch Chat, rawNames ...string) {
+		var namesLower []string
+		seenName := make(map[string]bool, 4)
+		var tokens []string
+		seenTok := make(map[string]bool, 6)
+		for _, rn := range rawNames {
+			nl := strings.ToLower(strings.TrimSpace(rn))
+			if nl == "" || seenName[nl] {
+				continue
+			}
+			seenName[nl] = true
+			namesLower = append(namesLower, nl)
+			for _, tok := range splitWordTokens(nl) {
+				if !seenTok[tok] {
+					seenTok[tok] = true
+					tokens = append(tokens, tok)
+				}
+			}
+		}
+		entries = append(entries, dirEntry{
+			chat:       ch,
+			namesLower: namesLower,
+			tokens:     tokens,
+			digits:     firstNonEmptyStr(ch.Phone, stripNonDigits(ch.JID)),
+		})
+	}
+
+	for jid, ch := range d.chatsByJID {
+		if ch.Blocked || d.blocked[jid] {
+			continue
+		}
+		if ct, ok := d.contactsByJID[jid]; ok {
+			if ch.Name == "" {
+				ch.Name = ct.DisplayName()
+			}
+			addEntry(ch, ch.Name, ct.FullName, ct.PushName, ct.BusinessName)
+		} else {
+			addEntry(ch, ch.Name)
+		}
+	}
+	for jid, ct := range d.contactsByJID {
+		if _, exists := d.chatsByJID[jid]; exists || d.blocked[jid] {
+			continue
+		}
+		ch := Chat{JID: ct.JID, Name: ct.DisplayName(), Phone: ct.Phone, LID: ct.LID}
+		addEntry(ch, ch.Name, ct.FullName, ct.PushName, ct.BusinessName)
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].chat.LastMessageAt != entries[j].chat.LastMessageAt {
+			return entries[i].chat.LastMessageAt > entries[j].chat.LastMessageAt
+		}
+		return entries[i].chat.JID < entries[j].chat.JID
+	})
+
+	exact := make(map[string][]int, len(entries)*2)
+	for i := range entries {
+		for _, nl := range entries[i].namesLower {
+			exact[nl] = append(exact[nl], i)
+		}
+	}
+	d.dirIndex = entries
+	d.dirExactName = exact
 }
 
 // ResolveLID resolves @lid JIDs in O(1) from the in-memory cache.
@@ -375,8 +531,9 @@ func (d *DB) IsBlocked(chatJID string) bool {
 	return blk
 }
 
-// ResolveChat resolves a JID, @lid, phone number, or fuzzy display name entirely in memory (<50us, 0 SQLite queries).
-// Returns (exact, nil) when unambiguous, or (nil, topCandidates) when ambiguous, or (nil, nil) if not found.
+// ResolveChat resolves a JID, @lid, phone number, or fuzzy/token-set/typo display name in memory
+// (<10us, zero SQLite queries). Returns (exact, nil) when unambiguous, (nil, topCandidates) when ambiguous,
+// or (nil, nil) if not found. Candidates are pre-sorted by recency (LastMessageAt DESC).
 func (d *DB) ResolveChat(input string) (*Chat, []Chat) {
 	q := strings.TrimSpace(input)
 	if q == "" {
@@ -384,12 +541,11 @@ func (d *DB) ResolveChat(input string) (*Chat, []Chat) {
 	}
 	resolved := d.ResolveLID(q)
 	qLower := strings.ToLower(q)
-	digits := stripNonDigits(q)
 
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	// 1. Exact canonical JID match.
+	// 1. Exact canonical JID match (O(1)).
 	if ch, ok := d.chatsByJID[resolved]; ok {
 		cp := ch
 		return &cp, nil
@@ -398,86 +554,54 @@ func (d *DB) ResolveChat(input string) (*Chat, []Chat) {
 		return &Chat{JID: ct.JID, Name: ct.DisplayName(), Phone: ct.Phone, LID: ct.LID, Blocked: d.blocked[ct.JID]}, nil
 	}
 
-	// Build unified non-blocked view across chats + contacts without a chat row.
-	type entry struct {
-		chat   Chat
-		names  []string
-		digits string
-	}
-	all := make([]entry, 0, len(d.chatsByJID)+len(d.contactsByJID))
-	for jid, ch := range d.chatsByJID {
-		if ch.Blocked || d.blocked[jid] {
-			continue
+	// 2. Exact case-insensitive full name match (O(1)).
+	if idxs, ok := d.dirExactName[qLower]; ok && len(idxs) > 0 {
+		if len(idxs) == 1 {
+			cp := d.dirIndex[idxs[0]].chat
+			return &cp, nil
 		}
-		names := []string{ch.Name}
-		if ct, ok := d.contactsByJID[jid]; ok {
-			names = append(names, ct.FullName, ct.PushName, ct.BusinessName)
-			if ch.Name == "" {
-				ch.Name = ct.DisplayName()
+		out := make([]Chat, 0, minInt(len(idxs), 5))
+		for _, idx := range idxs {
+			out = append(out, d.dirIndex[idx].chat)
+			if len(out) == 5 {
+				break
 			}
 		}
-		all = append(all, entry{chat: ch, names: names, digits: firstNonEmptyStr(ch.Phone, stripNonDigits(jid))})
-	}
-	for jid, ct := range d.contactsByJID {
-		if _, exists := d.chatsByJID[jid]; exists || d.blocked[jid] {
-			continue
-		}
-		all = append(all, entry{
-			chat:   Chat{JID: ct.JID, Name: ct.DisplayName(), Phone: ct.Phone, LID: ct.LID},
-			names:  []string{ct.FullName, ct.PushName, ct.BusinessName},
-			digits: firstNonEmptyStr(ct.Phone, stripNonDigits(jid)),
-		})
+		return nil, out
 	}
 
-	// 2. Exact phone digits match (or unique 10+ digit suffix match).
-	if len(digits) >= 7 && digits == stripNonDigits(q) || (strings.HasPrefix(q, "+") && len(digits) >= 7) {
+	// 3. Exact phone digits match (or unique 10+ digit suffix match).
+	digits := stripNonDigits(q)
+	if len(digits) >= 7 && (len(digits) == len(q) || looksLikePhone(q)) {
 		var phoneMatches []Chat
-		for _, e := range all {
-			if e.digits == digits || (len(digits) >= 10 && strings.HasSuffix(e.digits, digits)) || (len(e.digits) >= 10 && strings.HasSuffix(digits, e.digits)) {
+		for i := range d.dirIndex {
+			e := &d.dirIndex[i]
+			if e.digits != "" && (e.digits == digits || (len(digits) >= 10 && strings.HasSuffix(e.digits, digits)) || (len(e.digits) >= 10 && strings.HasSuffix(digits, e.digits))) {
 				phoneMatches = append(phoneMatches, e.chat)
+				if len(phoneMatches) == 5 {
+					break
+				}
 			}
 		}
 		if len(phoneMatches) == 1 {
 			return &phoneMatches[0], nil
 		}
 		if len(phoneMatches) > 1 {
-			sortChatsByRecency(phoneMatches)
-			return nil, trimCandidates(phoneMatches, 5)
+			return nil, phoneMatches
 		}
-		// Allow dialing a brand-new phone number directly if it looks like a full international E.164 number.
 		if !strings.Contains(q, "@") && len(digits) >= 10 {
 			newJID := digits + "@s.whatsapp.net"
 			return &Chat{JID: newJID, Name: "+" + digits, Phone: digits}, nil
 		}
 	}
 
-	// 3. Exact case-insensitive full name match.
-	var exactNames []Chat
-	for _, e := range all {
-		for _, n := range e.names {
-			if n != "" && strings.EqualFold(strings.TrimSpace(n), q) {
-				exactNames = append(exactNames, e.chat)
-				break
-			}
-		}
-	}
-	if len(exactNames) == 1 {
-		return &exactNames[0], nil
-	}
-	if len(exactNames) > 1 {
-		sortChatsByRecency(exactNames)
-		return nil, trimCandidates(exactNames, 5)
-	}
-
-	// 4. Case-insensitive prefix or substring match.
-	var prefixMatches, subMatches []Chat
-	for _, e := range all {
-		matchedPrefix, matchedSub := false, false
-		for _, n := range e.names {
-			nl := strings.ToLower(strings.TrimSpace(n))
-			if nl == "" {
-				continue
-			}
+	// 4. Prefix, token-set (reordered/punctuation-insensitive), or substring/digit match.
+	qTokens := splitWordTokens(qLower)
+	var prefixMatches, tokenMatches, subMatches []Chat
+	for i := range d.dirIndex {
+		e := &d.dirIndex[i]
+		matchedPrefix, matchedTokens, matchedSub := false, false, false
+		for _, nl := range e.namesLower {
 			if strings.HasPrefix(nl, qLower) {
 				matchedPrefix = true
 				break
@@ -486,41 +610,229 @@ func (d *DB) ResolveChat(input string) (*Chat, []Chat) {
 				matchedSub = true
 			}
 		}
-		if !matchedPrefix && !matchedSub && digits != "" && len(digits) >= 4 && strings.Contains(e.digits, digits) {
+		if !matchedPrefix && len(qTokens) > 0 && matchAllTokensPrefix(qTokens, e.tokens) {
+			matchedTokens = true
+		}
+		if !matchedPrefix && !matchedTokens && !matchedSub && len(digits) >= 4 && strings.Contains(e.digits, digits) {
 			matchedSub = true
 		}
-		if matchedPrefix {
-			prefixMatches = append(prefixMatches, e.chat)
-		} else if matchedSub {
-			subMatches = append(subMatches, e.chat)
+		switch {
+		case matchedPrefix:
+			if len(prefixMatches) < 5 {
+				prefixMatches = append(prefixMatches, e.chat)
+			}
+		case matchedTokens:
+			if len(tokenMatches) < 5 {
+				tokenMatches = append(tokenMatches, e.chat)
+			}
+		case matchedSub:
+			if len(subMatches) < 5 {
+				subMatches = append(subMatches, e.chat)
+			}
 		}
 	}
 
-	if len(prefixMatches) == 1 && len(subMatches) == 0 {
+	if len(prefixMatches) == 1 && len(tokenMatches) == 0 && len(subMatches) == 0 {
 		return &prefixMatches[0], nil
 	}
-	combined := append(prefixMatches, subMatches...)
+	if len(prefixMatches) == 0 && len(tokenMatches) == 1 && len(subMatches) == 0 {
+		return &tokenMatches[0], nil
+	}
+	combined := make([]Chat, 0, minInt(len(prefixMatches)+len(tokenMatches)+len(subMatches), 5))
+	for _, group := range [][]Chat{prefixMatches, tokenMatches, subMatches} {
+		for _, c := range group {
+			combined = append(combined, c)
+			if len(combined) == 5 {
+				break
+			}
+		}
+		if len(combined) == 5 {
+			break
+		}
+	}
 	if len(combined) == 1 {
 		return &combined[0], nil
 	}
 	if len(combined) > 1 {
-		sortChatsByRecency(combined)
-		return nil, trimCandidates(combined, 5)
+		return nil, combined
+	}
+
+	// 5. Typo-tolerant Levenshtein fallback (1 edit for len>=4, 2 edits for len>=7).
+	if len(qLower) >= 4 {
+		maxDist := 1
+		if len(qLower) >= 7 {
+			maxDist = 2
+		}
+		var typoMatches []Chat
+		for i := range d.dirIndex {
+			e := &d.dirIndex[i]
+			matched := false
+			for _, nl := range e.namesLower {
+				if levenshteinWithin(qLower, nl, maxDist) {
+					matched = true
+					break
+				}
+			}
+			if !matched && len(qTokens) == 1 {
+				for _, tok := range e.tokens {
+					if levenshteinWithin(qTokens[0], tok, 1) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched && len(qTokens) > 1 && matchAllTokensFuzzy(qTokens, e.tokens) {
+				matched = true
+			}
+			if matched {
+				typoMatches = append(typoMatches, e.chat)
+				if len(typoMatches) == 5 {
+					break
+				}
+			}
+		}
+		if len(typoMatches) == 1 {
+			return &typoMatches[0], nil
+		}
+		if len(typoMatches) > 1 {
+			return nil, typoMatches
+		}
 	}
 	return nil, nil
 }
 
-func sortChatsByRecency(chats []Chat) {
-	sort.Slice(chats, func(i, j int) bool {
-		return chats[i].LastMessageAt > chats[j].LastMessageAt
+// ResolveChatForRead resolves a chat for read-only tools: if multiple candidates match,
+// returns the highest-priority / most recent match immediately plus the remaining alternatives
+// so read-only calls succeed in 1 turn instead of forcing a retry.
+func (d *DB) ResolveChatForRead(input string) (*Chat, []Chat) {
+	exact, cands := d.ResolveChat(input)
+	if exact != nil {
+		return exact, nil
+	}
+	if len(cands) > 0 {
+		best := cands[0]
+		return &best, cands[1:]
+	}
+	return nil, nil
+}
+
+func looksLikePhone(s string) bool {
+	for _, r := range s {
+		if (r >= '0' && r <= '9') || r == '+' || r == '-' || r == ' ' || r == '(' || r == ')' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func splitWordTokens(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	})
 }
 
-func trimCandidates(chats []Chat, max int) []Chat {
-	if len(chats) > max {
-		return chats[:max]
+func matchAllTokensPrefix(qTokens, entryTokens []string) bool {
+	if len(qTokens) == 0 || len(entryTokens) == 0 {
+		return false
 	}
-	return chats
+	for _, qt := range qTokens {
+		found := false
+		for _, et := range entryTokens {
+			if strings.HasPrefix(et, qt) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func matchAllTokensFuzzy(qTokens, entryTokens []string) bool {
+	if len(qTokens) == 0 || len(entryTokens) == 0 {
+		return false
+	}
+	for _, qt := range qTokens {
+		found := false
+		d := 0
+		if len(qt) >= 4 {
+			d = 1
+		}
+		for _, et := range entryTokens {
+			if strings.HasPrefix(et, qt) || (d > 0 && levenshteinWithin(qt, et, d)) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func levenshteinWithin(a, b string, maxDist int) bool {
+	la, lb := len(a), len(b)
+	if la-lb > maxDist || lb-la > maxDist {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if la == 0 {
+		return lb <= maxDist
+	}
+	if lb == 0 {
+		return la <= maxDist
+	}
+	// Stack-allocated small row buffer for typical contact names.
+	var prevBuf, currBuf [64]int
+	var prev, curr []int
+	if lb+1 <= len(prevBuf) {
+		prev, curr = prevBuf[:lb+1], currBuf[:lb+1]
+	} else {
+		prev, curr = make([]int, lb+1), make([]int, lb+1)
+	}
+	for j := 0; j <= lb; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		curr[0] = i
+		rowMin := curr[0]
+		ai := a[i-1]
+		for j := 1; j <= lb; j++ {
+			cost := 1
+			if ai == b[j-1] {
+				cost = 0
+			}
+			v := prev[j] + 1
+			if ins := curr[j-1] + 1; ins < v {
+				v = ins
+			}
+			if sub := prev[j-1] + cost; sub < v {
+				v = sub
+			}
+			curr[j] = v
+			if v < rowMin {
+				rowMin = v
+			}
+		}
+		if rowMin > maxDist {
+			return false
+		}
+		prev, curr = curr, prev
+	}
+	return prev[lb] <= maxDist
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func (d *DB) SetChatBlocked(ctx context.Context, jid string, blocked bool) error {
@@ -545,6 +857,7 @@ func (d *DB) SetChatBlocked(ctx context.Context, jid string, blocked bool) error
 	} else {
 		d.chatsByJID[resolved] = Chat{JID: resolved, Blocked: blocked}
 	}
+	d.rebuildDirIndexLocked()
 	d.mu.Unlock()
 	return nil
 }
@@ -845,6 +1158,7 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 			}
 		}
 	}
+	d.rebuildDirIndexLocked()
 	d.mu.Unlock()
 	return nil
 }
@@ -900,8 +1214,15 @@ func (d *DB) Stats(ctx context.Context) Stats {
 		BlockedChats: len(d.blocked),
 	}
 	d.mu.RUnlock()
-	_ = d.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages`).Scan(&st.Messages)
+	_ = d.stmtCountMessages.QueryRowContext(ctx).Scan(&st.Messages)
 	return st
+}
+
+func (d *DB) chatNameCached(jid string) string {
+	d.mu.RLock()
+	name := d.chatsByJID[jid].Name
+	d.mu.RUnlock()
+	return name
 }
 
 func (d *DB) GetChat(ctx context.Context, jid string) (*Chat, error) {
@@ -925,8 +1246,7 @@ func (d *DB) GetChat(ctx context.Context, jid string) (*Chat, error) {
 func (d *DB) ChatSummary(ctx context.Context, chatJID string) ChatSummary {
 	resolved := d.ResolveLID(chatJID)
 	var out ChatSummary
-	_ = d.r.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MIN(timestamp), 0), COALESCE(MAX(timestamp), 0) FROM messages WHERE chat_jid = ?`, resolved).
-		Scan(&out.MessageCount, &out.FirstTS, &out.LastTS)
+	_ = d.stmtChatSummary.QueryRowContext(ctx, resolved).Scan(&out.MessageCount, &out.FirstTS, &out.LastTS)
 	d.mu.RLock()
 	if ct, ok := d.contactsByJID[resolved]; ok {
 		cp := ct
@@ -940,11 +1260,60 @@ func (d *DB) ListChats(ctx context.Context, f ListFilter) ([]Chat, error) {
 	if f.Limit <= 0 || f.Limit > 200 {
 		f.Limit = 30
 	}
+	if !f.IncludeBlocked {
+		qLower := strings.ToLower(strings.TrimSpace(f.Query))
+		d.mu.RLock()
+		out := make([]Chat, 0, minInt(f.Limit, len(d.dirIndex)))
+		for i := range d.dirIndex {
+			e := &d.dirIndex[i]
+			c := e.chat
+			// Skip contact-only synthetic entries that have no chat row yet when filtering active chats.
+			if _, hasChat := d.chatsByJID[c.JID]; !hasChat {
+				continue
+			}
+			if f.OnlyGroups && !c.IsGroup {
+				continue
+			}
+			if f.OnlyDirect && c.IsGroup {
+				continue
+			}
+			if f.OnlyUnreplied && (c.LastMessageFromMe || c.LastMessageAt <= 0 || c.Archived) {
+				continue
+			}
+			if f.OnlyNonEmpty && c.LastMessageAt <= 0 {
+				continue
+			}
+			if f.AfterTS > 0 {
+				// dirIndex is sorted by LastMessageAt DESC, so we can stop immediately.
+				if c.LastMessageAt < f.AfterTS {
+					break
+				}
+			}
+			if qLower != "" {
+				matched := strings.Contains(strings.ToLower(c.JID), qLower) || strings.Contains(e.digits, qLower)
+				if !matched {
+					for _, nl := range e.namesLower {
+						if strings.Contains(nl, qLower) {
+							matched = true
+							break
+						}
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+			out = append(out, c)
+			if len(out) >= f.Limit {
+				break
+			}
+		}
+		d.mu.RUnlock()
+		return out, nil
+	}
+
 	var conds []string
 	var args []any
-	if !f.IncludeBlocked {
-		conds = append(conds, "blocked = 0")
-	}
 	if f.OnlyGroups {
 		conds = append(conds, "is_group = 1")
 	}
@@ -953,6 +1322,8 @@ func (d *DB) ListChats(ctx context.Context, f ListFilter) ([]Chat, error) {
 	}
 	if f.OnlyUnreplied {
 		conds = append(conds, "last_message_from_me = 0 AND last_message_at > 0 AND archived = 0")
+	} else if f.OnlyNonEmpty {
+		conds = append(conds, "last_message_at > 0")
 	}
 	if f.AfterTS > 0 {
 		conds = append(conds, "last_message_at >= ?")
@@ -1016,25 +1387,33 @@ func (d *DB) ReadThread(ctx context.Context, chatJID string, limit int, afterTS,
 		limit = 30
 	}
 	resolved := d.ResolveLID(chatJID)
-	args := []any{resolved}
-	query := `
-		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
-		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
-		FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
-		WHERE m.chat_jid = ?
-	`
-	if afterTS > 0 {
-		query += " AND m.timestamp >= ?"
-		args = append(args, afterTS)
+	var rev []Message
+	var err error
+	switch {
+	case afterTS <= 0 && beforeTS <= 0:
+		rev, err = d.scanStmtMessages(ctx, d.stmtReadThread, resolved, limit)
+	case afterTS > 0 && beforeTS <= 0:
+		rev, err = d.scanStmtMessages(ctx, d.stmtReadThreadAfter, resolved, afterTS, limit)
+	default:
+		args := []any{resolved}
+		query := `
+			SELECT chat_jid, id, sender_jid, sender_name, from_me, timestamp,
+			       msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id
+			FROM messages
+			WHERE chat_jid = ?
+		`
+		if afterTS > 0 {
+			query += " AND timestamp >= ?"
+			args = append(args, afterTS)
+		}
+		if beforeTS > 0 {
+			query += " AND timestamp < ?"
+			args = append(args, beforeTS)
+		}
+		query += " ORDER BY timestamp DESC LIMIT ?"
+		args = append(args, limit)
+		rev, err = d.scanMessagesNoJoin(ctx, query, args...)
 	}
-	if beforeTS > 0 {
-		query += " AND m.timestamp < ?"
-		args = append(args, beforeTS)
-	}
-	query += " ORDER BY m.timestamp DESC LIMIT ?"
-	args = append(args, limit)
-
-	rev, err := d.scanMessages(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1044,8 +1423,46 @@ func (d *DB) ReadThread(ctx context.Context, chatJID string, limit int, afterTS,
 	return rev, nil
 }
 
-// Brief aggregates WhatsApp stats, unreplied direct chats (with recent messages),
-// active groups (with participants & recent messages), and recent media in one pass.
+// ReplyPreviews batch-fetches short redacted previews for quoted reply IDs in 1 primary-key query.
+func (d *DB) ReplyPreviews(ctx context.Context, chatJID string, ids []string) map[string]string {
+	if len(ids) == 0 {
+		return nil
+	}
+	resolved := d.ResolveLID(chatJID)
+	placeholders := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, resolved)
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	rows, err := d.r.QueryContext(ctx, fmt.Sprintf(`
+		SELECT id, msg_type, body, media_caption, media_filename, transcript
+		FROM messages
+		WHERE chat_jid = ? AND id IN (%s)
+	`, strings.Join(placeholders, ",")), args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := make(map[string]string, len(ids))
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.MsgType, &m.Body, &m.MediaCaption, &m.MediaFilename, &m.Transcript); err == nil {
+			redactMessage(&m)
+			prev := messagePreview(m)
+			r := []rune(prev)
+			if len(r) > 60 {
+				prev = string(r[:60]) + "..."
+			}
+			out[m.ID] = prev
+		}
+	}
+	return out
+}
+
+// Brief aggregates WhatsApp stats, unreplied direct chats, active groups, and recent media
+// using pre-prepared zero-join indexed queries + in-memory chat name/firewall caches.
 func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat, limit int) (BriefData, error) {
 	if hours <= 0 || hours > 168 {
 		hours = 24
@@ -1071,10 +1488,7 @@ func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat,
 		return out, err
 	}
 	if len(unreplied) == 0 {
-		fallbackLimit := limit
-		if fallbackLimit > 5 {
-			fallbackLimit = 5
-		}
+		fallbackLimit := minInt(limit, 5)
 		unreplied, err = d.ListChats(ctx, ListFilter{OnlyDirect: true, OnlyUnreplied: true, Limit: fallbackLimit})
 		if err != nil {
 			return out, err
@@ -1099,15 +1513,34 @@ func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat,
 
 	if !onlyDirect {
 		groups, err := d.ListChats(ctx, ListFilter{OnlyGroups: true, AfterTS: since, Limit: limit})
-		if err == nil {
+		if err == nil && len(groups) > 0 {
+			placeholders := make([]string, len(groups))
+			cntArgs := make([]any, 0, len(groups)+1)
+			for i, g := range groups {
+				placeholders[i] = "?"
+				cntArgs = append(cntArgs, g.JID)
+			}
+			cntArgs = append(cntArgs, since)
+			counts := make(map[string]int, len(groups))
+			if rows, err := d.r.QueryContext(ctx, fmt.Sprintf(
+				`SELECT chat_jid, COUNT(*) FROM messages WHERE chat_jid IN (%s) AND timestamp >= ? GROUP BY chat_jid`,
+				strings.Join(placeholders, ","),
+			), cntArgs...); err == nil {
+				for rows.Next() {
+					var jid string
+					var cnt int
+					if rows.Scan(&jid, &cnt) == nil {
+						counts[jid] = cnt
+					}
+				}
+				_ = rows.Close()
+			}
 			for _, g := range groups {
 				g.LastMessageText = RedactOTP(g.LastMessageText)
-				var cnt int
-				_ = d.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND timestamp >= ?`, g.JID, since).Scan(&cnt)
-				item := BriefChatItem{Chat: g, MessageCount: cnt}
+				item := BriefChatItem{Chat: g, MessageCount: counts[g.JID]}
 				if msgsPerChat > 0 {
 					if msgs, err := d.ReadThread(ctx, g.JID, msgsPerChat, since, 0); err == nil {
-						seen := map[string]bool{}
+						seen := make(map[string]bool, len(msgs))
 						for i := range msgs {
 							redactMessage(&msgs[i])
 							name := msgs[i].SenderName
@@ -1127,19 +1560,18 @@ func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat,
 		}
 	}
 
-	mediaRows, err := d.scanMessages(ctx, `
-		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
-		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
-		FROM messages m
-		LEFT JOIN chats c ON c.jid = m.chat_jid
-		WHERE COALESCE(c.blocked, 0) = 0 AND m.timestamp >= ? AND m.msg_type IN ('voice_note', 'audio', 'document', 'image', 'video')
-		ORDER BY m.timestamp DESC LIMIT 6
-	`, since)
+	mediaRows, err := d.scanStmtMessages(ctx, d.stmtRecentMedia, since)
 	if err == nil && len(mediaRows) > 0 {
 		for i := range mediaRows {
+			if d.IsBlocked(mediaRows[i].ChatJID) {
+				continue
+			}
 			redactMessage(&mediaRows[i])
+			out.RecentMedia = append(out.RecentMedia, mediaRows[i])
+			if len(out.RecentMedia) == 6 {
+				break
+			}
 		}
-		out.RecentMedia = mediaRows
 	}
 	return out, nil
 }
@@ -1166,8 +1598,6 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 		conds = append(conds, "messages_fts MATCH ?")
 		args = append(args, sanitizeFTSQuery(q))
 	}
-	conds = append(conds, "COALESCE(c.blocked, 0) = 0")
-
 	if opt.ChatJID != "" {
 		conds = append(conds, "m.chat_jid = ?")
 		args = append(args, d.ResolveLID(opt.ChatJID))
@@ -1194,67 +1624,83 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 		args = append(args, opt.BeforeTS)
 	}
 
+	whereClause := ""
+	if len(conds) > 0 {
+		whereClause = "WHERE " + strings.Join(conds, " AND ")
+	}
+	// Overfetch slightly when blocked chats exist so we filter blocked JIDs in O(1) in memory without joining chats.
+	d.mu.RLock()
+	hasBlocked := len(d.blocked) > 0
+	d.mu.RUnlock()
+	fetchLimit := opt.Limit
+	if hasBlocked && opt.ChatJID == "" {
+		fetchLimit = minInt(opt.Limit*2+10, 150)
+	}
+
 	sqlStr := fmt.Sprintf(`
-		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
+		SELECT m.chat_jid, m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
 		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
 		FROM messages m
 		%s
-		LEFT JOIN chats c ON c.jid = m.chat_jid
-		WHERE %s
+		%s
 		ORDER BY m.timestamp DESC LIMIT ?
-	`, joinFTS, strings.Join(conds, " AND "))
-	argsWithLim := append(append([]any(nil), args...), opt.Limit)
+	`, joinFTS, whereClause)
+	argsWithLim := append(append([]any(nil), args...), fetchLimit)
 
-	msgs, err := d.scanMessages(ctx, sqlStr, argsWithLim...)
+	msgs, err := d.scanMessagesNoJoin(ctx, sqlStr, argsWithLim...)
+	if err == nil && len(msgs) == 0 && q != "" {
+		// Retry with prefix wildcard only when exact/porter match returns 0 hits.
+		if pq := sanitizeFTSQueryPrefix(q); pq != args[0] {
+			pArgs := append([]any{pq}, args[1:]...)
+			pArgs = append(pArgs, fetchLimit)
+			if pMsgs, pErr := d.scanMessagesNoJoin(ctx, sqlStr, pArgs...); pErr == nil {
+				msgs = pMsgs
+			}
+		}
+	}
 	if err != nil && q != "" {
 		// Fallback LIKE search if FTS query syntax rejects special characters.
 		like := "%" + q + "%"
-		conds[0] = "(m.body LIKE ? OR m.media_caption LIKE ? OR m.transcript LIKE ?)"
-		likeArgs := append([]any{like, like, like}, args[1:]...)
-		likeArgs = append(likeArgs, opt.Limit)
+		conds[0] = "(m.body LIKE ? OR m.media_caption LIKE ? OR m.media_filename LIKE ? OR m.transcript LIKE ?)"
+		likeArgs := append([]any{like, like, like, like}, args[1:]...)
+		likeArgs = append(likeArgs, fetchLimit)
 		fallbackSQL := fmt.Sprintf(`
-			SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
+			SELECT m.chat_jid, m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
 			       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
-			FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+			FROM messages m
 			WHERE %s ORDER BY m.timestamp DESC LIMIT ?
 		`, strings.Join(conds, " AND "))
-		msgs, err = d.scanMessages(ctx, fallbackSQL, likeArgs...)
+		msgs, err = d.scanMessagesNoJoin(ctx, fallbackSQL, likeArgs...)
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	hits := make([]SearchHit, 0, len(msgs))
+	hits := make([]SearchHit, 0, minInt(len(msgs), opt.Limit))
 	for i := range msgs {
+		if d.IsBlocked(msgs[i].ChatJID) {
+			continue
+		}
 		redactMessage(&msgs[i])
 		hit := SearchHit{Message: msgs[i]}
 		if opt.ContextMessages > 0 {
-			before, _ := d.scanMessages(ctx, `
-				SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
-				       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
-				FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
-				WHERE m.chat_jid = ? AND (m.timestamp < ? OR (m.timestamp = ? AND m.id < ?))
-				ORDER BY m.timestamp DESC, m.id DESC LIMIT ?
-			`, msgs[i].ChatJID, msgs[i].Timestamp, msgs[i].Timestamp, msgs[i].ID, opt.ContextMessages)
+			before, _ := d.scanStmtMessages(ctx, d.stmtCtxBefore, msgs[i].ChatJID, msgs[i].Timestamp, msgs[i].Timestamp, msgs[i].ID, opt.ContextMessages)
 			for l, r := 0, len(before)-1; l < r; l, r = l+1, r-1 {
 				before[l], before[r] = before[r], before[l]
 			}
 			for j := range before {
 				redactMessage(&before[j])
 			}
-			after, _ := d.scanMessages(ctx, `
-				SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
-				       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
-				FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
-				WHERE m.chat_jid = ? AND (m.timestamp > ? OR (m.timestamp = ? AND m.id > ?))
-				ORDER BY m.timestamp ASC, m.id ASC LIMIT ?
-			`, msgs[i].ChatJID, msgs[i].Timestamp, msgs[i].Timestamp, msgs[i].ID, opt.ContextMessages)
+			after, _ := d.scanStmtMessages(ctx, d.stmtCtxAfter, msgs[i].ChatJID, msgs[i].Timestamp, msgs[i].Timestamp, msgs[i].ID, opt.ContextMessages)
 			for j := range after {
 				redactMessage(&after[j])
 			}
 			hit.ContextBefore, hit.ContextAfter = before, after
 		}
 		hits = append(hits, hit)
+		if len(hits) >= opt.Limit {
+			break
+		}
 	}
 	return hits, nil
 }
@@ -1363,21 +1809,35 @@ func ParseTimeSpec(spec string, now time.Time) (int64, error) {
 	return 0, fmt.Errorf("invalid time %q (use e.g. 24h, 7d, today, yesterday, 2026-11-30, or RFC3339)", spec)
 }
 
-func (d *DB) scanMessages(ctx context.Context, query string, args ...any) ([]Message, error) {
+func (d *DB) scanStmtMessages(ctx context.Context, stmt *sql.Stmt, args ...any) ([]Message, error) {
+	rows, err := stmt.QueryContext(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return d.scanNoJoinRows(rows)
+}
+
+func (d *DB) scanMessagesNoJoin(ctx context.Context, query string, args ...any) ([]Message, error) {
 	rows, err := d.r.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	return d.scanNoJoinRows(rows)
+}
+
+func (d *DB) scanNoJoinRows(rows *sql.Rows) ([]Message, error) {
 	var out []Message
 	for rows.Next() {
 		var m Message
 		var fromMe int
-		if err := rows.Scan(&m.ChatJID, &m.ChatName, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
+		if err := rows.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
 			&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID); err != nil {
 			return nil, err
 		}
 		m.FromMe = fromMe != 0
+		m.ChatName = d.chatNameCached(m.ChatJID)
 		if !m.FromMe && m.ChatName != "" && !strings.HasSuffix(m.ChatJID, "@g.us") &&
 			(m.SenderName == "" || m.SenderName == m.SenderJID || strings.Contains(m.SenderName, "@")) {
 			m.SenderName = m.ChatName
@@ -1428,13 +1888,34 @@ func messagePreview(m Message) string {
 }
 
 func sanitizeFTSQuery(raw string) string {
-	fields := strings.Fields(raw)
-	if len(fields) == 0 {
-		return `""`
+	tokens := splitWordTokens(strings.TrimSpace(raw))
+	if len(tokens) == 0 {
+		fields := strings.Fields(raw)
+		if len(fields) == 0 {
+			return `""`
+		}
+		tokens = fields
 	}
-	quoted := make([]string, 0, len(fields))
-	for _, f := range fields {
-		quoted = append(quoted, `"`+strings.ReplaceAll(f, `"`, `""`)+`"`)
+	quoted := make([]string, 0, len(tokens))
+	for _, t := range tokens {
+		quoted = append(quoted, `"`+strings.ReplaceAll(t, `"`, `""`)+`"`)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func sanitizeFTSQueryPrefix(raw string) string {
+	tokens := splitWordTokens(strings.TrimSpace(raw))
+	if len(tokens) == 0 {
+		return sanitizeFTSQuery(raw)
+	}
+	quoted := make([]string, 0, len(tokens))
+	for _, t := range tokens {
+		clean := strings.ReplaceAll(t, `"`, `""`)
+		if len(t) >= 3 {
+			quoted = append(quoted, `"`+clean+`"*`)
+		} else {
+			quoted = append(quoted, `"`+clean+`"`)
+		}
 	}
 	return strings.Join(quoted, " ")
 }
