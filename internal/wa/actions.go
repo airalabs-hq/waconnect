@@ -1,0 +1,669 @@
+package wa
+
+import (
+	"context"
+	"fmt"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/airalabs-hq/waconnect/internal/db"
+)
+
+const maxUploadBytes = 64 << 20 // 64 MiB safety ceiling
+
+func (m *Manager) connectedClient() (*whatsmeow.Client, error) {
+	m.mu.RLock()
+	cli := m.client
+	m.mu.RUnlock()
+	if cli == nil || cli.Store == nil || cli.Store.ID == nil {
+		return nil, fmt.Errorf("whatsapp is not paired — call wa_pair first")
+	}
+	if !cli.IsConnected() {
+		return nil, fmt.Errorf("whatsapp daemon is disconnected")
+	}
+	return cli, nil
+}
+
+// SendMedia uploads a local file (image, video, audio/voice_note, or document) and sends it.
+func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, mediaType, replyToID string) (string, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return "", err
+	}
+	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	if err != nil {
+		return "", err
+	}
+	fp := strings.TrimSpace(filePath)
+	if fp == "" {
+		return "", fmt.Errorf("file_path is required")
+	}
+	info, err := os.Stat(fp)
+	if err != nil {
+		return "", fmt.Errorf("stat %q: %w", fp, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("%q is a directory, not a file", fp)
+	}
+	if info.Size() > maxUploadBytes {
+		return "", fmt.Errorf("file exceeds 64 MiB limit (%d bytes)", info.Size())
+	}
+	data, err := os.ReadFile(fp)
+	if err != nil {
+		return "", fmt.Errorf("read %q: %w", fp, err)
+	}
+
+	ext := strings.ToLower(filepath.Ext(fp))
+	mimeType := mime.TypeByExtension(ext)
+	if mimeType == "" {
+		mimeType = http.DetectContentType(data)
+	}
+	if idx := strings.Index(mimeType, ";"); idx != -1 {
+		mimeType = strings.TrimSpace(mimeType[:idx])
+	}
+
+	kind := strings.ToLower(strings.TrimSpace(mediaType))
+	if kind == "" {
+		switch {
+		case strings.HasPrefix(mimeType, "image/") && mimeType != "image/svg+xml":
+			kind = "image"
+		case strings.HasPrefix(mimeType, "video/"):
+			kind = "video"
+		case strings.HasPrefix(mimeType, "audio/"):
+			kind = "audio"
+		default:
+			kind = "document"
+		}
+	}
+
+	var wmType whatsmeow.MediaType
+	switch kind {
+	case "image":
+		wmType = whatsmeow.MediaImage
+	case "video":
+		wmType = whatsmeow.MediaVideo
+	case "audio", "voice_note":
+		wmType = whatsmeow.MediaAudio
+	default:
+		kind = "document"
+		wmType = whatsmeow.MediaDocument
+	}
+
+	up, err := cli.Upload(ctx, data, wmType)
+	if err != nil {
+		return "", fmt.Errorf("whatsapp media upload failed: %w", err)
+	}
+
+	var ctxInfo *waE2E.ContextInfo
+	if rt := strings.TrimSpace(replyToID); rt != "" {
+		ctxInfo = &waE2E.ContextInfo{StanzaID: proto.String(rt)}
+	}
+	fileName := filepath.Base(fp)
+	var waMsg *waE2E.Message
+	switch kind {
+	case "image":
+		waMsg = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			Caption: proto.String(caption), Mimetype: proto.String(mimeType),
+			URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
+			ContextInfo: ctxInfo,
+		}}
+	case "video":
+		waMsg = &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
+			Caption: proto.String(caption), Mimetype: proto.String(mimeType),
+			URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
+			ContextInfo: ctxInfo,
+		}}
+	case "audio", "voice_note":
+		ptt := kind == "voice_note"
+		waMsg = &waE2E.Message{AudioMessage: &waE2E.AudioMessage{
+			Mimetype: proto.String(mimeType), PTT: proto.Bool(ptt),
+			URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
+			ContextInfo: ctxInfo,
+		}}
+	default:
+		waMsg = &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
+			Caption: proto.String(caption), Mimetype: proto.String(mimeType),
+			FileName: proto.String(fileName), Title: proto.String(fileName),
+			URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
+			ContextInfo: ctxInfo,
+		}}
+	}
+
+	resp, err := cli.SendMessage(ctx, target, waMsg)
+	if err != nil {
+		return "", fmt.Errorf("whatsapp media send failed: %w", err)
+	}
+	ts := resp.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	_ = m.db.UpsertMessage(ctx, db.Message{
+		ChatJID: target.ToNonAD().String(), ID: resp.ID,
+		SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
+		FromMe: true, Timestamp: ts, MsgType: kind,
+		MediaCaption: caption, MediaMime: mimeType, MediaFilename: fileName,
+		MediaDirectPath: up.DirectPath, MediaKey: up.MediaKey,
+		MediaEncSHA256: up.FileEncSHA256, MediaSHA256: up.FileSHA256, MediaFileLength: up.FileLength,
+		ReplyToID: strings.TrimSpace(replyToID),
+	})
+	return resp.ID, nil
+}
+
+// SendLocation sends a WhatsApp location pin.
+func (m *Manager) SendLocation(ctx context.Context, chatJID string, lat, lon float64, name, address string) (string, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return "", err
+	}
+	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	if err != nil {
+		return "", err
+	}
+	msg := &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
+		DegreesLatitude:  proto.Float64(lat),
+		DegreesLongitude: proto.Float64(lon),
+		Name:             proto.String(strings.TrimSpace(name)),
+		Address:          proto.String(strings.TrimSpace(address)),
+	}}
+	resp, err := cli.SendMessage(ctx, target, msg)
+	if err != nil {
+		return "", fmt.Errorf("whatsapp location send failed: %w", err)
+	}
+	ts := resp.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	body := fmt.Sprintf("[Location: %s (%.5f, %.5f)]", firstNonEmpty(name, address, "pin"), lat, lon)
+	_ = m.db.UpsertMessage(ctx, db.Message{
+		ChatJID: target.ToNonAD().String(), ID: resp.ID,
+		SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
+		FromMe: true, Timestamp: ts, MsgType: "location", Body: body,
+	})
+	return resp.ID, nil
+}
+
+// SendPoll creates and sends a native WhatsApp poll.
+func (m *Manager) SendPoll(ctx context.Context, chatJID, question string, options []string, maxChoices int) (string, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return "", err
+	}
+	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	if err != nil {
+		return "", err
+	}
+	question = strings.TrimSpace(question)
+	if question == "" || len(options) < 2 {
+		return "", fmt.Errorf("poll requires a question and at least 2 options")
+	}
+	if maxChoices <= 0 || maxChoices > len(options) {
+		maxChoices = 1
+	}
+	msg := cli.BuildPollCreation(question, options, maxChoices)
+	resp, err := cli.SendMessage(ctx, target, msg)
+	if err != nil {
+		return "", fmt.Errorf("whatsapp poll send failed: %w", err)
+	}
+	ts := resp.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	_ = m.db.UpsertMessage(ctx, db.Message{
+		ChatJID: target.ToNonAD().String(), ID: resp.ID,
+		SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
+		FromMe: true, Timestamp: ts, MsgType: "poll",
+		Body: fmt.Sprintf("[Poll: %s (%s)]", question, strings.Join(options, " / ")),
+	})
+	return resp.ID, nil
+}
+
+// EditMessage edits one of your previously sent text messages (within WhatsApp's 15-minute window).
+func (m *Manager) EditMessage(ctx context.Context, chatJID, msgID, newBody string) (string, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return "", err
+	}
+	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	if err != nil {
+		return "", err
+	}
+	msgID = strings.TrimSpace(msgID)
+	newBody = strings.TrimSpace(newBody)
+	if msgID == "" || newBody == "" {
+		return "", fmt.Errorf("edit_message_id and body are required")
+	}
+	editMsg := cli.BuildEdit(target, msgID, &waE2E.Message{Conversation: proto.String(newBody)})
+	resp, err := cli.SendMessage(ctx, target, editMsg)
+	if err != nil {
+		return "", fmt.Errorf("whatsapp edit failed: %w", err)
+	}
+	_ = m.db.UpdateMessageBody(ctx, target.ToNonAD().String(), msgID, newBody)
+	return resp.ID, nil
+}
+
+// RevokeMessage deletes a previously sent message for everyone.
+func (m *Manager) RevokeMessage(ctx context.Context, chatJID, msgID string) (string, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return "", err
+	}
+	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	if err != nil {
+		return "", err
+	}
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" {
+		return "", fmt.Errorf("delete_message_id is required")
+	}
+	resp, err := cli.RevokeMessage(ctx, target, msgID)
+	if err != nil {
+		return "", fmt.Errorf("whatsapp delete/revoke failed: %w", err)
+	}
+	_ = m.db.MarkMessageDeleted(ctx, target.ToNonAD().String(), msgID)
+	return resp.ID, nil
+}
+
+// DownloadMedia decrypts and downloads an attachment from WhatsApp CDN into destDir.
+func (m *Manager) DownloadMedia(ctx context.Context, msg db.Message, destDir string) (string, []byte, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return "", nil, err
+	}
+	if msg.MediaDirectPath == "" || len(msg.MediaKey) == 0 {
+		return "", nil, fmt.Errorf("media download metadata not stored for message %q (only messages synced on v0.6.0+ carry decryption keys)", msg.ID)
+	}
+	var mt whatsmeow.MediaType
+	var mms string
+	switch msg.MsgType {
+	case "image", "sticker":
+		mt, mms = whatsmeow.MediaImage, "image"
+	case "video":
+		mt, mms = whatsmeow.MediaVideo, "video"
+	case "audio", "voice_note":
+		mt, mms = whatsmeow.MediaAudio, "audio"
+	default:
+		mt, mms = whatsmeow.MediaDocument, "document"
+	}
+	data, err := cli.DownloadMediaWithPath(ctx, msg.MediaDirectPath, msg.MediaEncSHA256, msg.MediaSHA256, msg.MediaKey, mt, mms, len(msg.MediaSHA256) == 0)
+	if err != nil {
+		return "", nil, fmt.Errorf("whatsapp media download failed: %w", err)
+	}
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
+		return "", nil, err
+	}
+	name := safeDownloadName(msg.MediaFilename, msg.ID, msg.MediaMime, msg.MsgType)
+	outPath := filepath.Join(destDir, name)
+	if err := os.WriteFile(outPath, data, 0o600); err != nil {
+		return "", nil, err
+	}
+	return outPath, data, nil
+}
+
+// ManageChat handles chat state & utility operations (mark read/unread, archive, mute, pin, star, disappearing, typing, check_whatsapp, profile_pic).
+func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return "", err
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "check_whatsapp" {
+		if len(req.Phones) == 0 {
+			return "", fmt.Errorf("phones[] is required for check_whatsapp")
+		}
+		norm := make([]string, 0, len(req.Phones))
+		for _, p := range req.Phones {
+			d := cleanDigits(p)
+			if d != "" {
+				norm = append(norm, "+"+d)
+			}
+		}
+		res, err := cli.IsOnWhatsApp(ctx, norm)
+		if err != nil {
+			return "", fmt.Errorf("check_whatsapp failed: %w", err)
+		}
+		var b strings.Builder
+		b.WriteString("WhatsApp registration check:")
+		for _, r := range res {
+			status := "not registered"
+			if r.IsIn {
+				status = "registered (" + r.JID.ToNonAD().String() + ")"
+			}
+			fmt.Fprintf(&b, "\n- %s: %s", r.Query, status)
+		}
+		return b.String(), nil
+	}
+
+	target, err := parseTargetJID(m.db.ResolveLID(req.ChatJID))
+	if err != nil {
+		return "", err
+	}
+	canonical := target.ToNonAD().String()
+
+	switch action {
+	case "mark_read", "mark_unread":
+		read := action == "mark_read"
+		if read && strings.TrimSpace(req.MessageID) != "" {
+			sender := target
+			if s := strings.TrimSpace(req.SenderJID); s != "" {
+				if sj, sErr := parseTargetJID(m.db.ResolveLID(s)); sErr == nil {
+					sender = sj
+				}
+			}
+			_ = cli.MarkRead(ctx, []types.MessageID{req.MessageID}, time.Now(), target, sender)
+		}
+		if err := cli.SendAppState(ctx, appstate.BuildMarkChatAsRead(target, read, time.Now(), nil)); err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		if read {
+			_ = m.db.SetChatUnread(ctx, canonical, 0)
+			return fmt.Sprintf("Marked %s as read", canonical), nil
+		}
+		_ = m.db.SetChatUnread(ctx, canonical, 1)
+		return fmt.Sprintf("Marked %s as unread", canonical), nil
+
+	case "archive", "unarchive":
+		arch := action == "archive"
+		if err := cli.SendAppState(ctx, appstate.BuildArchive(target, arch, time.Time{}, nil)); err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		_ = m.db.SetChatArchived(ctx, canonical, arch)
+		return fmt.Sprintf("%sd %s", strings.Title(action), canonical), nil
+
+	case "mute", "unmute":
+		mute := action == "mute"
+		var dur time.Duration
+		if mute && strings.TrimSpace(req.Duration) != "" && !strings.EqualFold(strings.TrimSpace(req.Duration), "forever") {
+			dur, err = parseFlexibleDuration(req.Duration)
+			if err != nil {
+				return "", err
+			}
+		}
+		if err := cli.SendAppState(ctx, appstate.BuildMute(target, mute, dur)); err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		if !mute {
+			return fmt.Sprintf("Unmuted %s", canonical), nil
+		}
+		if dur == 0 {
+			return fmt.Sprintf("Muted %s indefinitely", canonical), nil
+		}
+		return fmt.Sprintf("Muted %s for %s", canonical, dur), nil
+
+	case "pin", "unpin":
+		pin := action == "pin"
+		if err := cli.SendAppState(ctx, appstate.BuildPin(target, pin)); err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		if pin {
+			return fmt.Sprintf("Pinned %s", canonical), nil
+		}
+		return fmt.Sprintf("Unpinned %s", canonical), nil
+
+	case "star", "unstar":
+		msgID := strings.TrimSpace(req.MessageID)
+		if msgID == "" {
+			return "", fmt.Errorf("message_id is required for %s", action)
+		}
+		sender := target
+		if s := strings.TrimSpace(req.SenderJID); s != "" {
+			if sj, sErr := parseTargetJID(m.db.ResolveLID(s)); sErr == nil {
+				sender = sj
+			}
+		}
+		if err := cli.SendAppState(ctx, appstate.BuildStar(target, sender, msgID, req.FromMe, action == "star")); err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		return fmt.Sprintf("%sred message %s in %s", strings.Title(action), msgID, canonical), nil
+
+	case "disappearing":
+		var timer time.Duration
+		switch strings.ToLower(strings.TrimSpace(req.Duration)) {
+		case "", "off", "0":
+			timer = 0
+		case "24h", "1d":
+			timer = 24 * time.Hour
+		case "7d", "1w":
+			timer = 7 * 24 * time.Hour
+		case "90d":
+			timer = 90 * 24 * time.Hour
+		default:
+			return "", fmt.Errorf("disappearing duration must be 'off', '24h', '7d', or '90d'")
+		}
+		if err := cli.SetDisappearingTimer(ctx, target, timer, time.Now()); err != nil {
+			return "", fmt.Errorf("set disappearing timer failed: %w", err)
+		}
+		return fmt.Sprintf("Set disappearing timer for %s to %s", canonical, firstNonEmpty(req.Duration, "off")), nil
+
+	case "typing":
+		state := types.ChatPresenceComposing
+		if strings.EqualFold(strings.TrimSpace(req.Duration), "paused") || strings.EqualFold(strings.TrimSpace(req.Duration), "stop") {
+			state = types.ChatPresencePaused
+		}
+		if err := cli.SendChatPresence(ctx, target, state, types.ChatPresenceMediaText); err != nil {
+			return "", fmt.Errorf("typing presence failed: %w", err)
+		}
+		return fmt.Sprintf("Sent %s presence to %s", state, canonical), nil
+
+	case "profile_pic":
+		pic, err := cli.GetProfilePictureInfo(ctx, target, &whatsmeow.GetProfilePictureParams{})
+		if err != nil {
+			return "", fmt.Errorf("profile_pic failed: %w", err)
+		}
+		if pic == nil || pic.URL == "" {
+			return fmt.Sprintf("No public profile picture for %s", canonical), nil
+		}
+		return fmt.Sprintf("Profile picture for %s: %s", canonical, pic.URL), nil
+
+	default:
+		return "", fmt.Errorf("unknown chat action %q", req.Action)
+	}
+}
+
+// ManageGroup handles full group lifecycle & admin actions.
+func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return "", err
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "group_create" {
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			return "", fmt.Errorf("name is required for group_create")
+		}
+		parts, err := m.parseParticipants(req.Participants)
+		if err != nil {
+			return "", err
+		}
+		gi, err := cli.CreateGroup(ctx, whatsmeow.ReqCreateGroup{Name: name, Participants: parts})
+		if err != nil {
+			return "", fmt.Errorf("group_create failed: %w", err)
+		}
+		_ = m.db.UpsertChats(ctx, []db.Chat{{JID: gi.JID.ToNonAD().String(), Name: gi.Name, IsGroup: true, UnreadCount: -1}})
+		return fmt.Sprintf("Created group %q (%s) with %d participants", gi.Name, gi.JID.ToNonAD().String(), len(gi.Participants)), nil
+	}
+
+	target, err := parseTargetJID(m.db.ResolveLID(req.GroupJID))
+	if err != nil {
+		return "", err
+	}
+	if target.Server != types.GroupServer {
+		return "", fmt.Errorf("%q is not a WhatsApp group JID (@g.us)", target.String())
+	}
+
+	switch action {
+	case "group_info":
+		gi, err := cli.GetGroupInfo(ctx, target)
+		if err != nil {
+			return "", fmt.Errorf("group_info failed: %w", err)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Group: %s (%s) | %d participants | announce_only=%v locked=%v\n",
+			gi.Name, gi.JID.ToNonAD().String(), len(gi.Participants), gi.IsAnnounce, gi.IsLocked)
+		if strings.TrimSpace(gi.Topic) != "" {
+			fmt.Fprintf(&b, "Description: %s\n", strings.TrimSpace(gi.Topic))
+		}
+		b.WriteString("Members:")
+		for i, p := range gi.Participants {
+			if i >= 50 {
+				fmt.Fprintf(&b, "\n- ... (+%d more)", len(gi.Participants)-50)
+				break
+			}
+			role := ""
+			if p.IsSuperAdmin {
+				role = " [owner]"
+			} else if p.IsAdmin {
+				role = " [admin]"
+			}
+			jidStr := m.normalizeJID(ctx, p.JID, nil)
+			fmt.Fprintf(&b, "\n- %s%s", jidStr, role)
+		}
+		return b.String(), nil
+
+	case "group_rename":
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			return "", fmt.Errorf("name is required for group_rename")
+		}
+		if err := cli.SetGroupName(ctx, target, name); err != nil {
+			return "", fmt.Errorf("group_rename failed: %w", err)
+		}
+		_ = m.db.UpsertChats(ctx, []db.Chat{{JID: target.ToNonAD().String(), Name: name, IsGroup: true, UnreadCount: -1}})
+		return fmt.Sprintf("Renamed group %s to %q", target.ToNonAD().String(), name), nil
+
+	case "group_description":
+		if err := cli.SetGroupDescription(ctx, target, strings.TrimSpace(req.Description)); err != nil {
+			return "", fmt.Errorf("group_description failed: %w", err)
+		}
+		return fmt.Sprintf("Updated description for %s", target.ToNonAD().String()), nil
+
+	case "group_add", "group_remove", "group_promote", "group_demote":
+		parts, err := m.parseParticipants(req.Participants)
+		if err != nil || len(parts) == 0 {
+			return "", fmt.Errorf("participants[] is required for %s", action)
+		}
+		var ch whatsmeow.ParticipantChange
+		switch action {
+		case "group_add":
+			ch = whatsmeow.ParticipantChangeAdd
+		case "group_remove":
+			ch = whatsmeow.ParticipantChangeRemove
+		case "group_promote":
+			ch = whatsmeow.ParticipantChangePromote
+		case "group_demote":
+			ch = whatsmeow.ParticipantChangeDemote
+		}
+		res, err := cli.UpdateGroupParticipants(ctx, target, parts, ch)
+		if err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		return fmt.Sprintf("%s applied to %d participant(s) in %s", action, len(res), target.ToNonAD().String()), nil
+
+	case "group_invite_link":
+		link, err := cli.GetGroupInviteLink(ctx, target, req.ResetInvite)
+		if err != nil {
+			return "", fmt.Errorf("group_invite_link failed: %w", err)
+		}
+		return fmt.Sprintf("Group invite link for %s: %s", target.ToNonAD().String(), link), nil
+
+	case "group_leave":
+		if err := cli.LeaveGroup(ctx, target); err != nil {
+			return "", fmt.Errorf("group_leave failed: %w", err)
+		}
+		return fmt.Sprintf("Left group %s", target.ToNonAD().String()), nil
+
+	default:
+		return "", fmt.Errorf("unknown group action %q", req.Action)
+	}
+}
+
+func (m *Manager) parseParticipants(raw []string) ([]types.JID, error) {
+	out := make([]types.JID, 0, len(raw))
+	for _, r := range raw {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		jid, err := parseTargetJID(m.db.ResolveLID(r))
+		if err != nil {
+			return nil, fmt.Errorf("invalid participant %q: %w", r, err)
+		}
+		out = append(out, jid)
+	}
+	return out, nil
+}
+
+func parseFlexibleDuration(s string) (time.Duration, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if strings.HasSuffix(s, "d") {
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+		if err == nil && n > 0 {
+			return time.Duration(n) * 24 * time.Hour, nil
+		}
+	}
+	if strings.HasSuffix(s, "w") {
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "w"))
+		if err == nil && n > 0 {
+			return time.Duration(n) * 7 * 24 * time.Hour, nil
+		}
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid duration %q (use e.g. 8h, 24h, 7d, 1w, or forever)", s)
+	}
+	return d, nil
+}
+
+func safeDownloadName(filename, msgID, mimeType, msgType string) string {
+	base := filepath.Base(strings.TrimSpace(filename))
+	if base == "" || base == "." || base == "/" {
+		ext := ""
+		if exts, _ := mime.ExtensionsByType(mimeType); len(exts) > 0 {
+			ext = exts[0]
+		}
+		if ext == "" {
+			switch msgType {
+			case "image":
+				ext = ".jpg"
+			case "video":
+				ext = ".mp4"
+			case "audio", "voice_note":
+				ext = ".ogg"
+			case "sticker":
+				ext = ".webp"
+			default:
+				ext = ".bin"
+			}
+		}
+		base = msgType + "_" + msgID + ext
+	}
+	// Strip unsafe path chars.
+	var b strings.Builder
+	for _, r := range base {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	clean := strings.TrimLeft(b.String(), ".")
+	if clean == "" {
+		clean = "media_" + msgID
+	}
+	return clean
+}
