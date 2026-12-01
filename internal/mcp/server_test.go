@@ -147,7 +147,7 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	ts, _, mwa, tokens := setupTestServer(t, false)
 	ctx := context.Background()
 
-	// 1. Scoped tool counts: read_only=3, full=6.
+	// 1. Scoped tool counts, compact tools/list (<4500B), and native whatsapp://status resource.
 	roTools, err := mcp.ListTools(ctx, ts.URL+"/mcp", tokens.ReadOnly)
 	if err != nil || len(roTools) != 3 {
 		t.Fatalf("expected 3 tools for read_only, got %d (err=%v): %v", len(roTools), err, roTools)
@@ -155,6 +155,10 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	fullTools, err := mcp.ListTools(ctx, ts.URL+"/mcp", tokens.Full)
 	if err != nil || len(fullTools) != 6 {
 		t.Fatalf("expected 6 tools for full, got %d (err=%v): %v", len(fullTools), err, fullTools)
+	}
+	statusRes, err := mcp.ReadResource(ctx, ts.URL+"/mcp", tokens.Full, "whatsapp://status")
+	if err != nil || !strings.Contains(statusRes, `"state"`) {
+		t.Fatalf("expected whatsapp://status JSON, got %q (err=%v)", statusRes, err)
 	}
 
 	// 2. wa_pair returns inline PNG ImageContent + Unicode QR TextContent.
@@ -189,10 +193,13 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	mwa.paired = true
 	mwa.mu.Unlock()
 
-	// 4. wa_brief returns status + unreplied direct chats (OTP scrubbed, Family Secret hidden).
+	// 4. wa_brief returns compact text status + unreplied direct chats (no structuredContent, OTP scrubbed, Family Secret hidden).
 	briefRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_brief", map[string]any{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if briefRes.StructuredContent != nil {
+		t.Fatalf("expected nil StructuredContent for token efficiency, got %+v", briefRes.StructuredContent)
 	}
 	briefTxt := extractText(briefRes)
 	if strings.Contains(briefTxt, "Family Secret") || strings.Contains(briefTxt, "739104") || !strings.Contains(briefTxt, "[REDACTED_OTP]") {
@@ -209,7 +216,7 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 		t.Fatalf("wa_chat failed: %s", chatTxt)
 	}
 
-	// 6. wa_search finds release with context_before inline.
+	// 6. wa_search finds release with prev: context inline when context_messages=1.
 	searchRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_search", map[string]any{
 		"query": "release", "after": "24h", "context_messages": 1,
 	})
@@ -217,7 +224,7 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 		t.Fatal(err)
 	}
 	searchTxt := extractText(searchRes)
-	if !strings.Contains(searchTxt, "context_before") || !strings.Contains(searchTxt, "Checking CI pipeline status") {
+	if !strings.Contains(searchTxt, "prev:") || !strings.Contains(searchTxt, "Checking CI pipeline status") {
 		t.Fatalf("wa_search context missing: %s", searchTxt)
 	}
 
@@ -225,7 +232,7 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	ambigRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
 		"chat": "Rahul", "body": "Hello!",
 	})
-	if err != nil || !strings.Contains(extractText(ambigRes), `"ambiguous":true`) || len(mwa.sent) != 0 {
+	if err != nil || !strings.Contains(extractText(ambigRes), "Ambiguous") || len(mwa.sent) != 0 {
 		t.Fatalf("expected ambiguous refusal without send, got err=%v sent=%d body=%s", err, len(mwa.sent), extractText(ambigRes))
 	}
 
@@ -233,7 +240,7 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	sendRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
 		"chat": "Rahul Sharma", "body": "Yes, shipping at 9:30pm!",
 	})
-	if err != nil || !strings.Contains(extractText(sendRes), "sent") || len(mwa.sent) != 1 {
+	if err != nil || !strings.Contains(extractText(sendRes), "Sent to") || len(mwa.sent) != 1 {
 		t.Fatalf("wa_send failed: err=%v (%s)", err, extractText(sendRes))
 	}
 	rateRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
@@ -247,7 +254,7 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	reactRes, err := mcp.CallTool(ctx, ts2.URL+"/mcp", tok2.Full, "wa_send", map[string]any{
 		"chat": "Rahul Sharma", "reply_to_id": "m1", "react_emoji": "👍",
 	})
-	if err != nil || !strings.Contains(extractText(reactRes), "reacted") || len(mwa2.reacted) != 1 {
+	if err != nil || !strings.Contains(extractText(reactRes), "Reacted 👍") || len(mwa2.reacted) != 1 {
 		t.Fatalf("wa_send react failed: err=%v (%s)", err, extractText(reactRes))
 	}
 
@@ -263,19 +270,23 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 10. Stdio proxy round-trip.
+	// 10. Stdio proxy round-trip with automatic 401 token refresh AND compact tools/list check.
 	stdinBuf := strings.NewReader(
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"stdio-test","version":"1.0"}}}` + "\n" +
 			`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}` + "\n",
 	)
 	var stdoutBuf bytes.Buffer
 	ep := func() string { return ts.URL + "/mcp" }
-	if err := mcp.RunStdioProxy(ctx, ep, nil, tokens.Full, stdinBuf, &stdoutBuf); err != nil {
+	refresh := func() string { return tokens.Full }
+	if err := mcp.RunStdioProxy(ctx, ep, nil, refresh, "stale_bad_token", stdinBuf, &stdoutBuf); err != nil {
 		t.Fatalf("stdio proxy failed: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(stdoutBuf.String()), "\n")
 	if len(lines) != 2 || !strings.Contains(lines[1], "wa_brief") || !strings.Contains(lines[1], "wa_chat") {
 		t.Fatalf("unexpected stdio output: %s", stdoutBuf.String())
+	}
+	if len(lines[1]) >= 4500 {
+		t.Fatalf("expected compact tools/list < 4500B, got %dB", len(lines[1]))
 	}
 }
 
