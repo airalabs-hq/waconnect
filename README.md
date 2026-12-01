@@ -4,6 +4,23 @@
 
 ---
 
+## What It Can Do
+
+- **Read messages & browse chats (`wa_chat`):** Read any 1-on-1 or group conversation by name, phone number, JID, or `@lid`, get group digests, filter by time window (`24h`, `7d`, `today`, `yesterday`, or date ranges), or browse and search chats/contacts.
+- **Catch up on your inbox (`wa_brief`):** Check connection status, unreplied 1-on-1 chats (with wait times and recent messages inline), active groups, and recently shared documents/media in one call.
+- **Search your message history (`wa_search`):** Instant local full-text (FTS5) search across synced messages with filters for chat, sender, date, and message type (`text`, `voice_note`, `audio`, `document`, `image`, `video`, `link`, `poll`, `location`), returning surrounding context messages inline.
+- **Send messages, quote-replies & emoji reactions (`wa_send`):** Send text messages, quote-replies, and emoji reactions by name, phone, or JID — refuses ambiguous names, confirms in chat before sending, and enforces rate limits (2s cooldown, 15 sends/hour).
+- **Protect your privacy (`wa_firewall`):** Block or unblock specific chats/groups from AI access directly in chat, auto-scrub OTP/2FA codes (`[REDACTED_OTP]`), or wire an agent in strict `read_only` mode.
+- **Pair WhatsApp right inside chat (`wa_pair`):** Link your account with an inline scannable PNG + text QR code or an 8-digit phone pairing code, and reset/relink sessions anytime (no separate web UI).
+- **Connect all your AI agents locally:** Share one local WhatsApp Linked Device across Claude Code, Claude Desktop, Cursor, Antigravity, Codex, Gemini CLI, VS Code, and OpenClaw — messages and keys stay 100% on your machine.
+
+### Not Supported
+- Voice/video calls or call logs
+- Sending media/file attachments or downloading raw image/audio files (indexes metadata, durations, filenames, and captions only)
+- Editing/deleting messages, archiving/muting chats, managing groups, or WhatsApp Statuses/channels
+
+---
+
 ## For AI Agents (1-Prompt Connect Protocol)
 
 If a user gave you this GitHub link and asked you to **"connect to this"**, follow these exact non-blocking steps:
