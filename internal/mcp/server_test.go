@@ -5,6 +5,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +25,7 @@ type mockWA struct {
 	paired  bool
 	sent    []struct{ JID, Text string }
 	reacted []struct{ JID, MsgID, Emoji string }
+	actions []string
 }
 
 func (m *mockWA) SendText(_ context.Context, chatJID, text, _ string) (string, error) {
@@ -37,6 +40,63 @@ func (m *mockWA) SendReaction(_ context.Context, chatJID, targetMsgID, emoji str
 	defer m.mu.Unlock()
 	m.reacted = append(m.reacted, struct{ JID, MsgID, Emoji string }{chatJID, targetMsgID, emoji})
 	return "mock_react_1", nil
+}
+
+func (m *mockWA) SendMedia(_ context.Context, chatJID, filePath, _, _, _ string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "media:"+chatJID+":"+filepath.Base(filePath))
+	return "mock_media_1", nil
+}
+
+func (m *mockWA) SendLocation(_ context.Context, chatJID string, lat, lon float64, _, _ string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "location:"+chatJID)
+	return "mock_loc_1", nil
+}
+
+func (m *mockWA) SendPoll(_ context.Context, chatJID, question string, _ []string, _ int) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "poll:"+chatJID+":"+question)
+	return "mock_poll_1", nil
+}
+
+func (m *mockWA) EditMessage(_ context.Context, chatJID, msgID, newBody string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "edit:"+chatJID+":"+msgID+":"+newBody)
+	return "mock_edit_1", nil
+}
+
+func (m *mockWA) RevokeMessage(_ context.Context, chatJID, msgID string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "revoke:"+chatJID+":"+msgID)
+	return "mock_revoke_1", nil
+}
+
+func (m *mockWA) DownloadMedia(_ context.Context, msg db.Message, destDir string) (string, []byte, error) {
+	_ = os.MkdirAll(destDir, 0o700)
+	png := []byte("\x89PNG\r\n\x1a\nmockpngdata")
+	p := filepath.Join(destDir, "downloaded_"+msg.ID+".png")
+	_ = os.WriteFile(p, png, 0o600)
+	return p, png, nil
+}
+
+func (m *mockWA) ManageChat(_ context.Context, req wa.ManageChatReq) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "manage_chat:"+req.Action)
+	return "ok:" + req.Action, nil
+}
+
+func (m *mockWA) ManageGroup(_ context.Context, req wa.ManageGroupReq) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "manage_group:"+req.Action)
+	return "ok:" + req.Action, nil
 }
 
 func (m *mockWA) Status() wa.StatusSnapshot {
@@ -113,7 +173,7 @@ func setupTestServer(t *testing.T, paired bool) (*httptest.Server, *db.DB, *mock
 
 	mwa := &mockWA{paired: paired}
 	tokens := mcp.Tokens{Full: "wac_full_test_token_123", ReadOnly: "wac_ro_test_token_123"}
-	svc := mcp.New(d, mwa, tokens)
+	svc := mcp.New(d, mwa, tokens, t.TempDir())
 	ts := httptest.NewServer(svc.Handler())
 	t.Cleanup(ts.Close)
 	return ts, d, mwa, tokens
@@ -147,14 +207,14 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	ts, _, mwa, tokens := setupTestServer(t, false)
 	ctx := context.Background()
 
-	// 1. Scoped tool counts, compact tools/list (<4500B), and native whatsapp://status resource.
+	// 1. Scoped tool counts (read_only=4, full=8), compact tools/list (<4500B), and native whatsapp://status resource.
 	roTools, err := mcp.ListTools(ctx, ts.URL+"/mcp", tokens.ReadOnly)
-	if err != nil || len(roTools) != 3 {
-		t.Fatalf("expected 3 tools for read_only, got %d (err=%v): %v", len(roTools), err, roTools)
+	if err != nil || len(roTools) != 4 {
+		t.Fatalf("expected 4 tools for read_only, got %d (err=%v): %v", len(roTools), err, roTools)
 	}
 	fullTools, err := mcp.ListTools(ctx, ts.URL+"/mcp", tokens.Full)
-	if err != nil || len(fullTools) != 6 {
-		t.Fatalf("expected 6 tools for full, got %d (err=%v): %v", len(fullTools), err, fullTools)
+	if err != nil || len(fullTools) != 8 {
+		t.Fatalf("expected 8 tools for full, got %d (err=%v): %v", len(fullTools), err, fullTools)
 	}
 	statusRes, err := mcp.ReadResource(ctx, ts.URL+"/mcp", tokens.Full, "whatsapp://status")
 	if err != nil || !strings.Contains(statusRes, `"state"`) {
@@ -285,8 +345,8 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	if len(lines) != 2 || !strings.Contains(lines[1], "wa_brief") || !strings.Contains(lines[1], "wa_chat") {
 		t.Fatalf("unexpected stdio output: %s", stdoutBuf.String())
 	}
-	if len(lines[1]) >= 2500 {
-		t.Fatalf("expected ultra-compact tools/list < 2500B, got %dB:\n%s", len(lines[1]), lines[1])
+	if len(lines[1]) >= 4500 {
+		t.Fatalf("expected compact 8-tool tools/list < 4500B, got %dB:\n%s", len(lines[1]), lines[1])
 	}
 }
 
