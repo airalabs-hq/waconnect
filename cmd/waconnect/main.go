@@ -210,7 +210,7 @@ func cmdConnect(args []string) error {
 	nextStep := "WhatsApp MCP is connected and verified. Use wa_brief, wa_chat, wa_search, wa_send, and wa_firewall directly in chat."
 	if !health.Paired {
 		status = "awaiting_qr_scan"
-		nextStep = "MCP is wired and verified, but WhatsApp is not linked yet. Call the wa_pair MCP tool in chat to display the scannable QR code (or pass phone='<countrycode+number>' / run `waconnect pair --phone <number>`), then check wa_brief."
+		nextStep = "MCP is wired and verified, but WhatsApp is not linked yet. Call `wa_pair` in chat to display the inline PNG/text QR code (or if your agent hasn't reloaded MCP tools yet, run `waconnect pair` or `waconnect pair --phone <country+digits>`), then confirm with `wa_brief` or `waconnect status --wait 120s --json`."
 	}
 
 	summary := map[string]any{
