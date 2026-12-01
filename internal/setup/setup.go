@@ -1,0 +1,547 @@
+package setup
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/airalabs-hq/waconnect/internal/mcp"
+)
+
+const DefaultBindAddr = "127.0.0.1:18742"
+
+type Config struct {
+	DataDir      string
+	BindAddr     string
+	ExplicitAddr bool
+}
+
+type DaemonMeta struct {
+	PID      int    `json:"pid"`
+	BindAddr string `json:"bind_addr"`
+	Version  string `json:"version"`
+}
+
+type Health struct {
+	OK        bool   `json:"ok"`
+	Service   string `json:"service"`
+	Version   string `json:"version"`
+	State     string `json:"state"`
+	Paired    bool   `json:"paired"`
+	Connected bool   `json:"connected"`
+}
+
+type TargetResult struct {
+	Agent       string         `json:"agent"`
+	Transport   string         `json:"transport"`
+	ConfigPath  string         `json:"config_path,omitempty"`
+	Applied     bool           `json:"applied"`
+	ReloadHint  string         `json:"reload_hint,omitempty"`
+	Error       string         `json:"error,omitempty"`
+	HTTPConfig  map[string]any `json:"http_config,omitempty"`
+	StdioConfig map[string]any `json:"stdio_config,omitempty"`
+}
+
+var SupportedTargets = []string{
+	"claude-code", "claude-desktop", "cursor", "antigravity",
+	"codex", "gemini-cli", "vscode", "openclaw",
+}
+
+func DefaultDataDir() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("WACONNECT_DIR")); env != "" {
+		return filepath.Clean(env), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".waconnect"), nil
+}
+
+func LoadConfig(dataDir, bindAddr string) (*Config, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		var err error
+		dataDir, err = DefaultDataDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+	explicit := strings.TrimSpace(bindAddr) != "" || strings.TrimSpace(os.Getenv("WACONNECT_ADDR")) != ""
+	if strings.TrimSpace(bindAddr) == "" {
+		if env := strings.TrimSpace(os.Getenv("WACONNECT_ADDR")); env != "" {
+			bindAddr = env
+		} else {
+			bindAddr = DefaultBindAddr
+		}
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, err
+	}
+	cfg := &Config{DataDir: dataDir, BindAddr: bindAddr, ExplicitAddr: explicit}
+	if !explicit {
+		if m, err := ReadDaemonMeta(dataDir); err == nil && strings.TrimSpace(m.BindAddr) != "" {
+			cfg.BindAddr = strings.TrimSpace(m.BindAddr)
+		}
+	}
+	return cfg, nil
+}
+
+func (c *Config) SessionDBPath() string { return filepath.Join(c.DataDir, "whatsapp_session.db") }
+func (c *Config) AppDBPath() string     { return filepath.Join(c.DataDir, "waconnect.db") }
+func (c *Config) TokensPath() string    { return filepath.Join(c.DataDir, "tokens.json") }
+func (c *Config) MetaPath() string      { return filepath.Join(c.DataDir, "daemon.json") }
+func (c *Config) LogPath() string       { return filepath.Join(c.DataDir, "daemon.log") }
+func (c *Config) BaseURL() string       { return "http://" + c.BindAddr }
+func (c *Config) MCPURL() string        { return c.BaseURL() + "/mcp" }
+
+func LoadOrCreateTokens(dataDir string) (mcp.Tokens, error) {
+	p := filepath.Join(dataDir, "tokens.json")
+	if raw, err := os.ReadFile(p); err == nil {
+		var t mcp.Tokens
+		if json.Unmarshal(raw, &t) == nil && len(t.Full) >= 32 && len(t.ReadOnly) >= 32 {
+			return t, nil
+		}
+	}
+	t := mcp.Tokens{Full: randToken("wac"), ReadOnly: randToken("wac_ro")}
+	b, _ := json.MarshalIndent(t, "", "  ")
+	if err := os.WriteFile(p, append(b, '\n'), 0o600); err != nil {
+		return mcp.Tokens{}, err
+	}
+	return t, nil
+}
+
+func randToken(prefix string) string {
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	return prefix + "_" + hex.EncodeToString(b)
+}
+
+func WriteDaemonMeta(dataDir string, m DaemonMeta) error {
+	b, _ := json.MarshalIndent(m, "", "  ")
+	return os.WriteFile(filepath.Join(dataDir, "daemon.json"), append(b, '\n'), 0o600)
+}
+
+func ReadDaemonMeta(dataDir string) (*DaemonMeta, error) {
+	b, err := os.ReadFile(filepath.Join(dataDir, "daemon.json"))
+	if err != nil {
+		return nil, err
+	}
+	var m DaemonMeta
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// RemoveDaemonMetaIfSelf removes daemon.json ONLY if it still belongs to myPID,
+// preventing an exiting daemon from deleting a newer replacement daemon's metadata.
+func RemoveDaemonMetaIfSelf(dataDir string, myPID int) {
+	m, err := ReadDaemonMeta(dataDir)
+	if err == nil && m.PID == myPID {
+		_ = os.Remove(filepath.Join(dataDir, "daemon.json"))
+	}
+}
+
+func CheckHealth(ctx context.Context, baseURL string) (*Health, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/healthz", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("healthz HTTP %d", resp.StatusCode)
+	}
+	var h Health
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+		return nil, err
+	}
+	if !h.OK || h.Service != "waconnect" {
+		return nil, fmt.Errorf("non-waconnect service at %s", baseURL)
+	}
+	return &h, nil
+}
+
+func PickAvailableLoopbackAddr(addr string) (string, error) {
+	if isAddrFree(addr) {
+		return addr, nil
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		host = "127.0.0.1"
+	}
+	base, err := strconv.Atoi(portStr)
+	if err != nil || base <= 0 {
+		base = 18742
+	}
+	for off := 1; off <= 40; off++ {
+		cand := net.JoinHostPort(host, strconv.Itoa(base+off))
+		if isAddrFree(cand) {
+			return cand, nil
+		}
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return "", err
+	}
+	picked := ln.Addr().String()
+	_ = ln.Close()
+	return picked, nil
+}
+
+func isAddrFree(addr string) bool {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
+}
+
+func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Health, bool, error) {
+	if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
+		return h, false, nil
+	}
+	if !cfg.ExplicitAddr {
+		if picked, err := PickAvailableLoopbackAddr(cfg.BindAddr); err == nil {
+			cfg.BindAddr = picked
+		}
+	} else if !isAddrFree(cfg.BindAddr) {
+		return nil, false, fmt.Errorf("address %s is already in use", cfg.BindAddr)
+	}
+	if exePath == "" {
+		var err error
+		if exePath, err = os.Executable(); err != nil {
+			return nil, false, err
+		}
+	}
+	logFile, err := os.OpenFile(cfg.LogPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, false, err
+	}
+	devNull, _ := os.Open(os.DevNull)
+	cmd := exec.Command(exePath, "serve", "--dir", cfg.DataDir, "--addr", cfg.BindAddr)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = devNull, logFile, logFile
+	detachProcess(cmd)
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		if devNull != nil {
+			_ = devNull.Close()
+		}
+		return nil, false, err
+	}
+	_ = cmd.Process.Release()
+	_ = logFile.Close()
+	if devNull != nil {
+		_ = devNull.Close()
+	}
+
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
+		if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
+			return h, true, nil
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return nil, true, fmt.Errorf("daemon failed to become healthy at %s (check %s)", cfg.BaseURL(), cfg.LogPath())
+}
+
+func DetectInstalledTargets(home string) []string {
+	var found []string
+	seen := map[string]bool{}
+	add := func(name string) {
+		if !seen[name] {
+			seen[name] = true
+			found = append(found, name)
+		}
+	}
+	if os.Getenv("CLAUDECODE") != "" || os.Getenv("CLAUDE_CODE_ENTRYPOINT") != "" {
+		add("claude-code")
+	}
+	if os.Getenv("CURSOR_TRACE_ID") != "" || os.Getenv("CURSOR_AGENT") != "" {
+		add("cursor")
+	}
+	if os.Getenv("CODEX_SANDBOX") != "" || os.Getenv("CODEX_HOME") != "" {
+		add("codex")
+	}
+	if os.Getenv("ANTIGRAVITY_CLI") != "" || dirExists(filepath.Join(home, ".gemini", "antigravity")) {
+		add("antigravity")
+	}
+	if _, err := exec.LookPath("claude"); err == nil || fileExists(filepath.Join(home, ".claude.json")) {
+		add("claude-code")
+	}
+	if dirExists(filepath.Dir(claudeDesktopConfigPath(home))) {
+		add("claude-desktop")
+	}
+	if dirExists(filepath.Join(home, ".cursor")) {
+		add("cursor")
+	}
+	if _, err := exec.LookPath("codex"); err == nil || dirExists(filepath.Join(home, ".codex")) {
+		add("codex")
+	}
+	if _, err := exec.LookPath("gemini"); err == nil || fileExists(filepath.Join(home, ".gemini", "settings.json")) {
+		add("gemini-cli")
+	}
+	if dirExists(filepath.Dir(vscodeMCPConfigPath(home))) {
+		add("vscode")
+	}
+	if _, err := exec.LookPath("openclaw"); err == nil || dirExists(filepath.Join(home, ".openclaw")) {
+		add("openclaw")
+	}
+	if len(found) == 0 {
+		found = append(found, "generic")
+	}
+	return found
+}
+
+func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) TargetResult {
+	target = normalizeTarget(target)
+	httpSnippet := map[string]any{
+		"type": "http", "url": mcpURL,
+		"headers": map[string]string{"Authorization": "Bearer " + token},
+	}
+	// Omit hardcoded --endpoint so the stdio shim always auto-discovers the active daemon port.
+	stdioSnippet := map[string]any{
+		"command": exePath,
+		"args":    []string{"stdio", "--token", token},
+	}
+	res := TargetResult{Agent: target, HTTPConfig: httpSnippet, StdioConfig: stdioSnippet}
+
+	switch target {
+	case "claude-code":
+		res.Transport, res.ConfigPath = "http", filepath.Join(home, ".claude.json")
+		res.ReloadHint = "Open a new Claude Code session (or run /mcp)."
+		if dryRun {
+			return res
+		}
+		if _, err := exec.LookPath("claude"); err == nil {
+			_ = exec.Command("claude", "mcp", "remove", "whatsapp", "-s", "user").Run()
+			if err := exec.Command("claude", "mcp", "add", "--transport", "http", "--scope", "user",
+				"whatsapp", mcpURL, "--header", "Authorization: Bearer "+token).Run(); err == nil {
+				res.Applied = true
+				return res
+			}
+		}
+		if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", httpSnippet); err != nil {
+			res.Error = err.Error()
+		} else {
+			res.Applied = true
+		}
+
+	case "claude-desktop":
+		res.Transport, res.ConfigPath = "stdio", claudeDesktopConfigPath(home)
+		res.ReloadHint = "Restart Claude Desktop to load whatsapp."
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "cursor":
+		res.Transport, res.ConfigPath = "http", filepath.Join(home, ".cursor", "mcp.json")
+		res.ReloadHint = "Cursor auto-reloads ~/.cursor/mcp.json."
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", httpSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "antigravity":
+		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")
+		res.ReloadHint = "Reload MCP servers in Antigravity."
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "gemini-cli":
+		res.Transport, res.ConfigPath = "http", filepath.Join(home, ".gemini", "settings.json")
+		res.ReloadHint = "Start a new Gemini CLI session (or run /mcp)."
+		entry := map[string]any{"httpUrl": mcpURL, "headers": map[string]string{"Authorization": "Bearer " + token}}
+		res.HTTPConfig = entry
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", entry); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "vscode":
+		res.Transport, res.ConfigPath = "http", vscodeMCPConfigPath(home)
+		res.ReloadHint = "Open VS Code Copilot Chat → MCP Servers and start whatsapp."
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "servers", "whatsapp", httpSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "codex":
+		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".codex", "config.toml")
+		res.ReloadHint = "Start a new Codex session."
+		if !dryRun {
+			if err := upsertCodexTOML(res.ConfigPath, exePath, token); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "openclaw":
+		res.Transport, res.ConfigPath = "http", filepath.Join(home, ".openclaw", "mcp.json")
+		res.ReloadHint = "Reload OpenClaw MCP configuration."
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", httpSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	default:
+		res.Transport = "http"
+		res.ReloadHint = "Add http_config or stdio_config to your agent's MCP config."
+	}
+	return res
+}
+
+func normalizeTarget(t string) string {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "claude", "claudecode", "claude_code":
+		return "claude-code"
+	case "claudedesktop", "claude_desktop":
+		return "claude-desktop"
+	case "gemini", "geminicli", "gemini_cli":
+		return "gemini-cli"
+	case "vs-code", "copilot":
+		return "vscode"
+	case "agy":
+		return "antigravity"
+	case "":
+		return "generic"
+	default:
+		return strings.ToLower(strings.TrimSpace(t))
+	}
+}
+
+func claudeDesktopConfigPath(home string) string {
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
+	case "windows":
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			return filepath.Join(appData, "Claude", "claude_desktop_config.json")
+		}
+		return filepath.Join(home, "AppData", "Roaming", "Claude", "claude_desktop_config.json")
+	default:
+		return filepath.Join(home, ".config", "Claude", "claude_desktop_config.json")
+	}
+}
+
+func vscodeMCPConfigPath(home string) string {
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "Code", "User", "mcp.json")
+	case "windows":
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			return filepath.Join(appData, "Code", "User", "mcp.json")
+		}
+		return filepath.Join(home, "AppData", "Roaming", "Code", "User", "mcp.json")
+	default:
+		return filepath.Join(home, ".config", "Code", "User", "mcp.json")
+	}
+}
+
+func upsertJSON(path, rootKey, name string, entry map[string]any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	doc := map[string]any{}
+	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("invalid JSON in %s: %w", path, err)
+		}
+	}
+	servers, _ := doc[rootKey].(map[string]any)
+	if servers == nil {
+		servers = map[string]any{}
+	}
+	servers[name] = entry
+	doc[rootKey] = servers
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".waconnect.tmp"
+	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func upsertCodexTOML(path, exePath, token string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	const beginMarker = "# BEGIN waconnect"
+	const endMarker = "# END waconnect"
+	block := fmt.Sprintf("%s\n[mcp_servers.whatsapp]\ncommand = %q\nargs = [\"stdio\", \"--token\", %q]\n%s\n",
+		beginMarker, exePath, token, endMarker)
+
+	existing := ""
+	if raw, err := os.ReadFile(path); err == nil {
+		existing = string(raw)
+	}
+	if start := strings.Index(existing, beginMarker); start != -1 {
+		if end := strings.Index(existing[start:], endMarker); end != -1 {
+			endIdx := start + end + len(endMarker)
+			if endIdx < len(existing) && existing[endIdx] == '\n' {
+				endIdx++
+			}
+			return os.WriteFile(path, []byte(existing[:start]+block+existing[endIdx:]), 0o600)
+		}
+	}
+	if existing != "" && !strings.HasSuffix(existing, "\n") {
+		existing += "\n"
+	}
+	if existing != "" {
+		existing += "\n"
+	}
+	return os.WriteFile(path, []byte(existing+block), 0o600)
+}
+
+func fileExists(p string) bool {
+	i, err := os.Stat(p)
+	return err == nil && !i.IsDir()
+}
+
+func dirExists(p string) bool {
+	i, err := os.Stat(p)
+	return err == nil && i.IsDir()
+}
