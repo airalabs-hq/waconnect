@@ -89,6 +89,7 @@ type ListFilter struct {
 	OnlyDirect     bool
 	OnlyUnreplied  bool
 	IncludeBlocked bool
+	AfterTS        int64
 	Limit          int
 }
 
@@ -188,6 +189,10 @@ func Open(dbPath string) (*DB, error) {
 		_ = d.Close()
 		return nil, err
 	}
+	if err := d.BackfillChatNames(context.Background()); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
 	if err := d.loadCaches(context.Background()); err != nil {
 		_ = d.Close()
 		return nil, err
@@ -226,6 +231,7 @@ func (d *DB) migrate(ctx context.Context) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_chats_last_msg ON chats(last_message_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_chats_unreplied ON chats(blocked, archived, last_message_from_me, last_message_at DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_chats_unreplied_direct ON chats(blocked, archived, is_group, last_message_from_me, last_message_at DESC);`,
 
 		`CREATE TABLE IF NOT EXISTS messages (
 			chat_jid TEXT NOT NULL,
@@ -245,6 +251,7 @@ func (d *DB) migrate(ctx context.Context) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_jid, timestamp DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(timestamp DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_media_ts ON messages(timestamp DESC) WHERE msg_type IN ('voice_note', 'audio', 'document', 'image', 'video');`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_type_ts ON messages(msg_type, timestamp DESC);`,
 
 		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
@@ -294,6 +301,7 @@ func (d *DB) migrate(ctx context.Context) error {
 			return fmt.Errorf("migrate: %w\nSQL: %s", err, s)
 		}
 	}
+	_, _ = d.w.ExecContext(ctx, `PRAGMA optimize;`)
 	return nil
 }
 
@@ -561,8 +569,8 @@ func (d *DB) UpsertMessage(ctx context.Context, m Message) error {
 	return d.UpsertBatch(ctx, Batch{Messages: []Message{m}})
 }
 
-// UpsertBatch applies LIDs, contacts, chats, and messages in ONE single SQLite transaction
-// and keeps the in-memory directory cache synchronized.
+// UpsertBatch applies LIDs, chats, messages, and contacts in ONE single SQLite transaction
+// (running contacts last so chat names backfill immediately) and keeps in-memory caches synchronized.
 func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 	if len(b.LIDs) == 0 && len(b.Contacts) == 0 && len(b.Chats) == 0 && len(b.Messages) == 0 {
 		return nil
@@ -593,46 +601,6 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 			}
 		}
 		_ = stmt.Close()
-	}
-
-	if len(b.Contacts) > 0 {
-		cStmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO contacts(jid, phone, lid, full_name, push_name, business_name, updated_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(jid) DO UPDATE SET
-				phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE contacts.phone END,
-				lid = CASE WHEN excluded.lid != '' THEN excluded.lid ELSE contacts.lid END,
-				full_name = CASE WHEN excluded.full_name != '' THEN excluded.full_name ELSE contacts.full_name END,
-				push_name = CASE WHEN excluded.push_name != '' THEN excluded.push_name ELSE contacts.push_name END,
-				business_name = CASE WHEN excluded.business_name != '' THEN excluded.business_name ELSE contacts.business_name END,
-				updated_at = excluded.updated_at
-		`)
-		if err != nil {
-			return err
-		}
-		nStmt, err := tx.PrepareContext(ctx, `
-			UPDATE chats SET name = ?, updated_at = ?
-			WHERE jid = ? AND (name = '' OR name = jid OR name = phone)
-		`)
-		if err != nil {
-			_ = cStmt.Close()
-			return err
-		}
-		for _, c := range b.Contacts {
-			if strings.TrimSpace(c.JID) == "" {
-				continue
-			}
-			if _, err := cStmt.ExecContext(ctx, c.JID, c.Phone, c.LID, c.FullName, c.PushName, c.BusinessName, now); err != nil {
-				_ = cStmt.Close()
-				_ = nStmt.Close()
-				return err
-			}
-			if disp := c.DisplayName(); disp != "" && disp != c.JID {
-				_, _ = nStmt.ExecContext(ctx, disp, now, c.JID)
-			}
-		}
-		_ = cStmt.Close()
-		_ = nStmt.Close()
 	}
 
 	if len(b.Chats) > 0 {
@@ -712,7 +680,7 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 			isGroup := strings.HasSuffix(chatJID, "@g.us")
 			phone := phoneFromJID(chatJID)
 			chatName := m.ChatName
-			if chatName == "" && !isGroup && !m.FromMe && m.SenderName != "" {
+			if chatName == "" && !isGroup && !m.FromMe && m.SenderName != "" && !strings.Contains(m.SenderName, "@") {
 				chatName = m.SenderName
 			}
 			if _, err := cStmt.ExecContext(ctx, chatJID, chatName, phone, boolInt(isGroup), m.Timestamp, messagePreview(m), boolInt(m.FromMe), now); err != nil {
@@ -725,44 +693,68 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 		_ = cStmt.Close()
 	}
 
+	if len(b.Contacts) > 0 {
+		cStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO contacts(jid, phone, lid, full_name, push_name, business_name, updated_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(jid) DO UPDATE SET
+				phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE contacts.phone END,
+				lid = CASE WHEN excluded.lid != '' THEN excluded.lid ELSE contacts.lid END,
+				full_name = CASE WHEN excluded.full_name != '' THEN excluded.full_name ELSE contacts.full_name END,
+				push_name = CASE WHEN excluded.push_name != '' THEN excluded.push_name ELSE contacts.push_name END,
+				business_name = CASE WHEN excluded.business_name != '' THEN excluded.business_name ELSE contacts.business_name END,
+				updated_at = excluded.updated_at
+		`)
+		if err != nil {
+			return err
+		}
+		fullStmt, err := tx.PrepareContext(ctx, `
+			UPDATE chats SET name = ?, updated_at = ?
+			WHERE jid = ? AND is_group = 0
+		`)
+		if err != nil {
+			_ = cStmt.Close()
+			return err
+		}
+		fallbackStmt, err := tx.PrepareContext(ctx, `
+			UPDATE chats SET name = ?, updated_at = ?
+			WHERE jid = ? AND is_group = 0 AND (name = '' OR name = jid OR name = phone OR name = '+' || phone)
+		`)
+		if err != nil {
+			_ = cStmt.Close()
+			_ = fullStmt.Close()
+			return err
+		}
+		for _, c := range b.Contacts {
+			if strings.TrimSpace(c.JID) == "" {
+				continue
+			}
+			if _, err := cStmt.ExecContext(ctx, c.JID, c.Phone, c.LID, c.FullName, c.PushName, c.BusinessName, now); err != nil {
+				_ = cStmt.Close()
+				_ = fullStmt.Close()
+				_ = fallbackStmt.Close()
+				return err
+			}
+			if c.FullName != "" {
+				_, _ = fullStmt.ExecContext(ctx, c.FullName, now, c.JID)
+			} else if disp := c.DisplayName(); disp != "" && disp != c.JID {
+				_, _ = fallbackStmt.ExecContext(ctx, disp, now, c.JID)
+			}
+		}
+		_ = cStmt.Close()
+		_ = fullStmt.Close()
+		_ = fallbackStmt.Close()
+	}
+
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 
-	// Update in-memory caches immediately.
+	// Update in-memory caches immediately in the same order: LIDs -> Chats -> Messages -> Contacts.
 	d.mu.Lock()
 	for _, pair := range b.LIDs {
 		if pair[0] != "" && pair[1] != "" {
 			d.lids[pair[0]] = pair[1]
-		}
-	}
-	for _, c := range b.Contacts {
-		if strings.TrimSpace(c.JID) == "" {
-			continue
-		}
-		cur := d.contactsByJID[c.JID]
-		cur.JID = c.JID
-		if c.Phone != "" {
-			cur.Phone = c.Phone
-		}
-		if c.LID != "" {
-			cur.LID = c.LID
-		}
-		if c.FullName != "" {
-			cur.FullName = c.FullName
-		}
-		if c.PushName != "" {
-			cur.PushName = c.PushName
-		}
-		if c.BusinessName != "" {
-			cur.BusinessName = c.BusinessName
-		}
-		d.contactsByJID[c.JID] = cur
-		if ch, ok := d.chatsByJID[c.JID]; ok && (ch.Name == "" || ch.Name == ch.JID || ch.Name == ch.Phone) {
-			if disp := cur.DisplayName(); disp != "" && disp != cur.JID {
-				ch.Name = disp
-				d.chatsByJID[c.JID] = ch
-			}
 		}
 	}
 	for _, c := range b.Chats {
@@ -807,7 +799,7 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 		if cur.Name == "" {
 			if m.ChatName != "" {
 				cur.Name = m.ChatName
-			} else if !cur.IsGroup && !m.FromMe && m.SenderName != "" {
+			} else if !cur.IsGroup && !m.FromMe && m.SenderName != "" && !strings.Contains(m.SenderName, "@") {
 				cur.Name = m.SenderName
 			}
 		}
@@ -819,16 +811,96 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 		cur.Blocked = d.blocked[chatJID]
 		d.chatsByJID[chatJID] = cur
 	}
+	for _, c := range b.Contacts {
+		if strings.TrimSpace(c.JID) == "" {
+			continue
+		}
+		cur := d.contactsByJID[c.JID]
+		cur.JID = c.JID
+		if c.Phone != "" {
+			cur.Phone = c.Phone
+		}
+		if c.LID != "" {
+			cur.LID = c.LID
+		}
+		if c.FullName != "" {
+			cur.FullName = c.FullName
+		}
+		if c.PushName != "" {
+			cur.PushName = c.PushName
+		}
+		if c.BusinessName != "" {
+			cur.BusinessName = c.BusinessName
+		}
+		d.contactsByJID[c.JID] = cur
+		if ch, ok := d.chatsByJID[c.JID]; ok && !ch.IsGroup {
+			if cur.FullName != "" {
+				ch.Name = cur.FullName
+				d.chatsByJID[c.JID] = ch
+			} else if ch.Name == "" || ch.Name == ch.JID || ch.Name == ch.Phone || ch.Name == "+"+ch.Phone {
+				if disp := cur.DisplayName(); disp != "" && disp != ch.JID {
+					ch.Name = disp
+					d.chatsByJID[c.JID] = ch
+				}
+			}
+		}
+	}
 	d.mu.Unlock()
 	return nil
 }
 
+// BackfillChatNames populates missing or raw-JID DM chat names from contacts and incoming messages.
+func (d *DB) BackfillChatNames(ctx context.Context) error {
+	now := time.Now().Unix()
+	if _, err := d.w.ExecContext(ctx, `
+		UPDATE chats
+		SET name = (
+			SELECT COALESCE(NULLIF(ct.full_name,''), NULLIF(ct.business_name,''), NULLIF(ct.push_name,''))
+			FROM contacts ct WHERE ct.jid = chats.jid
+		), updated_at = ?
+		WHERE is_group = 0
+		  AND EXISTS (
+			SELECT 1 FROM contacts ct
+			WHERE ct.jid = chats.jid
+			  AND (ct.full_name != '' OR (chats.name IN ('', chats.jid, chats.phone, '+' || chats.phone) AND (ct.business_name != '' OR ct.push_name != '')))
+		  )
+	`, now); err != nil {
+		return err
+	}
+	if _, err := d.w.ExecContext(ctx, `
+		UPDATE chats
+		SET name = (
+			SELECT m.sender_name FROM messages m
+			WHERE m.chat_jid = chats.jid
+			  AND m.from_me = 0
+			  AND m.sender_name NOT IN ('', 'Me', m.sender_jid)
+			  AND m.sender_name NOT LIKE '%@%'
+			ORDER BY m.timestamp DESC LIMIT 1
+		), updated_at = ?
+		WHERE is_group = 0
+		  AND name IN ('', jid, phone, '+' || phone)
+		  AND EXISTS (
+			SELECT 1 FROM messages m
+			WHERE m.chat_jid = chats.jid
+			  AND m.from_me = 0
+			  AND m.sender_name NOT IN ('', 'Me', m.sender_jid)
+			  AND m.sender_name NOT LIKE '%@%'
+		  )
+	`, now); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (d *DB) Stats(ctx context.Context) Stats {
-	var st Stats
-	_ = d.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM chats`).Scan(&st.Chats)
+	d.mu.RLock()
+	st := Stats{
+		Chats:        len(d.chatsByJID),
+		Contacts:     len(d.contactsByJID),
+		BlockedChats: len(d.blocked),
+	}
+	d.mu.RUnlock()
 	_ = d.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages`).Scan(&st.Messages)
-	_ = d.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM contacts`).Scan(&st.Contacts)
-	_ = d.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM chats WHERE blocked = 1`).Scan(&st.BlockedChats)
 	return st
 }
 
@@ -881,6 +953,10 @@ func (d *DB) ListChats(ctx context.Context, f ListFilter) ([]Chat, error) {
 	}
 	if f.OnlyUnreplied {
 		conds = append(conds, "last_message_from_me = 0 AND last_message_at > 0 AND archived = 0")
+	}
+	if f.AfterTS > 0 {
+		conds = append(conds, "last_message_at >= ?")
+		args = append(args, f.AfterTS)
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
 		like := "%" + q + "%"
@@ -974,11 +1050,13 @@ func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat,
 	if hours <= 0 || hours > 168 {
 		hours = 24
 	}
-	if msgsPerChat < 0 || msgsPerChat > 10 {
-		msgsPerChat = 3
+	if msgsPerChat < 0 {
+		msgsPerChat = 0
+	} else if msgsPerChat > 10 {
+		msgsPerChat = 10
 	}
 	if limit <= 0 || limit > 50 {
-		limit = 15
+		limit = 8
 	}
 	now := time.Now().Unix()
 	since := now - int64(hours)*3600
@@ -988,9 +1066,19 @@ func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat,
 		UnrepliedDirect: []BriefChatItem{},
 	}
 
-	unreplied, err := d.ListChats(ctx, ListFilter{OnlyDirect: true, OnlyUnreplied: true, Limit: limit})
+	unreplied, err := d.ListChats(ctx, ListFilter{OnlyDirect: true, OnlyUnreplied: true, AfterTS: since, Limit: limit})
 	if err != nil {
 		return out, err
+	}
+	if len(unreplied) == 0 {
+		fallbackLimit := limit
+		if fallbackLimit > 5 {
+			fallbackLimit = 5
+		}
+		unreplied, err = d.ListChats(ctx, ListFilter{OnlyDirect: true, OnlyUnreplied: true, Limit: fallbackLimit})
+		if err != nil {
+			return out, err
+		}
 	}
 	for _, ch := range unreplied {
 		ch.LastMessageText = RedactOTP(ch.LastMessageText)
@@ -1010,12 +1098,9 @@ func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat,
 	}
 
 	if !onlyDirect {
-		groups, err := d.ListChats(ctx, ListFilter{OnlyGroups: true, Limit: limit})
+		groups, err := d.ListChats(ctx, ListFilter{OnlyGroups: true, AfterTS: since, Limit: limit})
 		if err == nil {
 			for _, g := range groups {
-				if g.LastMessageAt < since {
-					continue
-				}
 				g.LastMessageText = RedactOTP(g.LastMessageText)
 				var cnt int
 				_ = d.r.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND timestamp >= ?`, g.JID, since).Scan(&cnt)
@@ -1048,7 +1133,7 @@ func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat,
 		FROM messages m
 		LEFT JOIN chats c ON c.jid = m.chat_jid
 		WHERE COALESCE(c.blocked, 0) = 0 AND m.timestamp >= ? AND m.msg_type IN ('voice_note', 'audio', 'document', 'image', 'video')
-		ORDER BY m.timestamp DESC LIMIT 10
+		ORDER BY m.timestamp DESC LIMIT 6
 	`, since)
 	if err == nil && len(mediaRows) > 0 {
 		for i := range mediaRows {
@@ -1293,6 +1378,10 @@ func (d *DB) scanMessages(ctx context.Context, query string, args ...any) ([]Mes
 			return nil, err
 		}
 		m.FromMe = fromMe != 0
+		if !m.FromMe && m.ChatName != "" && !strings.HasSuffix(m.ChatJID, "@g.us") &&
+			(m.SenderName == "" || m.SenderName == m.SenderJID || strings.Contains(m.SenderName, "@")) {
+			m.SenderName = m.ChatName
+		}
 		out = append(out, m)
 	}
 	return out, rows.Err()
