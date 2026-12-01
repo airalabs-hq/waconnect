@@ -121,7 +121,12 @@ func cmdServe(args []string) error {
 	defer waMgr.Close()
 
 	svc := mcp.New(database, waMgr, tokens, cfg.DataDir)
-	srv := &http.Server{Handler: svc.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Handler:           svc.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      65 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 
 	myPID := os.Getpid()
 	_ = setup.WriteDaemonMeta(cfg.DataDir, setup.DaemonMeta{PID: myPID, BindAddr: cfg.BindAddr, Version: mcp.Version})
@@ -421,7 +426,19 @@ func cmdStop(args []string) error {
 		return err
 	}
 	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		if errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH) {
+			setup.RemoveDaemonMetaIfSelf(cfg.DataDir, m.PID)
+			fmt.Printf("Cleaned up stale daemon metadata (pid %d was not running)\n", m.PID)
+			return nil
+		}
 		return fmt.Errorf("signal pid %d: %w", m.PID, err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, hErr := setup.CheckHealth(context.Background(), cfg.BaseURL()); hErr != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	fmt.Printf("Stopped waconnect daemon (pid %d)\n", m.PID)
 	return nil
