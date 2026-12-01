@@ -8,9 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/airalabs-hq/waconnect/internal/db"
 	"github.com/airalabs-hq/waconnect/internal/mcp"
@@ -82,10 +86,10 @@ func TestAgentErgonomicsEvalSuite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. tools/list wire byte budget (< 2500 B, zero outputSchema).
+	// 1. tools/list wire byte budget (< 4500 B for all 8 polymorphic full-feature tools, zero outputSchema).
 	tlRaw := postRawRPC(t, ts.URL+"/mcp", tokens.Full, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": map[string]any{}})
-	if len(tlRaw) >= 2500 {
-		t.Fatalf("tools/list exceeded 2500B budget: got %dB\n%s", len(tlRaw), string(tlRaw))
+	if len(tlRaw) >= 4500 {
+		t.Fatalf("tools/list exceeded 4500B budget: got %dB\n%s", len(tlRaw), string(tlRaw))
 	}
 	if bytes.Contains(tlRaw, []byte("outputSchema")) {
 		t.Fatalf("tools/list unexpectedly contains outputSchema: %s", string(tlRaw))
@@ -179,6 +183,68 @@ func TestAgentErgonomicsEvalSuite(t *testing.T) {
 	if err != nil || !strings.Contains(longTxt, "[truncated at 12KB") || len([]rune(longTxt)) > 12200 {
 		t.Fatalf("expected 12KB graceful truncation guardrail, len=%d", len([]rune(longTxt)))
 	}
+
+	// 11. Zero-bloat disk export via wa_chat(export_format) — single chat & full archive, respecting firewall + OTP redaction.
+	expRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_chat", map[string]any{"export_format": "md"})
+	expTxt := extractText(expRes)
+	if err != nil || expRes.IsError || !strings.Contains(expTxt, "Exported ") {
+		t.Fatalf("wa_chat export failed: err=%v body=%s", err, expTxt)
+	}
+	parts := strings.Split(expTxt, " -> ")
+	if len(parts) != 2 {
+		t.Fatalf("unexpected export output format: %s", expTxt)
+	}
+	expFileRaw, err := os.ReadFile(strings.TrimSpace(parts[1]))
+	if err != nil || strings.Contains(string(expFileRaw), "Family Secret") || strings.Contains(string(expFileRaw), "739104") || !strings.Contains(string(expFileRaw), "[REDACTED_OTP]") {
+		t.Fatalf("exported file failed firewall/OTP check: err=%v", err)
+	}
+
+	// 12. wa_media download returns saved path + inline ImageContent for images.
+	_ = d.UpsertMessage(ctx, db.Message{
+		ChatJID: "915555555555@s.whatsapp.net", ID: "img_eval", SenderJID: "915555555555@s.whatsapp.net",
+		Timestamp: now - 5, MsgType: "image", MediaMime: "image/png", MediaDirectPath: "/v/img", MediaKey: []byte{1, 2, 3},
+	})
+	mediaRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_media", map[string]any{"chat": "anand work", "message_id": "img_eval"})
+	if err != nil || mediaRes.IsError || !strings.Contains(extractText(mediaRes), "Downloaded image") {
+		t.Fatalf("wa_media failed: err=%v body=%s", err, extractText(mediaRes))
+	}
+	var gotInlineImg bool
+	for _, c := range mediaRes.Content {
+		if ic, ok := c.(*sdkmcp.ImageContent); ok && ic.MIMEType == "image/png" {
+			gotInlineImg = true
+		}
+	}
+	if !gotInlineImg {
+		t.Fatalf("expected inline ImageContent from wa_media")
+	}
+
+	// 13. Full wa_send modes (media upload, location, poll, edit, delete) + wa_manage (archive, check_whatsapp, group_info, group_create).
+	tmpFile := filepath.Join(t.TempDir(), "sample.txt")
+	_ = os.WriteFile(tmpFile, []byte("hello attachment"), 0o600)
+	for _, tc := range []struct {
+		name string
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"send_media", "wa_send", map[string]any{"chat": "Rahul Sharma", "file_path": tmpFile, "caption": "spec"}, "Sent media"},
+		{"send_location", "wa_send", map[string]any{"chat": "Rahul Sharma", "latitude": 12.9716, "longitude": 77.5946, "location_name": "Bengaluru"}, "Sent location"},
+		{"send_poll", "wa_send", map[string]any{"chat": "Rahul Sharma", "poll_question": "Lunch?", "poll_options": []string{"Dosa", "Biryani"}}, "Sent poll"},
+		{"edit_msg", "wa_send", map[string]any{"chat": "Rahul Sharma", "edit_message_id": "m1", "body": "Updated text"}, "Edited message"},
+		{"delete_msg", "wa_send", map[string]any{"chat": "Rahul Sharma", "delete_message_id": "m1"}, "Deleted message"},
+		{"manage_archive", "wa_manage", map[string]any{"action": "archive", "chat": "Rahul Sharma"}, "ok:archive"},
+		{"manage_check_wa", "wa_manage", map[string]any{"action": "check_whatsapp", "phones": []string{"919876543210"}}, "ok:check_whatsapp"},
+		{"manage_group_info", "wa_manage", map[string]any{"action": "group_info", "chat": "Product Team"}, "ok:group_info"},
+		{"manage_group_create", "wa_manage", map[string]any{"action": "group_create", "name": "Launch Ops", "participants": []string{"Rahul Sharma"}}, "ok:group_create"},
+	} {
+		// Fresh server per send test so 2s rate limiter doesn't interfere.
+		subTS, subD, _, subTok := setupTestServer(t, true)
+		_ = subD.UpsertChats(ctx, []db.Chat{{JID: "120363000001@g.us", Name: "Product Team", IsGroup: true, LastMessageAt: now}})
+		r, e := mcp.CallTool(ctx, subTS.URL+"/mcp", subTok.Full, tc.tool, tc.args)
+		if e != nil || r.IsError || !strings.Contains(extractText(r), tc.want) {
+			t.Fatalf("%s failed: err=%v isErr=%v body=%s", tc.name, e, r != nil && r.IsError, extractText(r))
+		}
+	}
 }
 
 func BenchmarkMCPHotPaths(b *testing.B) {
@@ -215,7 +281,7 @@ func BenchmarkMCPHotPaths(b *testing.B) {
 	}
 
 	tokens := mcp.Tokens{Full: "wac_bench_tok_1234567890", ReadOnly: "wac_ro_bench_tok_1234567890"}
-	svc := mcp.New(d, &mockWA{paired: true}, tokens)
+	svc := mcp.New(d, &mockWA{paired: true}, tokens, b.TempDir())
 	ts := httptest.NewServer(svc.Handler())
 	defer ts.Close()
 
