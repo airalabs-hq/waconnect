@@ -66,4 +66,26 @@ func TestConfigureTargetsPreservesExistingConfigs(t *testing.T) {
 	if strings.Count(string(tomlRaw), "[mcp_servers.whatsapp]") != 1 || !strings.Contains(string(tomlRaw), "wac_tok2") {
 		t.Fatalf("codex TOML not idempotently updated:\n%s", string(tomlRaw))
 	}
+
+	// Antigravity 2.0 prefers ~/.gemini/config/mcp_config.json and passes WACONNECT_TOKEN via env.
+	_ = os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o755)
+	agyRes := setup.ConfigureTarget("antigravity", home, "/usr/local/bin/waconnect", "http://127.0.0.1:18742/mcp", "wac_agy_secret", false)
+	wantAgyPath := filepath.Join(home, ".gemini", "config", "mcp_config.json")
+	if !agyRes.Applied || agyRes.ConfigPath != wantAgyPath {
+		t.Fatalf("expected antigravity config at %s, got %+v", wantAgyPath, agyRes)
+	}
+	agyRaw, _ := os.ReadFile(wantAgyPath)
+	if !strings.Contains(string(agyRaw), `"WACONNECT_TOKEN": "wac_agy_secret"`) || strings.Contains(string(agyRaw), `"--token"`) {
+		t.Fatalf("expected token in env rather than CLI args:\n%s", string(agyRaw))
+	}
+
+	// Legacy Antigravity installs with only ~/.gemini/antigravity/mcp_config.json still update in place.
+	legacyHome := t.TempDir()
+	legacyPath := filepath.Join(legacyHome, ".gemini", "antigravity", "mcp_config.json")
+	_ = os.MkdirAll(filepath.Dir(legacyPath), 0o755)
+	_ = os.WriteFile(legacyPath, []byte(`{"mcpServers":{}}`), 0o600)
+	legacyRes := setup.ConfigureTarget("antigravity", legacyHome, "/usr/local/bin/waconnect", "http://127.0.0.1:18742/mcp", "wac_legacy", false)
+	if !legacyRes.Applied || legacyRes.ConfigPath != legacyPath {
+		t.Fatalf("expected legacy antigravity fallback at %s, got %+v", legacyPath, legacyRes)
+	}
 }

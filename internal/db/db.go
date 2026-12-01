@@ -850,6 +850,27 @@ func (d *DB) GetChat(ctx context.Context, jid string) (*Chat, error) {
 	return &c, nil
 }
 
+func (d *DB) GetMessage(ctx context.Context, chatJID, msgID string) (*Message, error) {
+	resolved := d.ResolveLID(chatJID)
+	row := d.r.QueryRowContext(ctx, `
+		SELECT m.chat_jid, COALESCE(c.name, ''), m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
+		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id
+		FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+		WHERE m.chat_jid = ? AND m.id = ? LIMIT 1
+	`, resolved, msgID)
+	var m Message
+	var fromMe int
+	if err := row.Scan(&m.ChatJID, &m.ChatName, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
+		&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	m.FromMe = fromMe != 0
+	return &m, nil
+}
+
 func (d *DB) ChatSummary(ctx context.Context, chatJID string) ChatSummary {
 	resolved := d.ResolveLID(chatJID)
 	var out ChatSummary

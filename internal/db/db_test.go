@@ -100,6 +100,15 @@ func TestResolveChatBriefAndContextSearch(t *testing.T) {
 	if !foundM2 {
 		t.Fatal("missing m2 hit")
 	}
+
+	// GetMessage fetches a stored message by chat + ID (including via @lid).
+	gotMsg, err := d.GetMessage(ctx, "999999@lid", "s1")
+	if err != nil || gotMsg == nil || gotMsg.SenderJID != "911111111111@s.whatsapp.net" {
+		t.Fatalf("GetMessage via @lid failed: msg=%+v err=%v", gotMsg, err)
+	}
+	if missing, err := d.GetMessage(ctx, "912222222222@s.whatsapp.net", "does_not_exist"); err != nil || missing != nil {
+		t.Fatalf("expected nil for missing message, got msg=%+v err=%v", missing, err)
+	}
 }
 
 func BenchmarkUpsertBatch1000(b *testing.B) {

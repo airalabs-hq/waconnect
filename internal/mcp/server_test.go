@@ -3,6 +3,7 @@ package mcp_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,6 +22,7 @@ import (
 type mockWA struct {
 	mu      sync.Mutex
 	paired  bool
+	sendErr error
 	sent    []struct{ JID, Text string }
 	reacted []struct{ JID, MsgID, Emoji string }
 }
@@ -28,6 +30,9 @@ type mockWA struct {
 func (m *mockWA) SendText(_ context.Context, chatJID, text, _ string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.sendErr != nil {
+		return "", m.sendErr
+	}
 	m.sent = append(m.sent, struct{ JID, Text string }{chatJID, text})
 	return "mock_msg_1", nil
 }
@@ -198,6 +203,15 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	if strings.Contains(briefTxt, "Family Secret") || strings.Contains(briefTxt, "739104") || !strings.Contains(briefTxt, "[REDACTED_OTP]") {
 		t.Fatalf("wa_brief firewall/OTP failed: %s", briefTxt)
 	}
+	// Passing filters like hours/only_direct must still default messages_per_chat=3, while explicit 0 omits them.
+	filteredBrief, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_brief", map[string]any{"hours": 48, "only_direct": true})
+	if err != nil || !strings.Contains(extractText(filteredBrief), "recent_messages") {
+		t.Fatalf("expected wa_brief(hours=48, only_direct=true) to include recent_messages, got err=%v body=%s", err, extractText(filteredBrief))
+	}
+	zeroBrief, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_brief", map[string]any{"messages_per_chat": 0})
+	if err != nil || strings.Contains(extractText(zeroBrief), "recent_messages") {
+		t.Fatalf("expected wa_brief(messages_per_chat=0) to omit recent_messages, got err=%v body=%s", err, extractText(zeroBrief))
+	}
 
 	// 5. wa_chat resolves "Rahul Sharma" directly in 1 call (no JID lookup step needed!).
 	chatRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_chat", map[string]any{"chat": "Rahul Sharma"})
@@ -229,7 +243,20 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 		t.Fatalf("expected ambiguous refusal without send, got err=%v sent=%d body=%s", err, len(mwa.sent), extractText(ambigRes))
 	}
 
-	// 8. wa_send succeeds on unambiguous "Rahul Sharma", enforces 2s rate-limit, and reacts on a fresh session.
+	// 8. Failed sends must not consume rate-limit budget; successful sends enforce 2s rate-limit.
+	mwa.mu.Lock()
+	mwa.sendErr = errors.New("temporary disconnect")
+	mwa.mu.Unlock()
+	failRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "body": "Will fail first",
+	})
+	if err == nil && (failRes == nil || !failRes.IsError) {
+		t.Fatalf("expected failed send error, got: %s", extractText(failRes))
+	}
+	mwa.mu.Lock()
+	mwa.sendErr = nil
+	mwa.mu.Unlock()
+
 	sendRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
 		"chat": "Rahul Sharma", "body": "Yes, shipping at 9:30pm!",
 	})

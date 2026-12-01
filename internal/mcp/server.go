@@ -165,7 +165,7 @@ func (s *Service) regResources(srv *sdkmcp.Server, mode string) {
 type briefArgs struct {
 	Hours           int  `json:"hours,omitempty" jsonschema:"Lookback window in hours for active groups and media (default 24, max 168)"`
 	OnlyDirect      bool `json:"only_direct,omitempty" jsonschema:"If true, omit group activity and return only 1-on-1 unreplied chats"`
-	MessagesPerChat int  `json:"messages_per_chat,omitempty" jsonschema:"Recent messages embedded inline per chat (default 3, max 10, 0 for counts only)"`
+	MessagesPerChat *int `json:"messages_per_chat,omitempty" jsonschema:"Recent messages embedded inline per chat (default 3, max 10, 0 for counts only)"`
 	Limit           int  `json:"limit,omitempty" jsonschema:"Max unreplied chats and groups to include (default 15, max 50)"`
 }
 
@@ -190,9 +190,9 @@ func (s *Service) regBrief(srv *sdkmcp.Server, mode string) {
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args briefArgs) (*sdkmcp.CallToolResult, briefOut, error) {
 		snap := s.ctrl.Status()
-		msgsPer := args.MessagesPerChat
-		if msgsPer == 0 && args.Limit == 0 && args.Hours == 0 && !args.OnlyDirect {
-			msgsPer = 3
+		msgsPer := 3
+		if args.MessagesPerChat != nil {
+			msgsPer = *args.MessagesPerChat
 		}
 		data, err := s.db.Brief(ctx, args.Hours, args.OnlyDirect, msgsPer, args.Limit)
 		if err != nil {
@@ -464,7 +464,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 		if s.db.IsBlocked(exact.JID) {
 			return nil, sendOut{}, fmt.Errorf("chat %q is blocked by privacy firewall", exact.JID)
 		}
-		if err := s.checkRateLimit(); err != nil {
+		if err := s.canSend(); err != nil {
 			return nil, sendOut{}, err
 		}
 
@@ -473,6 +473,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return nil, sendOut{}, err
 			}
+			s.recordSend()
 			return nil, sendOut{Status: "reacted", MessageID: msgID, ChatJID: exact.JID, ChatName: exact.Name}, nil
 		}
 
@@ -480,6 +481,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 		if err != nil {
 			return nil, sendOut{}, err
 		}
+		s.recordSend()
 		return nil, sendOut{Status: "sent", MessageID: msgID, ChatJID: exact.JID, ChatName: exact.Name}, nil
 	})
 }
@@ -630,7 +632,7 @@ func (s *Service) regFirewall(srv *sdkmcp.Server) {
 	})
 }
 
-func (s *Service) checkRateLimit() error {
+func (s *Service) canSend() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -644,13 +646,19 @@ func (s *Service) checkRateLimit() error {
 			kept = append(kept, ts)
 		}
 	}
+	s.sends = kept
 	if len(kept) >= 15 {
-		s.sends = kept
 		return fmt.Errorf("hourly send cap reached (15/hr)")
 	}
-	s.sends = append(kept, now)
-	s.lastSend = now
 	return nil
+}
+
+func (s *Service) recordSend() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	s.sends = append(s.sends, now)
+	s.lastSend = now
 }
 
 // --- Client & Self-Healing Stdio Proxy Helpers ---
