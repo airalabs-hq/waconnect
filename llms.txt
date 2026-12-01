@@ -4,8 +4,9 @@ Goal: Connect the current AI agent to the user's personal WhatsApp via a zero-ho
 
 ## Install & Connect (2 non-blocking commands)
 
-1. Install binary (pure Go, zero CGO/Python/Node/Docker/web UI):
-   curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
+1. Install prebuilt static binary (zero Go/Python/Node/Docker/web UI needed):
+   macOS / Linux: curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
+   Windows (PS):  irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
    (Or inside a local clone: ./install.sh)
 
 2. Start background daemon, verify MCP tools once, and auto-configure installed agents in parallel:
