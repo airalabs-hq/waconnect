@@ -118,6 +118,45 @@ func TestResolveChatBriefAndContextSearch(t *testing.T) {
 	if err != nil || ch == nil || ch.Name != "Priya Menon" {
 		t.Fatalf("expected SQLite chat name upgraded to Priya Menon, got %+v (err=%v)", ch, err)
 	}
+
+	// Verify token-set, reordered, typo-tolerant resolution, and read-only disambiguation.
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Contacts: []db.Contact{{JID: "915555555555@s.whatsapp.net", Phone: "915555555555", FullName: "Anand (Work)"}},
+		Messages: []db.Message{
+			{ChatJID: "915555555555@s.whatsapp.net", ID: "w1", SenderJID: "915555555555@s.whatsapp.net", SenderName: "Anand (Work)", Timestamp: now - 4, MsgType: "text", Body: "Deployed the staging cluster successfully"},
+			{ChatJID: "915555555555@s.whatsapp.net", ID: "w2", SenderJID: "915555555555@s.whatsapp.net", SenderName: "Anand (Work)", Timestamp: now - 3, MsgType: "document", MediaFilename: "invoice_nov.pdf", ReplyToID: "w1"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if exact, _ := d.ResolveChat("anand work"); exact == nil || exact.JID != "915555555555@s.whatsapp.net" {
+		t.Fatalf("expected token-set match 'anand work', got %+v", exact)
+	}
+	if exact, _ := d.ResolveChat("Sharma Rahul"); exact == nil || exact.JID != "912222222222@s.whatsapp.net" {
+		t.Fatalf("expected reordered token match 'Sharma Rahul', got %+v", exact)
+	}
+	if exact, _ := d.ResolveChat("Priay Menon"); exact == nil || exact.JID != "914444444444@s.whatsapp.net" {
+		t.Fatalf("expected typo match 'Priay Menon', got %+v", exact)
+	}
+	if best, also := d.ResolveChatForRead("Rahul"); best == nil || len(also) != 1 {
+		t.Fatalf("expected ResolveChatForRead to return best + 1 alternative, got best=%+v also=%d", best, len(also))
+	}
+
+	// Verify porter-stemmed FTS5 ('deploy' -> 'Deployed') and media_filename search ('invoice' -> invoice_nov.pdf).
+	stemHits, err := d.SearchMessages(ctx, db.SearchOptions{Query: "deploy", Limit: 5})
+	if err != nil || len(stemHits) != 1 || stemHits[0].Message.ID != "w1" {
+		t.Fatalf("expected stemmed FTS5 match for 'deploy', got %d hits (err=%v)", len(stemHits), err)
+	}
+	fnHits, err := d.SearchMessages(ctx, db.SearchOptions{Query: "invoice", Limit: 5})
+	if err != nil || len(fnHits) != 1 || fnHits[0].Message.ID != "w2" {
+		t.Fatalf("expected media_filename FTS5 match for 'invoice', got %d hits (err=%v)", len(fnHits), err)
+	}
+
+	// Verify ReplyPreviews batch lookup.
+	prevs := d.ReplyPreviews(ctx, "915555555555@s.whatsapp.net", []string{"w1"})
+	if prevs["w1"] == "" || prevs["w1"] != "Deployed the staging cluster successfully" {
+		t.Fatalf("unexpected ReplyPreviews: %+v", prevs)
+	}
 }
 
 func BenchmarkUpsertBatch1000(b *testing.B) {
