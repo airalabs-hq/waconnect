@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#13261f"/>
+      <stop offset="55%" stop-color="#0b1713"/>
+      <stop offset="100%" stop-color="#070f0c"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="28" y1="24" x2="100" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4ade80"/>
+      <stop offset="50%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#10b981" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.32"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="32%" r="60%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Squircle container -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#glow)"/>
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" stroke="url(#rim)" stroke-width="1.5"/>
+
+  <!-- Geometric chat bubble outline -->
+  <path d="M64 26C42.46 26 25 42.34 25 62.5C25 69.82 27.32 76.64 31.3 82.34L26.5 98.5L43.54 93.74C49.58 97.08 56.56 99 64 99C85.54 99 103 82.66 103 62.5C103 42.34 85.54 26 64 26Z"
+        stroke="url(#accent)" stroke-width="4.5" stroke-linejoin="round" fill="#10b981" fill-opacity="0.06"/>
+
+  <!-- MCP zero-hop hub network inside bubble -->
+  <line x1="51" y1="62.5" x2="73" y2="49.5" stroke="#34d399" stroke-width="3" stroke-linecap="round" stroke-opacity="0.85"/>
+  <line x1="51" y1="62.5" x2="77" y2="62.5" stroke="#34d399" stroke-width="3" stroke-linecap="round" stroke-opacity="0.85"/>
+  <line x1="51" y1="62.5" x2="73" y2="75.5" stroke="#34d399" stroke-width="3" stroke-linecap="round" stroke-opacity="0.85"/>
+
+  <!-- Central WhatsApp node -->
+  <circle cx="51" cy="62.5" r="8" fill="url(#accent)"/>
+  <circle cx="51" cy="62.5" r="3" fill="#07120e"/>
+
+  <!-- Satellite AI agent nodes -->
+  <circle cx="75.5" cy="48.5" r="5" fill="#ecfdf5" stroke="#10b981" stroke-width="2.5"/>
+  <circle cx="80" cy="62.5" r="5" fill="#ecfdf5" stroke="#10b981" stroke-width="2.5"/>
+  <circle cx="75.5" cy="76.5" r="5" fill="#ecfdf5" stroke="#10b981" stroke-width="2.5"/>
+</svg>
