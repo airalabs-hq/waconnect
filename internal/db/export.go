@@ -141,11 +141,7 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 			continue
 		}
 		m.FromMe = fromMe != 0
-		m.ChatName = d.chatNameCached(m.ChatJID)
-		if !m.FromMe && m.ChatName != "" && !strings.HasSuffix(m.ChatJID, "@g.us") &&
-			(m.SenderName == "" || m.SenderName == m.SenderJID || strings.Contains(m.SenderName, "@")) {
-			m.SenderName = m.ChatName
-		}
+		d.resolveMessageDisplay(&m)
 		redactMessage(&m)
 		sender := m.SenderName
 		if m.FromMe {
