@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,6 +40,8 @@ func main() {
 		err = cmdPair(args)
 	case "status":
 		err = cmdStatus(args)
+	case "export":
+		err = cmdExport(args)
 	case "stdio":
 		err = cmdStdio(args)
 	case "serve":
@@ -66,7 +69,8 @@ func printUsage() {
 Usage:
   waconnect connect [flags]   Start daemon, verify MCP once, and wire AI agents in parallel
   waconnect pair [flags]      Print terminal QR code or generate an 8-digit phone pairing code
-  waconnect status [flags]    Check WhatsApp & sync status via wa_brief (--wait 120s while pairing)
+  waconnect status [flags]    Check WhatsApp & sync status via whatsapp://status (--wait 120s)
+  waconnect export [flags]    Export a chat or full archive to md, json, jsonl, csv, or txt
   waconnect stdio [flags]     Self-healing stdio-to-HTTP MCP proxy shim
   waconnect serve [flags]     Run the background MCP + WhatsApp daemon in foreground
   waconnect stop              Stop the background daemon
@@ -113,7 +117,7 @@ func cmdServe(args []string) error {
 	}
 	defer waMgr.Close()
 
-	svc := mcp.New(database, waMgr, tokens)
+	svc := mcp.New(database, waMgr, tokens, cfg.DataDir)
 	srv := &http.Server{Handler: svc.Handler(), ReadHeaderTimeout: 10 * time.Second}
 
 	myPID := os.Getpid()
@@ -417,6 +421,63 @@ func cmdStop(args []string) error {
 		return fmt.Errorf("signal pid %d: %w", m.PID, err)
 	}
 	fmt.Printf("Stopped waconnect daemon (pid %d)\n", m.PID)
+	return nil
+}
+
+func cmdExport(args []string) error {
+	fs := flag.NewFlagSet("export", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
+	chat := fs.String("chat", "", "Chat name, phone, or JID (omit to export all non-blocked chats)")
+	format := fs.String("format", "md", "Export format: md, json, jsonl, csv, or txt")
+	after := fs.String("after", "", "Start time filter (e.g. 24h, 7d, 30d, today, 2026-11-01)")
+	before := fs.String("before", "", "End time filter")
+	outPath := fs.String("out", "", "Optional explicit output file path")
+	_ = fs.Parse(args)
+
+	cfg, err := setup.LoadConfig(*dir, "")
+	if err != nil {
+		return err
+	}
+	database, err := db.Open(cfg.AppDBPath())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = database.Close() }()
+
+	now := time.Now()
+	afterTS, err := db.ParseTimeSpec(*after, now)
+	if err != nil {
+		return err
+	}
+	beforeTS, err := db.ParseTimeSpec(*before, now)
+	if err != nil {
+		return err
+	}
+
+	var jids []string
+	var label string
+	if c := strings.TrimSpace(*chat); c != "" {
+		best, _ := database.ResolveChatForRead(c)
+		if best == nil {
+			return fmt.Errorf("no chat matched %q", c)
+		}
+		jids = []string{best.JID}
+		label = best.Name
+	}
+
+	res, err := database.Export(context.Background(), db.ExportOptions{
+		ChatJIDs:   jids,
+		Format:     *format,
+		AfterTS:    afterTS,
+		BeforeTS:   beforeTS,
+		OutputPath: *outPath,
+		OutputDir:  filepath.Join(cfg.DataDir, "exports"),
+		Label:      label,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Exported %d messages (%d chats, %d bytes) as %s -> %s\n", res.MessageCount, res.ChatCount, res.Bytes, res.Format, res.Path)
 	return nil
 }
 
