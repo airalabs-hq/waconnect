@@ -104,10 +104,18 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 	}
 	defer rows.Close()
 
-	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	tmpPath := outPath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return ExportResult{}, err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	bw := bufio.NewWriterSize(f, 64*1024)
 
 	var csvW *csv.Writer
@@ -134,7 +142,6 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 		var fromMe int
 		if err := rows.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
 			&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID); err != nil {
-			_ = f.Close()
 			return ExportResult{}, err
 		}
 		if d.IsBlocked(m.ChatJID) {
@@ -186,12 +193,14 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 		msgCount++
 	}
 	if err := rows.Err(); err != nil {
-		_ = f.Close()
 		return ExportResult{}, err
 	}
 
 	if format == "csv" {
 		csvW.Flush()
+		if err := csvW.Error(); err != nil {
+			return ExportResult{}, err
+		}
 	} else if format == "json" {
 		if msgCount > 0 {
 			_ = bw.WriteByte('\n')
@@ -199,12 +208,15 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 		_, _ = bw.WriteString("]\n")
 	}
 	if err := bw.Flush(); err != nil {
-		_ = f.Close()
 		return ExportResult{}, err
 	}
 	if err := f.Close(); err != nil {
 		return ExportResult{}, err
 	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		return ExportResult{}, err
+	}
+	committed = true
 	var sz int64
 	if st, err := os.Stat(outPath); err == nil {
 		sz = st.Size()
