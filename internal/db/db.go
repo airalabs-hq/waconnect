@@ -1396,14 +1396,48 @@ func (d *DB) GetMessage(ctx context.Context, chatJID, msgID string) (*Message, e
 
 func (d *DB) UpdateMessageBody(ctx context.Context, chatJID, msgID, newBody string) error {
 	resolved := d.ResolveLID(chatJID)
-	_, err := d.w.ExecContext(ctx, `UPDATE messages SET body = ? WHERE chat_jid = ? AND id = ?`, newBody, resolved, msgID)
-	return err
+	if _, err := d.w.ExecContext(ctx, `
+		UPDATE messages
+		SET body = CASE WHEN msg_type = 'text' THEN ? ELSE body END,
+		    media_caption = CASE WHEN msg_type != 'text' THEN ? ELSE media_caption END
+		WHERE chat_jid = ? AND id = ?
+	`, newBody, newBody, resolved, msgID); err != nil {
+		return err
+	}
+	d.refreshChatPreviewIfLatest(ctx, resolved, msgID)
+	return nil
 }
 
 func (d *DB) MarkMessageDeleted(ctx context.Context, chatJID, msgID string) error {
 	resolved := d.ResolveLID(chatJID)
-	_, err := d.w.ExecContext(ctx, `UPDATE messages SET body = '[deleted]', media_caption = '', msg_type = 'deleted' WHERE chat_jid = ? AND id = ?`, resolved, msgID)
-	return err
+	if _, err := d.w.ExecContext(ctx, `UPDATE messages SET body = '[deleted]', media_caption = '', msg_type = 'deleted' WHERE chat_jid = ? AND id = ?`, resolved, msgID); err != nil {
+		return err
+	}
+	d.refreshChatPreviewIfLatest(ctx, resolved, msgID)
+	return nil
+}
+
+// refreshChatPreviewIfLatest updates chats.last_message_preview (SQLite + cache) when an edit or
+// revoke modifies the most recent message in a chat.
+func (d *DB) refreshChatPreviewIfLatest(ctx context.Context, resolvedChatJID, msgID string) {
+	var latestID string
+	var m Message
+	if err := d.r.QueryRowContext(ctx, `
+		SELECT id, msg_type, body, media_caption, transcript
+		FROM messages WHERE chat_jid = ?
+		ORDER BY timestamp DESC, id DESC LIMIT 1
+	`, resolvedChatJID).Scan(&latestID, &m.MsgType, &m.Body, &m.MediaCaption, &m.Transcript); err != nil || latestID != msgID {
+		return
+	}
+	prev := messagePreview(m)
+	_, _ = d.w.ExecContext(ctx, `UPDATE chats SET last_message_preview = ?, updated_at = ? WHERE jid = ?`, prev, time.Now().Unix(), resolvedChatJID)
+	d.mu.Lock()
+	if ch, ok := d.chatsByJID[resolvedChatJID]; ok {
+		ch.LastMessageText = prev
+		d.chatsByJID[resolvedChatJID] = ch
+		d.rebuildDirIndexLocked()
+	}
+	d.mu.Unlock()
 }
 
 func (d *DB) SetChatArchived(ctx context.Context, jid string, archived bool) error {
@@ -1624,12 +1658,23 @@ func (d *DB) ReplyPreviews(ctx context.Context, chatJID string, ids []string) ma
 		return nil
 	}
 	resolved := d.ResolveLID(chatJID)
-	placeholders := make([]string, len(ids))
-	args := make([]any, 0, len(ids)+1)
+	seen := make(map[string]bool, len(ids))
+	placeholders := make([]string, 0, minInt(len(ids), 200))
+	args := make([]any, 0, minInt(len(ids), 200)+1)
 	args = append(args, resolved)
-	for i, id := range ids {
-		placeholders[i] = "?"
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		placeholders = append(placeholders, "?")
 		args = append(args, id)
+		if len(placeholders) == 200 {
+			break
+		}
+	}
+	if len(placeholders) == 0 {
+		return nil
 	}
 	rows, err := d.r.QueryContext(ctx, fmt.Sprintf(`
 		SELECT id, msg_type, body, media_caption, media_filename, transcript
