@@ -3,6 +3,7 @@ package mcp_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +24,7 @@ import (
 type mockWA struct {
 	mu      sync.Mutex
 	paired  bool
+	sendErr error
 	sent    []struct{ JID, Text string }
 	reacted []struct{ JID, MsgID, Emoji string }
 	actions []string
@@ -31,6 +33,9 @@ type mockWA struct {
 func (m *mockWA) SendText(_ context.Context, chatJID, text, _ string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.sendErr != nil {
+		return "", m.sendErr
+	}
 	m.sent = append(m.sent, struct{ JID, Text string }{chatJID, text})
 	return "mock_msg_1", nil
 }
@@ -204,7 +209,7 @@ func TestSecurityHardening(t *testing.T) {
 }
 
 func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
-	ts, _, mwa, tokens := setupTestServer(t, false)
+	ts, d, mwa, tokens := setupTestServer(t, false)
 	ctx := context.Background()
 
 	// 1. Scoped tool counts (read_only=4, full=8), compact tools/list (<4500B), and native whatsapp://status resource.
@@ -296,12 +301,25 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 		t.Fatalf("expected ambiguous refusal without send, got err=%v sent=%d body=%s", err, len(mwa.sent), extractText(ambigRes))
 	}
 
-	// 8. wa_send succeeds on unambiguous "Rahul Sharma", enforces 2s rate-limit, and reacts on a fresh session.
+	// 8. Failed sends must NOT consume rate-limit quota; successful sends enforce 2s rate-limit.
+	mwa.mu.Lock()
+	mwa.sendErr = errors.New("temporary disconnect")
+	mwa.mu.Unlock()
+	failRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "body": "Will fail first",
+	})
+	if err == nil && (failRes == nil || !failRes.IsError) {
+		t.Fatalf("expected failed send error, got: %s", extractText(failRes))
+	}
+	mwa.mu.Lock()
+	mwa.sendErr = nil
+	mwa.mu.Unlock()
+
 	sendRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
 		"chat": "Rahul Sharma", "body": "Yes, shipping at 9:30pm!",
 	})
 	if err != nil || !strings.Contains(extractText(sendRes), "Sent to") || len(mwa.sent) != 1 {
-		t.Fatalf("wa_send failed: err=%v (%s)", err, extractText(sendRes))
+		t.Fatalf("wa_send failed after prior failed send: err=%v (%s)", err, extractText(sendRes))
 	}
 	rateRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
 		"chat": "Rahul Sharma", "body": "Second immediate message",
@@ -318,7 +336,7 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 		t.Fatalf("wa_send react failed: err=%v (%s)", err, extractText(reactRes))
 	}
 
-	// 9. wa_firewall blocks & unblocks by name directly.
+	// 9. wa_firewall blocks by name via MCP, refuses MCP unblock (CLI-only), and respects CLI/DB unblock immediately.
 	if _, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_firewall", map[string]any{"action": "block", "chat": "Rahul Sharma"}); err != nil {
 		t.Fatal(err)
 	}
@@ -326,8 +344,16 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	if err == nil && (blkChat == nil || !blkChat.IsError) {
 		t.Fatalf("expected blocked read to fail, got: %s", extractText(blkChat))
 	}
-	if _, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_firewall", map[string]any{"action": "unblock", "chat": "Rahul Sharma"}); err != nil {
+	unblkRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_firewall", map[string]any{"action": "unblock", "chat": "Rahul Sharma"})
+	if err != nil || unblkRes == nil || !unblkRes.IsError || !strings.Contains(extractText(unblkRes), "CLI-only") {
+		t.Fatalf("expected wa_firewall unblock via MCP to be refused as CLI-only, got err=%v res=%+v", err, unblkRes)
+	}
+	if err := d.SetChatBlocked(ctx, "919876543210@s.whatsapp.net", false); err != nil {
 		t.Fatal(err)
+	}
+	unblkChat, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_chat", map[string]any{"chat": "919876543210@s.whatsapp.net"})
+	if err != nil || unblkChat.IsError || !strings.Contains(extractText(unblkChat), "Checking CI pipeline status") {
+		t.Fatalf("expected unblocked chat to be readable again, got err=%v body=%s", err, extractText(unblkChat))
 	}
 
 	// 10. Stdio proxy round-trip with automatic 401 token refresh AND compact tools/list check.
