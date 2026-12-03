@@ -129,7 +129,13 @@ Also exposes MCP resources (`whatsapp://status`, `whatsapp://brief`, `whatsapp:/
 
 `waconnect connect --agent auto` detects and configures all 18 supported hosts automatically without touching your other MCP servers.
 
-> Using another MCP client? Run `waconnect connect --no-write --json` to print a ready-to-paste config snippet.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents-note-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/agents-note-light.svg" />
+    <img src=".github/assets/agents-note-light.svg" alt="Using another MCP client? Run waconnect connect --no-write --json to print a ready-to-paste config snippet." width="100%" />
+  </picture>
+</p>
 
 ---
 

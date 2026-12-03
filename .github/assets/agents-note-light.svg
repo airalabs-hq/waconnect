@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 54" width="880" height="54" fill="none" role="img" aria-label="Using another MCP client? Run waconnect connect --no-write --json to print a ready-to-paste config snippet.">
+  <rect x="0.5" y="0.5" width="879" height="53" rx="18" fill="#F4F5F7" stroke="#101114" stroke-opacity="0.09" stroke-width="1"/>
+  <circle cx="74.3" cy="27" r="3.5" fill="#36558F"/>
+  <text x="89.8" y="31.5" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13.5" font-weight="400">Using another MCP client? Run</text>
+  <rect x="287.8" y="13" width="272.9" height="28" rx="9" fill="#FFFFFF" stroke="#101114" stroke-opacity="0.10" stroke-width="1"/>
+  <text x="297.8" y="31" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12" font-weight="500">waconnect connect --no-write --json</text>
+  <text x="568.7" y="31.5" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13.5" font-weight="400">to print a ready-to-paste config snippet.</text>
+</svg>
