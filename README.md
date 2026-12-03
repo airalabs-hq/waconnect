@@ -6,8 +6,8 @@
     <img src=".github/assets/brand-lockup-light.svg" alt="aira · waconnect" width="320" />
   </picture>
   <br />
-  <p><strong>WhatsApp for every AI agent, locally.</strong></p>
-  <p>One static Go binary. Zero dependencies. Inline QR pairing right inside chat.</p>
+  <p><strong>WhatsApp for your local AI agents, over MCP.</strong></p>
+  <p>One Go binary. Runs on your machine. Pair with a QR code right inside chat.</p>
 </div>
 
 <p align="center">
@@ -18,14 +18,13 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
-  <a href="#capabilities">Capabilities</a> &nbsp;·&nbsp;
-  <a href="#supported-agents">Agents</a> &nbsp;·&nbsp;
-  <a href="#mcp-surface">MCP Surface</a> &nbsp;·&nbsp;
-  <a href="#performance">Performance</a> &nbsp;·&nbsp;
-  <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
-  <a href="#security--privacy">Security</a> &nbsp;·&nbsp;
-  <a href="#cli-reference">CLI</a>
+  <a href="#install">Install</a> &nbsp;·&nbsp;
+  <a href="#tools">Tools</a> &nbsp;·&nbsp;
+  <a href="#agents">Agents</a> &nbsp;·&nbsp;
+  <a href="#speed">Speed</a> &nbsp;·&nbsp;
+  <a href="#how-it-works">Architecture</a> &nbsp;·&nbsp;
+  <a href="#privacy--safety">Privacy</a> &nbsp;·&nbsp;
+  <a href="#cli">CLI</a>
 </p>
 
 <br />
@@ -34,23 +33,21 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/demo-dark.gif" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/demo-light.gif" />
-    <img src=".github/assets/demo-light.gif" alt="waconnect walkthrough: wire every agent with one binary, pair via inline QR in chat, inspect privacy-redacted briefs, and approve outgoing replies" width="100%" />
+    <img src=".github/assets/demo-light.gif" alt="waconnect walkthrough" width="100%" />
   </picture>
 </div>
 
 <br />
 
-## Overview
+`waconnect` links your personal WhatsApp account as a local Linked Device and exposes it over MCP to Claude Code, Antigravity, Cursor, Claude Desktop, Codex, Gemini CLI, VS Code, and OpenClaw.
 
-`waconnect` is a single static Go binary (`CGO_ENABLED=0`) that links your personal WhatsApp account as a local Linked Device and exposes it to **every AI agent on your machine** over pure MCP — Claude Code, Antigravity, Cursor, Claude Desktop, Codex, Gemini CLI, VS Code, and OpenClaw.
-
-No Go, Node, Python, Docker, browser automation, or separate web UI required. Link your phone once via an **inline QR code right inside chat** (or an 8-digit pairing code), and every connected agent can read, search, export, download media, manage groups, and send messages in a single turn.
+No Node, Python, Docker, browser automation, or web UI. Your messages stay in a local SQLite database on your machine.
 
 ---
 
-## Quick Start
+## Install
 
-### 1. Install the prebuilt static binary
+**1. Download the binary**
 
 ```bash
 # macOS / Linux (arm64 & x64)
@@ -62,119 +59,86 @@ curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.
 irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
 ```
 
-Prefer compiling locally? See [Build from source](#build-from-source) or download release archives from [GitHub Releases](https://github.com/airalabs-hq/waconnect/releases).
-
-### 2. Wire every installed AI agent in one command
+**2. Connect your AI agents**
 
 ```bash
 ~/.local/bin/waconnect connect --agent auto --json
 ```
 
-Starts the background daemon on `127.0.0.1:18742` (auto-selecting a free loopback port if busy), verifies MCP tools once, and configures every detected host in parallel. Pass `--mode read_only` to restrict an agent strictly to the 4 read-only tools.
+This starts the local daemon on `127.0.0.1:18742` and adds `whatsapp` to every detected agent config. Pass `--mode read_only` if you only want reading tools.
 
-### 3. Pair WhatsApp inside chat
+**3. Pair WhatsApp in chat**
 
-Ask your agent to call **`wa_pair`** — it renders a scannable QR code inline in the conversation (or pass `phone="<countrycode+number>"` for an 8-digit pairing code). Once linked, call **`wa_brief`** to confirm sync.
+Ask your agent to call `wa_pair` and scan the QR code from **WhatsApp → Linked Devices** (or pass your phone number for an 8-digit code). Once linked, ask for `wa_brief`.
 
 <details>
-<summary><strong>For AI Agents — 1-Prompt Connect Protocol</strong></summary>
+<summary>Letting an AI agent install this for you?</summary>
 
 <br />
 
-If a user gave you this repository URL and asked you to **"connect to this"**, run these exact non-blocking steps:
+Paste this repo URL and ask your agent to connect it. Machine-readable setup instructions live in [`llms.txt`](llms.txt) and [`SKILL.md`](SKILL.md):
 
-1. **Install the binary:**
-   - macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh`
-   - Windows (PowerShell): `irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex`
-   - Local clone: `./install.sh`
-2. **Start daemon, verify MCP, and wire agents:**
-   `~/.local/bin/waconnect connect --agent auto --json`
-   Or specify `--agent claude-code|claude-desktop|cursor|antigravity|codex|gemini-cli|vscode|openclaw` and optionally `--mode read_only`.
-3. **If `"status": "awaiting_qr_scan"`:**
-   - Call **`wa_pair`** in chat to display the inline PNG + text QR code (or `wa_pair(phone="<digits>")` for an 8-digit code).
-   - If your host has not reloaded MCP tools yet, run `~/.local/bin/waconnect pair` (or `waconnect pair --phone <digits>`), then confirm with `wa_brief` or `~/.local/bin/waconnect status --wait 120s --json`.
-
-Machine-readable guides are bundled in [`llms.txt`](llms.txt) and [`SKILL.md`](SKILL.md).
+1. Run the install script above (or `./install.sh` from a local clone).
+2. Run `~/.local/bin/waconnect connect --agent auto --json`.
+3. If status is `awaiting_qr_scan`, call `wa_pair` in chat (or `~/.local/bin/waconnect pair`), then confirm with `wa_brief`.
 
 </details>
 
 ---
 
-## Capabilities
+## Tools
 
-### Read, Catch Up & Search
-- **1-call inbox brief (`wa_brief`)** — Connection state, sync counts, unreplied 1-on-1 messages (with wait times and inline context), active groups, and recently shared documents or media in `~403` tokens.
-- **Zero-hop thread reading (`wa_chat`)** — Read 1 or up to 5 direct/group conversations in a single call (`chat` or `chats[]`) by fuzzy name, reordered tokens (`"anand work"` → `"Anand (Work)"`), 1–2 character typos, phone digits, JID, or `@lid` — with inline quoted-reply previews `(re "...")` and relative time filters (`24h`, `7d`, `today`, `yesterday`, `YYYY-MM-DD`).
-- **Stemmed full-text & filename search (`wa_search`)** — Local SQLite FTS5 (`porter unicode61`) across message text, captions, and **document filenames** (`"invoice"` finds `invoice_nov.pdf`, `"deploy"` matches `"deployed"`), with chat, contact-resolved sender, message type, date filters, and optional `context_messages=1..5`.
+8 tools total (`4` in `read_only` mode):
 
-### Media & Streaming Export
-- **On-demand attachment downloads (`wa_media`)** — Decrypt and save synced images, videos, voice notes, stickers, and PDFs/documents to `~/.waconnect/downloads/` (cached per chat on disk with atomic writes), returning inline `ImageContent` previews for vision-capable models.
-- **Zero-bloat disk export (`wa_chat(export_format)` & CLI)** — Stream one chat, selected chats, or your entire non-blocked archive directly from SQLite to disk as `md`, `json`, `jsonl`, `csv`, or `txt` — with privacy firewall and OTP redaction enforced and zero LLM context bloat.
+| Tool | Mode | What it does |
+| :--- | :--- | :--- |
+| `wa_brief` | Read | Connection status, unreplied DMs, active groups, and recent media in one call. |
+| `wa_chat` | Read | Read up to 5 chats by name, typo, phone, or JID; browse recent chats; or export to `md`, `json`, `jsonl`, `csv`, or `txt`. |
+| `wa_search` | Read | Full-text search across messages, captions, and document filenames with chat, sender, type, date, and context filters. |
+| `wa_media` | Read | Download synced photos, videos, voice notes, stickers, or documents to `~/.waconnect/downloads/`. |
+| `wa_send` | Full | Send text, replies, files, locations, polls, or reactions; edit or delete your own sent messages. |
+| `wa_manage` | Full | Mark read/unread, archive, mute, pin, star, disappearing timers, typing status, profile pics, and group management. |
+| `wa_pair` | Full | Pair or relink WhatsApp via inline QR code or 8-digit phone code inside chat. |
+| `wa_firewall` | Full | Hide private chats from all AI tools (`unblock` is CLI-only). |
 
-### Send, React & Manage
-- **Rich messaging (`wa_send`)** — Send text, properly attributed group & DM quote-replies, emoji reactions (resolving original message senders automatically), file/media uploads (image, video, audio/voice note, document), location pins, and native WhatsApp polls — plus edit or revoke your own sent messages.
-- **Chat, contact & group operations (`wa_manage`)** — Mark read/unread, archive/unarchive, mute/unmute (with duration), pin/unpin, star/unstar messages, set disappearing timers (`off`/`24h`/`7d`/`90d`), send typing indicators, fetch profile pictures, check WhatsApp registration (`check_whatsapp`), and manage groups (`group_info`, `group_create`, `group_rename`, `group_description`, `group_add`, `group_remove`, `group_promote`, `group_demote`, `group_invite_link`, `group_leave`).
-
-### Privacy & In-Chat Pairing
-- **Inline QR & 8-digit pairing (`wa_pair`)** — Renders a scannable PNG QR image and compact Unicode fallback QR right inside chat, or generates an 8-digit phone pairing code — no separate web dashboard needed.
-- **Privacy firewall & prompt-injection defense (`wa_firewall`)** — Block sensitive chats or groups directly in chat; **unblocking is CLI-only** (`waconnect firewall unblock <chat>`) so prompt injection inside an incoming message can never expose hidden chats.
+Also exposes MCP resources (`whatsapp://status`, `whatsapp://brief`, `whatsapp://chat/{chat}`) and prompts (`catch_up`, `chat_digest`, `draft_reply`).
 
 <details>
-<summary><strong>Protocol &amp; design boundaries (what it intentionally does not do)</strong></summary>
+<summary>What's intentionally not included</summary>
 
 <br />
 
-- **Voice or video calls & call logs** — WhatsApp's Linked Devices protocol does not expose headless WebRTC call audio/video or sync call history via Web HistorySync.
-- **WhatsApp Statuses (Stories) & Channels (Newsletters)** — Excluded from chat sync and posting so broadcast feeds stay out of your personal inbox.
-- **Built-in speech-to-text transcription** — `wa_media` downloads raw `.ogg`/audio voice notes so your agent or local Whisper can transcribe them while keeping `waconnect` a single zero-dependency binary.
-- **Downloading expired or pre-`v0.6.0` media without keys** — Attachments must have been synced with encryption keys (`v0.6.0+`) and still be available on WhatsApp's CDN.
-- **Editing or deleting other people's messages** — WhatsApp only allows editing your own messages within 15 minutes and revoking your own messages (or revoking in groups where you are an admin).
+- **Calls & call logs** — not exposed by WhatsApp's Linked Devices protocol.
+- **Statuses (Stories) & Channels** — kept out of sync so broadcast feeds don't clutter your inbox.
+- **Built-in speech-to-text** — `wa_media` saves raw audio files so you can transcribe them with your own model or Whisper.
+- **Editing or deleting others' messages** — limited to your own messages per WhatsApp rules.
 
 </details>
 
 ---
 
-## Supported Agents
+## Agents
 
-`waconnect connect --agent auto` detects and wires every installed host in parallel without clobbering existing MCP servers:
+`waconnect connect --agent auto` configures installed hosts without touching your other MCP servers:
 
-| Agent | Transport | Auto-Configured Path | Token Delivery | Auto-Wire |
-| :--- | :--- | :--- | :--- | :---: |
-| **Claude Code** | Streamable HTTP | `~/.claude.json` | `Authorization: Bearer` | ✓ |
-| **Antigravity 2.0+** | Self-healing `stdio` | `~/.gemini/config/mcp_config.json` *(legacy fallback)* | `WACONNECT_TOKEN` env | ✓ |
-| **Cursor** | Streamable HTTP | `~/.cursor/mcp.json` | `Authorization: Bearer` | ✓ |
-| **Claude Desktop** | Self-healing `stdio` | `~/Library/Application Support/Claude/claude_desktop_config.json` | `WACONNECT_TOKEN` env | ✓ |
-| **Codex** | Self-healing `stdio` | `~/.codex/config.toml` | `[mcp_servers.whatsapp.env]` | ✓ |
-| **Gemini CLI** | Streamable HTTP | `~/.gemini/settings.json` | `Authorization: Bearer` | ✓ |
-| **VS Code Copilot** | Streamable HTTP | `.../Code/User/mcp.json` | `Authorization: Bearer` | ✓ |
-| **OpenClaw** | Streamable HTTP | `~/.openclaw/mcp.json` | `Authorization: Bearer` | ✓ |
-| **Any MCP Host** | HTTP or `stdio` | Snippet via `--no-write --json` | Header or `env` | ✓ |
+| Agent | Transport | Config Path |
+| :--- | :--- | :--- |
+| **Claude Code** | HTTP | `~/.claude.json` |
+| **Antigravity 2.0+** | `stdio` | `~/.gemini/config/mcp_config.json` |
+| **Cursor** | HTTP | `~/.cursor/mcp.json` |
+| **Claude Desktop** | `stdio` | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| **Codex** | `stdio` | `~/.codex/config.toml` |
+| **Gemini CLI** | HTTP | `~/.gemini/settings.json` |
+| **VS Code Copilot** | HTTP | `.../Code/User/mcp.json` |
+| **OpenClaw** | HTTP | `~/.openclaw/mcp.json` |
 
----
-
-## MCP Surface
-
-Every capability is consolidated into **8 polymorphic zero-hop tools** (`4` in `read_only` mode) so agents never burn turns or context window on tool-discovery bloat.
-
-| Tool | Scope | What It Does in 1 Turn |
-| :--- | :---: | :--- |
-| `wa_brief` | Read | Connection state, sync counts, unreplied DMs (with inline context), active groups, and recent media. |
-| `wa_chat` | Read | Read 1–5 chats (`chat`/`chats[]`) with inline reply quotes `(re "...")`, browse active chats, or stream-export (`export_format: md\|json\|jsonl\|csv\|txt`). |
-| `wa_search` | Read | Porter-stemmed FTS5 search across text, captions, and filenames with `chat`, `sender`, `msg_type`, relative dates, and `context_messages`. |
-| `wa_media` | Read | Decrypt & download images, videos, voice notes, stickers, or documents to local disk (cached; returns inline image previews for photos). |
-| `wa_send` | Full | Send text, quote-reply, media upload, location pin, poll, emoji reaction, or edit/delete your sent message (strict ambiguity refusal; confirm first). |
-| `wa_manage` | Full | Mark read/unread, archive, mute, pin, star, disappearing timer, typing presence, profile pic, `check_whatsapp`, and full group CRUD. |
-| `wa_pair` | Full | Inline PNG + Unicode QR code, or 8-digit phone pairing code, plus session reset/relink right inside chat. |
-| `wa_firewall` | Full | List or block chats by name, phone, or JID (`unblock` is CLI-only for prompt-injection safety). |
-
-- **Resources & Template:** `whatsapp://status` (JSON), `whatsapp://brief` (24h Markdown brief), `whatsapp://chat/{chat}` (dynamic thread reader)
-- **Workflow Prompts:** `catch_up`, `chat_digest`, `draft_reply`
+Using another MCP client? Run `waconnect connect --no-write --json` to print a ready-to-paste config snippet.
 
 ---
 
-## Performance
+## Speed
 
-Most WhatsApp MCP servers force an agent to chain **3–5 sequential calls** (`list_chats` → `resolve_contact` → `read_thread` → `get_context`) and double-serialize verbose JSON schemas. `waconnect` is engineered for **1-turn, low-token execution** (measured on Apple M4, `CGO_ENABLED=0`, 2,000-message / 500-contact suite):
+Measured on Apple M4 (`CGO_ENABLED=0`, 2,000 messages, 500 contacts):
 
 <div align="center">
   <picture>
@@ -186,61 +150,54 @@ Most WhatsApp MCP servers force an agent to chain **3–5 sequential calls** (`l
 
 <br />
 
-| Operation | Latency | Wire / Memory | Design |
-| :--- | :---: | :---: | :--- |
-| `tools/list` (all 8 tools) | **`0.25 ms`** | **`4,397 B`** (`~1,100 tok`) | Explicit minimal JSON schemas, zero `outputSchema` bloat |
-| `ResolveChat` (fuzzy / typo) | **`82.9 ns`** | **`152 B` · `2 allocs`** | Pre-built O(1) in-memory directory + Levenshtein index |
-| `wa_brief` (full HTTP RPC) | **`0.37 ms`** | **`1,613 B`** (`~403 tok`) | Pre-prepared zero-join SQLite statements, zero `structuredContent` duplication |
-| `wa_chat` (thread read) | **`0.51 ms`** | **`2,733 B`** | Indexed thread scan + single-lock O(1) contact & group sender resolution |
-| `wa_search` (FTS5 + context) | **`2.34 ms`** | **`1,704 B`** | `porter unicode61` FTS5 across text, captions & filenames + prefix fallback |
-
-Built-in agent ergonomics:
-- **1-turn read disambiguation** — Read tools return the top match plus an `Also matched:` hint instead of forcing a retry; write tools (`wa_send`, `wa_manage`, `wa_firewall`) strictly refuse ambiguity.
-- **12 KB truncation guardrail** — Oversized threads never overwhelm an agent's context window; agents are guided to narrow by date or stream-export to disk.
-- **Self-correcting error hints** — Every `isError: true` response gives the model the exact next parameter or command.
+| Operation | Latency | Size |
+| :--- | :---: | :---: |
+| `tools/list` (all 8 tools) | `0.25 ms` | `4,397 B` (~1,100 tok) |
+| `ResolveChat` (fuzzy / typo) | `82.9 ns` | `152 B` · 2 allocs |
+| `wa_brief` (full HTTP RPC) | `0.37 ms` | `1,613 B` (~403 tok) |
+| `wa_chat` (thread read) | `0.51 ms` | `2,733 B` |
+| `wa_search` (FTS5 + context) | `2.34 ms` | `1,704 B` |
 
 ---
 
-## Architecture
+## How It Works
 
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/architecture-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/architecture-light.svg" />
-    <img src=".github/assets/architecture-light.svg" alt="waconnect local architecture diagram" width="100%" />
+    <img src=".github/assets/architecture-light.svg" alt="waconnect local architecture" width="100%" />
   </picture>
 </div>
 
 <br />
 
-One background `waconnect serve` process holds the WhatsApp WebSocket via `whatsmeow`, batch-syncs chats, contacts, and messages into a split-pool WAL SQLite database (`~/.waconnect/waconnect.db`), and serves MCP over loopback HTTP (`127.0.0.1:18742/mcp`). Agents using `stdio` run the lightweight `waconnect stdio` proxy, which auto-discovers the active daemon port, auto-starts the daemon if stopped, and transparently refreshes tokens on `401`.
+One background `waconnect serve` process holds the WhatsApp connection via `whatsmeow`, syncs into SQLite (`~/.waconnect/waconnect.db`), and serves MCP on `127.0.0.1:18742/mcp`. Agents using `stdio` talk through `waconnect stdio`, which auto-starts the daemon if it isn't running.
 
 ---
 
-## Security & Privacy
+## Privacy & Safety
 
-| Layer | Protection |
-| :--- | :--- |
-| **100% Local Data** | Everything stays on your machine under `~/.waconnect/` (`0600`/`0700` permissions). Zero cloud relays or telemetry. |
-| **Loopback-Only Surface** | Exposes strictly `/mcp` and `/healthz`, hardened with loopback `Host` validation, `CrossOriginProtection`, `MaxRequestBodyBytes`, and `PropagateRequestCancellation`. |
-| **Token Hygiene** | Constant-time Bearer token checks, separate `read_only` vs `read_send` scopes, and `WACONNECT_TOKEN` passed via process `env` (never exposed in `ps` args). |
-| **Prompt-Injection Defense** | All message payloads are wrapped in `<whatsapp_messages>` untrusted-data boundaries, OTP/2FA codes are scrubbed to `[REDACTED_OTP]`, and **unblocking a firewall-hidden chat is CLI-only** (`waconnect firewall unblock <chat>`). |
-| **Safe Sending** | Strict ambiguity refusal on writes, 2-second cooldown + 15/hour rate cap (counted only on successful sends), and explicit user confirmation prompts. |
+- **Local only** — Everything stays under `~/.waconnect/` (`0600`/`0700`). Zero cloud relays or telemetry.
+- **Loopback only** — Listens strictly on `127.0.0.1` with scoped Bearer tokens (`read_only` or `read_send`).
+- **OTP scrubbing** — Verification codes are replaced with `[REDACTED_OTP]` before reaching any model.
+- **CLI-only unblock** — Private chats can be hidden in chat via `wa_firewall`, but can only be unblocked from your terminal.
+- **Safe sending** — Ambiguous recipient names are refused, sends are rate-capped (`15/hr`, `2s` cooldown), and incoming messages are wrapped in `<whatsapp_messages>` tags.
 
 ---
 
-## CLI Reference
+## CLI
 
 ```bash
-waconnect connect --agent auto                # Start daemon, verify MCP, wire installed AI agents in parallel
-waconnect connect --mode read_only            # Wire agent(s) strictly with the 4 read-only tools
-waconnect pair                                # Print compact QR in terminal if unpaired
-waconnect pair --phone 919876543210           # Link using an 8-digit phone pairing code
-waconnect status                              # Inspect WhatsApp & sync status (--wait 120s --json)
-waconnect export --chat "Rahul" --format md   # Stream-export 1 chat (or omit --chat for full archive)
-waconnect firewall list                       # View blocked chats (syncs live with running daemon)
-waconnect firewall block "Family Group"       # Hide a chat from all AI tools
-waconnect firewall unblock "Family Group"     # Unhide a chat (CLI-only for security)
+waconnect connect --agent auto                # Start daemon and wire installed agents
+waconnect connect --mode read_only            # Wire with read-only tools
+waconnect pair                                # Print QR code in terminal
+waconnect pair --phone 919876543210           # Pair with an 8-digit code
+waconnect status                              # Check connection and sync state
+waconnect export --chat "Rahul" --format md   # Export one chat (omit --chat for all)
+waconnect firewall list                       # List hidden chats
+waconnect firewall block "Family Group"       # Hide a chat from AI tools
+waconnect firewall unblock "Family Group"     # Unhide a chat (terminal only)
 waconnect stop                                # Stop the background daemon
 ```
 
@@ -248,25 +205,16 @@ waconnect stop                                # Stop the background daemon
 
 ## Build from Source
 
-Requires the Go toolchain pinned in [`go.mod`](go.mod) (zero CGO / zero system C compiler needed):
+Requires Go (see [`go.mod`](go.mod)), no CGO needed:
 
 ```bash
 CGO_ENABLED=0 go build -o ~/.local/bin/waconnect ./cmd/waconnect
-CGO_ENABLED=0 go test -v ./...
-go test -race ./...
-CGO_ENABLED=0 go test -bench=. -benchmem ./...
+CGO_ENABLED=0 go test ./...
 ```
 
 ---
 
-## Acknowledgments
-
-- [whatsmeow](https://github.com/tulir/whatsmeow) — Pure-Go WhatsApp multi-device protocol client.
-- [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) — Official Go SDK for MCP.
-- [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) — Pure-Go, zero-CGO SQLite driver with FTS5.
-
----
-
 <p align="center">
-  <sub>Built by <a href="https://airaai.in">AiRA Labs</a> · <code>airaai.in</code></sub>
+  Built with <a href="https://github.com/tulir/whatsmeow">whatsmeow</a>, <a href="https://github.com/modelcontextprotocol/go-sdk">go-sdk</a>, and <a href="https://gitlab.com/cznic/sqlite">modernc.org/sqlite</a>.<br />
+  <sub><a href="https://airaai.in">AiRA Labs</a> · <code>airaai.in</code></sub>
 </p>
