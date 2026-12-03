@@ -1,20 +1,20 @@
 <div align="center">
   <br />
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/logo-light.svg" />
-    <img src=".github/assets/logo-light.svg" alt="waconnect" width="68" height="68" />
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/brand-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/brand-lockup-light.svg" />
+    <img src=".github/assets/brand-lockup-light.svg" alt="aira · waconnect" width="320" />
   </picture>
-  <h1>waconnect</h1>
-  <p><em>WhatsApp for every AI agent, locally.</em></p>
+  <br />
+  <p><strong>WhatsApp for every AI agent, locally.</strong></p>
   <p>One static Go binary. Zero dependencies. Inline QR pairing right inside chat.</p>
 </div>
 
 <p align="center">
-  <a href="https://github.com/airalabs-hq/waconnect/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/v/release/airalabs-hq/waconnect?label=release&style=flat&labelColor=18181b&color=27272a" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/v/release/airalabs-hq/waconnect?label=release&style=flat&labelColor=f4f4f5&color=e4e4e7" /><img src="https://img.shields.io/github/v/release/airalabs-hq/waconnect?label=release&style=flat&labelColor=f4f4f5&color=e4e4e7" alt="Latest release" /></picture></a>
-  <a href="https://github.com/airalabs-hq/waconnect/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/downloads/airalabs-hq/waconnect/total?label=downloads&style=flat&labelColor=18181b&color=27272a" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/downloads/airalabs-hq/waconnect/total?label=downloads&style=flat&labelColor=f4f4f5&color=e4e4e7" /><img src="https://img.shields.io/github/downloads/airalabs-hq/waconnect/total?label=downloads&style=flat&labelColor=f4f4f5&color=e4e4e7" alt="Total downloads" /></picture></a>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-27272a?style=flat&labelColor=18181b" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-e4e4e7?style=flat&labelColor=f4f4f5" /><img src="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-e4e4e7?style=flat&labelColor=f4f4f5" alt="macOS, Linux, Windows — Pure Go" /></picture>
-  <a href="https://github.com/airalabs-hq/waconnect/stargazers"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=f4f4f5&labelColor=18181b&color=27272a" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=18181b&labelColor=f4f4f5&color=e4e4e7" /><img src="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=18181b&labelColor=f4f4f5&color=e4e4e7" alt="GitHub Stars" /></picture></a>
+  <a href="https://github.com/airalabs-hq/waconnect/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/v/release/airalabs-hq/waconnect?label=release&style=flat&labelColor=0B0C0F&color=181A1F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/v/release/airalabs-hq/waconnect?label=release&style=flat&labelColor=F4F5F7&color=101114" /><img src="https://img.shields.io/github/v/release/airalabs-hq/waconnect?label=release&style=flat&labelColor=F4F5F7&color=101114" alt="Latest release" /></picture></a>
+  <a href="https://github.com/airalabs-hq/waconnect/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/downloads/airalabs-hq/waconnect/total?label=downloads&style=flat&labelColor=0B0C0F&color=181A1F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/downloads/airalabs-hq/waconnect/total?label=downloads&style=flat&labelColor=F4F5F7&color=101114" /><img src="https://img.shields.io/github/downloads/airalabs-hq/waconnect/total?label=downloads&style=flat&labelColor=F4F5F7&color=101114" alt="Total downloads" /></picture></a>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-181A1F?style=flat&labelColor=0B0C0F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-101114?style=flat&labelColor=F4F5F7" /><img src="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-101114?style=flat&labelColor=F4F5F7" alt="macOS, Linux, Windows — Pure Go" /></picture>
+  <a href="https://github.com/airalabs-hq/waconnect/stargazers"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=F7F8FA&labelColor=0B0C0F&color=181A1F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=101114&labelColor=F4F5F7&color=101114" /><img src="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=101114&labelColor=F4F5F7&color=101114" alt="GitHub Stars" /></picture></a>
 </p>
 
 <p align="center">
@@ -23,6 +23,7 @@
   <a href="#supported-agents">Agents</a> &nbsp;·&nbsp;
   <a href="#mcp-surface">MCP Surface</a> &nbsp;·&nbsp;
   <a href="#performance">Performance</a> &nbsp;·&nbsp;
+  <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
   <a href="#security--privacy">Security</a> &nbsp;·&nbsp;
   <a href="#cli-reference">CLI</a>
 </p>
@@ -30,7 +31,11 @@
 <br />
 
 <div align="center">
-  <img src=".github/assets/demo.gif" alt="waconnect walkthrough: install one binary for every agent, pair via inline QR in chat, inspect privacy-redacted briefs, and approve outgoing replies" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/demo-dark.gif" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/demo-light.gif" />
+    <img src=".github/assets/demo-light.gif" alt="waconnect walkthrough: wire every agent with one binary, pair via inline QR in chat, inspect privacy-redacted briefs, and approve outgoing replies" width="100%" />
+  </picture>
 </div>
 
 <br />
@@ -57,7 +62,7 @@ curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.
 irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
 ```
 
-*(Prefer compiling locally? See [Build from source](#build-from-source) or download release archives from [GitHub Releases](https://github.com/airalabs-hq/waconnect/releases).)*
+Prefer compiling locally? See [Build from source](#build-from-source) or download release archives from [GitHub Releases](https://github.com/airalabs-hq/waconnect/releases).
 
 ### 2. Wire every installed AI agent in one command
 
@@ -65,7 +70,7 @@ irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | i
 ~/.local/bin/waconnect connect --agent auto --json
 ```
 
-This starts the background daemon on `127.0.0.1:18742` (auto-selecting a free loopback port if busy), verifies MCP tools once, and configures every detected host in parallel. Pass `--mode read_only` to restrict an agent strictly to the 4 read-only tools.
+Starts the background daemon on `127.0.0.1:18742` (auto-selecting a free loopback port if busy), verifies MCP tools once, and configures every detected host in parallel. Pass `--mode read_only` to restrict an agent strictly to the 4 read-only tools.
 
 ### 3. Pair WhatsApp inside chat
 
@@ -84,10 +89,10 @@ If a user gave you this repository URL and asked you to **"connect to this"**, r
    - Local clone: `./install.sh`
 2. **Start daemon, verify MCP, and wire agents:**
    `~/.local/bin/waconnect connect --agent auto --json`
-   *(Or specify `--agent claude-code|claude-desktop|cursor|antigravity|codex|gemini-cli|vscode|openclaw` and optionally `--mode read_only`.)*
+   Or specify `--agent claude-code|claude-desktop|cursor|antigravity|codex|gemini-cli|vscode|openclaw` and optionally `--mode read_only`.
 3. **If `"status": "awaiting_qr_scan"`:**
    - Call **`wa_pair`** in chat to display the inline PNG + text QR code (or `wa_pair(phone="<digits>")` for an 8-digit code).
-   - If your host hasn't reloaded MCP tools yet, run `~/.local/bin/waconnect pair` (or `waconnect pair --phone <digits>`), then confirm with `wa_brief` or `~/.local/bin/waconnect status --wait 120s --json`.
+   - If your host has not reloaded MCP tools yet, run `~/.local/bin/waconnect pair` (or `waconnect pair --phone <digits>`), then confirm with `wa_brief` or `~/.local/bin/waconnect status --wait 120s --json`.
 
 Machine-readable guides are bundled in [`llms.txt`](llms.txt) and [`SKILL.md`](SKILL.md).
 
@@ -98,7 +103,7 @@ Machine-readable guides are bundled in [`llms.txt`](llms.txt) and [`SKILL.md`](S
 ## Capabilities
 
 ### Read, Catch Up & Search
-- **1-call inbox brief (`wa_brief`)** — Connection state, sync counts, unreplied 1-on-1 messages (with wait times and inline context), active groups, and recently shared documents or media in ~400 tokens.
+- **1-call inbox brief (`wa_brief`)** — Connection state, sync counts, unreplied 1-on-1 messages (with wait times and inline context), active groups, and recently shared documents or media in `~403` tokens.
 - **Zero-hop thread reading (`wa_chat`)** — Read 1 or up to 5 direct/group conversations in a single call (`chat` or `chats[]`) by fuzzy name, reordered tokens (`"anand work"` → `"Anand (Work)"`), 1–2 character typos, phone digits, JID, or `@lid` — with inline quoted-reply previews `(re "...")` and relative time filters (`24h`, `7d`, `today`, `yesterday`, `YYYY-MM-DD`).
 - **Stemmed full-text & filename search (`wa_search`)** — Local SQLite FTS5 (`porter unicode61`) across message text, captions, and **document filenames** (`"invoice"` finds `invoice_nov.pdf`, `"deploy"` matches `"deployed"`), with chat, contact-resolved sender, message type, date filters, and optional `context_messages=1..5`.
 
@@ -171,11 +176,21 @@ Every capability is consolidated into **8 polymorphic zero-hop tools** (`4` in `
 
 Most WhatsApp MCP servers force an agent to chain **3–5 sequential calls** (`list_chats` → `resolve_contact` → `read_thread` → `get_context`) and double-serialize verbose JSON schemas. `waconnect` is engineered for **1-turn, low-token execution** (measured on Apple M4, `CGO_ENABLED=0`, 2,000-message / 500-contact suite):
 
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/benchmarks-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/benchmarks-light.svg" />
+    <img src=".github/assets/benchmarks-light.svg" alt="waconnect benchmarks: 0.25 ms tools/list, 82.9 ns ResolveChat, 0.37 ms wa_brief" width="100%" />
+  </picture>
+</div>
+
+<br />
+
 | Operation | Latency | Wire / Memory | Design |
 | :--- | :---: | :---: | :--- |
-| `tools/list` (all 8 tools) | **`0.25 ms`** | **`4,397 B`** (~1,100 tok) | Explicit minimal JSON schemas, zero `outputSchema` bloat |
-| `ResolveChat` (fuzzy / typo) | **`82.9 ns`** | **`152 B` · 2 allocs** | Pre-built O(1) in-memory directory + Levenshtein index |
-| `wa_brief` (full HTTP RPC) | **`0.37 ms`** | **`1,613 B`** (~403 tok) | Pre-prepared zero-join SQLite statements, zero `structuredContent` duplication |
+| `tools/list` (all 8 tools) | **`0.25 ms`** | **`4,397 B`** (`~1,100 tok`) | Explicit minimal JSON schemas, zero `outputSchema` bloat |
+| `ResolveChat` (fuzzy / typo) | **`82.9 ns`** | **`152 B` · `2 allocs`** | Pre-built O(1) in-memory directory + Levenshtein index |
+| `wa_brief` (full HTTP RPC) | **`0.37 ms`** | **`1,613 B`** (`~403 tok`) | Pre-prepared zero-join SQLite statements, zero `structuredContent` duplication |
 | `wa_chat` (thread read) | **`0.51 ms`** | **`2,733 B`** | Indexed thread scan + single-lock O(1) contact & group sender resolution |
 | `wa_search` (FTS5 + context) | **`2.34 ms`** | **`1,704 B`** | `porter unicode61` FTS5 across text, captions & filenames + prefix fallback |
 
@@ -229,6 +244,8 @@ waconnect firewall unblock "Family Group"     # Unhide a chat (CLI-only for secu
 waconnect stop                                # Stop the background daemon
 ```
 
+---
+
 ## Build from Source
 
 Requires the Go toolchain pinned in [`go.mod`](go.mod) (zero CGO / zero system C compiler needed):
@@ -247,3 +264,9 @@ CGO_ENABLED=0 go test -bench=. -benchmem ./...
 - [whatsmeow](https://github.com/tulir/whatsmeow) — Pure-Go WhatsApp multi-device protocol client.
 - [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk) — Official Go SDK for MCP.
 - [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) — Pure-Go, zero-CGO SQLite driver with FTS5.
+
+---
+
+<p align="center">
+  <sub>Built by <a href="https://airaai.in">AiRA Labs</a> · <code>airaai.in</code></sub>
+</p>

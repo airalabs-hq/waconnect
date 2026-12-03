@@ -1,63 +1,118 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 272" width="960" height="272" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 412" width="1120" height="412" fill="none" role="img" aria-label="waconnect local architecture — Daylight">
   <defs>
-    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
-      <circle cx="1.5" cy="1.5" r="0.9" fill="#D4D4D0" opacity="0.65"/>
-    </pattern>
+    <linearGradient id="archL-tit" x1="362" y1="74" x2="750" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2026"/>
+      <stop offset="100%" stop-color="#0E0F12"/>
+    </linearGradient>
+    <filter id="archL-cardShadow" x="-10%" y="-10%" width="120%" height="132%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#0F1116" flood-opacity="0.07"/>
+      <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#0F1116" flood-opacity="0.04"/>
+    </filter>
+    <filter id="archL-titShadow" x="-12%" y="-10%" width="124%" height="136%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#08090C" flood-opacity="0.28"/>
+    </filter>
   </defs>
 
-  <!-- Outer studio canvas -->
-  <rect x="0.75" y="0.75" width="958.5" height="270.5" rx="16" fill="#FAFAFA" stroke="#E6E6E3" stroke-width="1.2"/>
-  <rect x="1" y="1" width="958" height="270" rx="16" fill="url(#grid)"/>
+  <!-- Daylight Cool Pearl Canvas (#F5F6F8) -->
+  <rect x="0.5" y="0.5" width="1119" height="411" rx="28" fill="#F5F6F8" stroke="#101114" stroke-opacity="0.08" stroke-width="1"/>
 
-  <!-- Left: WhatsApp Linked Device -->
-  <rect x="28" y="48" width="212" height="176" rx="14" fill="#FFFFFF" stroke="#E5E5E2" stroke-width="1.2"/>
-  <text x="48" y="80" fill="#78787E" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="500">WhatsApp</text>
-  <text x="48" y="104" fill="#111111" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="-0.3">Linked Device</text>
-  <text x="48" y="126" fill="#78787E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11">E2EE · whatsmeow</text>
-  <line x1="48" y1="145" x2="220" y2="145" stroke="#EBEBE8" stroke-width="1"/>
-  <rect x="48" y="162" width="172" height="36" rx="9" fill="#F7F7F5" stroke="#EBEBE8" stroke-width="1"/>
-  <text x="134" y="184" text-anchor="middle" fill="#45454A" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500">Inline QR or 8-digit code</text>
+  <!-- Top Header: Study 06 aira Wordmark (zero shadow, zero glow) -->
+  <g transform="translate(32, 26) scale(0.2353)">
+    <path d="M17.30 68.00 C28.40 68.00 35.40 63.30 37.70 55.50 L38.50 55.50 L38.50 67.00 L52.50 67.00 L52.50 37.60 C52.50 24.50 44.60 15.90 27.90 15.90 C11.40 15.90 1.00 24.50 1.00 36.90 L1.00 37.20 L16.10 37.20 L16.10 36.80 C16.10 31.10 19.20 29.10 26.80 29.10 C34.80 29.10 37.70 30.90 37.70 37.40 L37.70 39.30 L16.20 41.50 C5.50 42.60 0.00 47.20 0.00 54.60 C0.00 63.00 6.50 68.00 17.30 68.00 Z M15.10 53.60 C15.10 51.20 16.70 50.20 20.30 49.90 L37.70 47.90 C37.30 55.00 31.80 57.40 21.60 57.40 C17.20 57.40 15.10 56.30 15.10 53.60 Z M73.90 11.80 L73.90 0.00 L58.90 0.00 L58.90 11.80 Z M73.90 67.00 L73.90 16.90 L58.90 16.90 L58.90 67.00 Z M95.80 67.00 L95.80 38.00 C95.80 31.70 98.20 28.60 104.90 28.60 C111.00 28.60 113.20 31.00 113.20 36.50 L113.20 41.70 L128.20 41.70 L128.20 33.40 C128.20 23.60 123.60 15.90 112.40 15.90 C102.30 15.90 97.00 22.10 95.60 30.20 L94.70 30.20 L94.70 16.90 L80.80 16.90 L80.80 67.00 Z M150.20 68.00 C161.30 68.00 168.30 63.30 170.60 55.50 L171.40 55.50 L171.40 67.00 L185.40 67.00 L185.40 37.60 C185.40 24.50 177.50 15.90 160.80 15.90 C144.30 15.90 133.90 24.50 133.90 36.90 L133.90 37.20 L149.00 37.20 L149.00 36.80 C149.00 31.10 152.10 29.10 159.70 29.10 C167.70 29.10 170.60 30.90 170.60 37.40 L170.60 39.30 L149.10 41.50 C138.40 42.60 132.90 47.20 132.90 54.60 C132.90 63.00 139.40 68.00 150.20 68.00 Z M148.00 53.60 C148.00 51.20 149.60 50.20 153.20 49.90 L170.60 47.90 C170.20 55.00 164.70 57.40 154.50 57.40 C150.10 57.40 148.00 56.30 148.00 53.60 Z" fill="#101114"/>
+  </g>
+  <line x1="90" y1="25" x2="90" y2="43" stroke="#101114" stroke-opacity="0.16" stroke-width="1"/>
+  <text x="104" y="38" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5" font-weight="500" letter-spacing="0.06em">WACONNECT · LOCAL ARCHITECTURE</text>
 
-  <!-- Bidirectional connector: WhatsApp <-> Daemon -->
-  <line x1="242" y1="136" x2="306" y2="136" stroke="#18181B" stroke-width="1.4" stroke-dasharray="4 4"/>
-  <path d="M300 131.5 L307 136 L300 140.5" stroke="#18181B" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-  <path d="M248 131.5 L241 136 L248 140.5" stroke="#18181B" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <circle cx="848" cy="34" r="3.5" fill="#2E7D5B"/>
+  <text x="1088" y="38" text-anchor="end" fill="#4A4E57" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5" font-weight="500" letter-spacing="0.06em" style="font-variant-numeric: tabular-nums;">LOOPBACK ONLY · ZERO CLOUD RELAYS</text>
 
-  <!-- Center: waconnect Local Hub -->
-  <rect x="310" y="24" width="336" height="224" rx="16" fill="#FFFFFF" stroke="#18181B" stroke-width="1.4"/>
-  <text x="332" y="54" fill="#111111" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="650" letter-spacing="-0.3">waconnect daemon</text>
-  <rect x="526" y="38" width="98" height="22" rx="11" fill="#141416"/>
-  <text x="575" y="53" text-anchor="middle" fill="#FFFFFF" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5" font-weight="600">100% local</text>
-  <text x="332" y="75" fill="#78787E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="11">http://127.0.0.1:18742/mcp</text>
+  <line x1="32" y1="56" x2="1088" y2="56" stroke="#101114" stroke-opacity="0.08" stroke-width="1"/>
 
-  <!-- Three crisp inner architecture layers -->
-  <rect x="332" y="92" width="292" height="40" rx="9" fill="#F7F7F5" stroke="#EBEBE8" stroke-width="1"/>
-  <text x="346" y="116" fill="#111111" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="550">SQLite WAL &amp; FTS5</text>
-  <text x="610" y="116" text-anchor="end" fill="#78787E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">media cache</text>
+  <!-- 01 · Left Ceramic White Concentric Card (R_outer 28 = R_inner 18 + Bezel 10) -->
+  <g filter="url(#archL-cardShadow)">
+    <rect x="32" y="88" width="268" height="258" rx="28" fill="#FFFFFF" stroke="#101114" stroke-opacity="0.07" stroke-width="1"/>
+  </g>
+  <text x="54" y="118" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.06em">01 / LINKED DEVICE</text>
+  <text x="54" y="148" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="22" font-weight="500" letter-spacing="-0.03em">WhatsApp</text>
+  <text x="54" y="169" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400">E2EE · whatsmeow</text>
 
-  <rect x="332" y="140" width="292" height="40" rx="9" fill="#F7F7F5" stroke="#EBEBE8" stroke-width="1"/>
-  <text x="346" y="164" fill="#111111" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="550">O(1) Fuzzy Directory</text>
-  <text x="610" y="164" text-anchor="end" fill="#78787E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">82.9 ns</text>
+  <!-- Concentric Recessed Tray (10px bezel -> rx=18) -->
+  <rect x="42" y="190" width="248" height="146" rx="18" fill="#F4F5F7"/>
+  <text x="58" y="222" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12" font-weight="400">Pairing</text>
+  <text x="274" y="222" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="500">QR / 8-digit</text>
+  <line x1="58" y1="238" x2="274" y2="238" stroke="#101114" stroke-opacity="0.07" stroke-width="1"/>
+  <text x="58" y="266" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12" font-weight="400">Protocol</text>
+  <text x="274" y="266" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="500">Multi-Device</text>
+  <line x1="58" y1="282" x2="274" y2="282" stroke="#101114" stroke-opacity="0.07" stroke-width="1"/>
+  <text x="58" y="310" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12" font-weight="400">Sync</text>
+  <text x="274" y="310" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="500">History · Media</text>
 
-  <rect x="332" y="188" width="292" height="40" rx="9" fill="#F7F7F5" stroke="#EBEBE8" stroke-width="1"/>
-  <text x="346" y="212" fill="#111111" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="550">Firewall &amp; OTP Scrub</text>
-  <text x="610" y="212" text-anchor="end" fill="#78787E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">scoped auth</text>
+  <!-- Bidirectional Connector: Linked Device <-> Daemon -->
+  <text x="331" y="205" text-anchor="middle" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">E2EE WS</text>
+  <line x1="306" y1="217" x2="356" y2="217" stroke="#101114" stroke-opacity="0.45" stroke-width="1.3"/>
+  <path d="M350 212.5 L357 217 L350 221.5" stroke="#101114" stroke-opacity="0.55" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M312 212.5 L305 217 L312 221.5" stroke="#101114" stroke-opacity="0.55" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
 
-  <!-- Clean Bezier Connectors: Daemon -> Agents -->
-  <path d="M646 98 C676 98, 676 80, 704 80" stroke="#A1A1AA" stroke-width="1.4" fill="none"/>
-  <path d="M699 75.5 L706 80 L699 84.5" stroke="#A1A1AA" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-  <path d="M646 174 C676 174, 676 192, 704 192" stroke="#A1A1AA" stroke-width="1.4" fill="none"/>
-  <path d="M699 187.5 L706 192 L699 196.5" stroke="#A1A1AA" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <!-- 02 · Center Anodized Black Titanium Contrast Core (R_outer 28 = R_inner 18 + Bezel 10) -->
+  <g filter="url(#archL-titShadow)">
+    <rect x="362" y="74" width="388" height="286" rx="28" fill="url(#archL-tit)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
+  </g>
+  <!-- Top 1px Specular Rim -->
+  <line x1="392" y1="75" x2="720" y2="75" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1"/>
 
-  <!-- Right Top: Streamable HTTP -->
-  <rect x="708" y="30" width="224" height="100" rx="14" fill="#FFFFFF" stroke="#E5E5E2" stroke-width="1.2"/>
-  <text x="726" y="56" fill="#78787E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">Streamable HTTP</text>
-  <text x="726" y="82" fill="#111111" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="550">Claude Code · Cursor</text>
-  <text x="726" y="104" fill="#45454A" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Gemini CLI · VS Code · OpenClaw</text>
+  <text x="384" y="104" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.06em">02 / LOCAL DAEMON</text>
+  <circle cx="652" cy="100" r="3.5" fill="#5CC497"/>
+  <text x="728" y="104" text-anchor="end" fill="#A4A8B2" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.06em">100% LOCAL</text>
 
-  <!-- Right Bottom: Self-Healing Stdio Proxy -->
-  <rect x="708" y="142" width="224" height="100" rx="14" fill="#FFFFFF" stroke="#E5E5E2" stroke-width="1.2"/>
-  <text x="726" y="168" fill="#78787E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace" font-size="10.5">stdio proxy · env token</text>
-  <text x="726" y="194" fill="#111111" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="550">Antigravity 2.0 · Codex</text>
-  <text x="726" y="216" fill="#45454A" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Claude Desktop · Any MCP Host</text>
+  <text x="384" y="135" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="23" font-weight="500" letter-spacing="-0.03em">waconnect serve</text>
+  <text x="384" y="156" fill="#A4A8B2" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400" style="font-variant-numeric: tabular-nums;">http://127.0.0.1:18742/mcp</text>
+
+  <!-- Single Concentric Recessed Dark Tray (#0B0C0F, 10px bezel -> rx=18) -->
+  <rect x="372" y="176" width="368" height="174" rx="18" fill="#0B0C0F" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1"/>
+  <text x="390" y="207" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="500">SQLite WAL &amp; FTS5</text>
+  <text x="722" y="207" text-anchor="end" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11" style="font-variant-numeric: tabular-nums;">porter · media cache</text>
+  <line x1="390" y1="221" x2="722" y2="221" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
+
+  <text x="390" y="248" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="500">O(1) Fuzzy Directory</text>
+  <text x="722" y="248" text-anchor="end" fill="#5CC497" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11" font-weight="500" style="font-variant-numeric: tabular-nums;">82.9 ns · 2 allocs</text>
+  <line x1="390" y1="262" x2="722" y2="262" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
+
+  <text x="390" y="289" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="500">Firewall &amp; OTP Scrub</text>
+  <text x="722" y="289" text-anchor="end" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">CLI-only unblock</text>
+  <line x1="390" y1="303" x2="722" y2="303" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
+
+  <text x="390" y="330" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="500">Scoped Bearer Auth</text>
+  <text x="722" y="330" text-anchor="end" fill="#7CA3E8" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11">read_only · read_send</text>
+
+  <!-- Bezier Connectors: Daemon -> Agent Transports -->
+  <path d="M750 176 C782 176, 782 144, 811 144" stroke="#101114" stroke-opacity="0.34" stroke-width="1.3"/>
+  <path d="M805 139.5 L812 144 L805 148.5" stroke="#101114" stroke-opacity="0.48" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="782" y="135" text-anchor="middle" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">HTTP</text>
+
+  <path d="M750 258 C782 258, 782 290, 811 290" stroke="#101114" stroke-opacity="0.34" stroke-width="1.3"/>
+  <path d="M805 285.5 L812 290 L805 294.5" stroke="#101114" stroke-opacity="0.48" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="782" y="307" text-anchor="middle" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">STDIO</text>
+
+  <!-- 03A · Right Top Companion Tile (rx=24, Ceramic White) -->
+  <g filter="url(#archL-cardShadow)">
+    <rect x="816" y="78" width="272" height="132" rx="24" fill="#FFFFFF" stroke="#101114" stroke-opacity="0.07" stroke-width="1"/>
+  </g>
+  <text x="838" y="108" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.06em">03A / STREAMABLE HTTP</text>
+  <text x="838" y="138" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="15.5" font-weight="500" letter-spacing="-0.02em">Claude Code · Cursor</text>
+  <text x="838" y="160" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="400">Gemini CLI · VS Code · OpenClaw</text>
+  <text x="838" y="190" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5">Authorization: Bearer</text>
+
+  <!-- 03B · Right Bottom Companion Tile (rx=24, Ceramic White) -->
+  <g filter="url(#archL-cardShadow)">
+    <rect x="816" y="224" width="272" height="132" rx="24" fill="#FFFFFF" stroke="#101114" stroke-opacity="0.07" stroke-width="1"/>
+  </g>
+  <text x="838" y="254" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.06em">03B / SELF-HEALING STDIO</text>
+  <text x="838" y="284" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="15.5" font-weight="500" letter-spacing="-0.02em">Antigravity 2.0 · Codex</text>
+  <text x="838" y="306" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="400">Claude Desktop · Any MCP Host</text>
+  <text x="838" y="336" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10.5">WACONNECT_TOKEN env · auto-start</text>
+
+  <!-- Footer Specification Strip -->
+  <line x1="32" y1="376" x2="1088" y2="376" stroke="#101114" stroke-opacity="0.08" stroke-width="1"/>
+  <text x="32" y="396" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">AIRA DESIGN SYSTEM V1.0 · PURE CERAMIC WHITE &amp; ANODIZED BLACK TITANIUM</text>
+  <text x="1088" y="396" text-anchor="end" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">CGO_ENABLED=0 · PURE GO · AIRAAI.IN</text>
 </svg>

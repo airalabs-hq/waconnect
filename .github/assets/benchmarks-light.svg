@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 248" width="1120" height="248" fill="none" role="img" aria-label="waconnect performance benchmarks — Daylight">
+  <defs>
+    <linearGradient id="bmL-tit" x1="390" y1="26" x2="730" y2="222" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2026"/>
+      <stop offset="100%" stop-color="#0E0F12"/>
+    </linearGradient>
+    <filter id="bmL-cardShadow" x="-10%" y="-14%" width="120%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#0F1116" flood-opacity="0.07"/>
+      <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#0F1116" flood-opacity="0.04"/>
+    </filter>
+    <filter id="bmL-titShadow" x="-12%" y="-14%" width="124%" height="145%">
+      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#08090C" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Daylight Cool Pearl Canvas (#F5F6F8) -->
+  <rect x="0.5" y="0.5" width="1119" height="247" rx="28" fill="#F5F6F8" stroke="#101114" stroke-opacity="0.08" stroke-width="1"/>
+
+  <!-- Card 01 · Pure Ceramic White -->
+  <g filter="url(#bmL-cardShadow)">
+    <rect x="32" y="26" width="340" height="196" rx="28" fill="#FFFFFF" stroke="#101114" stroke-opacity="0.07" stroke-width="1"/>
+  </g>
+  <text x="54" y="56" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.06em">TOOLS/LIST · 8 TOOLS</text>
+  <circle cx="346" cy="52" r="3.5" fill="#2E7D5B"/>
+  <text x="54" y="114" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="44" font-weight="500" letter-spacing="-0.04em" style="font-variant-numeric: tabular-nums;">0.25 ms</text>
+
+  <!-- Recessed Fact Tray (10px bezel -> rx=18) -->
+  <rect x="42" y="142" width="320" height="70" rx="18" fill="#F4F5F7"/>
+  <text x="58" y="166" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.05em">WIRE PAYLOAD</text>
+  <text x="58" y="193" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="13.5" font-weight="500" style="font-variant-numeric: tabular-nums;">4,397 B</text>
+  <text x="346" y="166" text-anchor="end" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.05em">CONTEXT COST</text>
+  <text x="346" y="193" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="13.5" font-weight="500" style="font-variant-numeric: tabular-nums;">~1,100 tok</text>
+
+  <!-- Card 02 · Anodized Black Titanium (Contrast Polarity Flip) -->
+  <g filter="url(#bmL-titShadow)">
+    <rect x="390" y="26" width="340" height="196" rx="28" fill="url(#bmL-tit)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
+  </g>
+  <line x1="420" y1="27" x2="700" y2="27" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1"/>
+  <text x="412" y="56" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.06em">RESOLVECHAT · O(1) FUZZY</text>
+  <circle cx="704" cy="52" r="3.5" fill="#5CC497"/>
+  <text x="412" y="114" fill="#F7F8FA" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="44" font-weight="500" letter-spacing="-0.04em" style="font-variant-numeric: tabular-nums;">82.9 ns</text>
+
+  <!-- Recessed Dark Tray (#0B0C0F, 10px bezel -> rx=18) -->
+  <rect x="400" y="142" width="320" height="70" rx="18" fill="#0B0C0F" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1"/>
+  <text x="416" y="166" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.05em">MEMORY</text>
+  <text x="416" y="193" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="13.5" font-weight="500" style="font-variant-numeric: tabular-nums;">152 B</text>
+  <text x="704" y="166" text-anchor="end" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.05em">ALLOCATIONS</text>
+  <text x="704" y="193" text-anchor="end" fill="#5CC497" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="13.5" font-weight="500" style="font-variant-numeric: tabular-nums;">2 allocs</text>
+
+  <!-- Card 03 · Pure Ceramic White -->
+  <g filter="url(#bmL-cardShadow)">
+    <rect x="748" y="26" width="340" height="196" rx="28" fill="#FFFFFF" stroke="#101114" stroke-opacity="0.07" stroke-width="1"/>
+  </g>
+  <text x="770" y="56" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.06em">WA_BRIEF · FULL HTTP RPC</text>
+  <circle cx="1062" cy="52" r="3.5" fill="#2E7D5B"/>
+  <text x="770" y="114" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="44" font-weight="500" letter-spacing="-0.04em" style="font-variant-numeric: tabular-nums;">0.37 ms</text>
+
+  <!-- Recessed Fact Tray (10px bezel -> rx=18) -->
+  <rect x="758" y="142" width="320" height="70" rx="18" fill="#F4F5F7"/>
+  <text x="774" y="166" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.05em">WIRE PAYLOAD</text>
+  <text x="774" y="193" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="13.5" font-weight="500" style="font-variant-numeric: tabular-nums;">1,613 B</text>
+  <text x="1062" y="166" text-anchor="end" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.05em">CONTEXT COST</text>
+  <text x="1062" y="193" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="13.5" font-weight="500" style="font-variant-numeric: tabular-nums;">~403 tok</text>
+</svg>
