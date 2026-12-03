@@ -100,3 +100,62 @@ func TestConfigureTargetsPreservesExistingConfigs(t *testing.T) {
 		t.Fatalf("expected legacy antigravity fallback at %s, got %+v", legacyPath, legacyRes)
 	}
 }
+
+func TestConfigureExtendedAgentTargets(t *testing.T) {
+	home := t.TempDir()
+	const exe = "/usr/local/bin/waconnect"
+	const url = "http://127.0.0.1:18742/mcp"
+
+	jsonTargets := []struct {
+		target  string
+		alias   string
+		rootKey string
+		tokKey  string
+	}{
+		{"windsurf", "codeium", "mcpServers", "WACONNECT_TOKEN"},
+		{"opencode", "open-code", "mcp", "WACONNECT_TOKEN"},
+		{"zed", "zed-editor", "context_servers", "WACONNECT_TOKEN"},
+		{"cline", "claude-dev", "mcpServers", "WACONNECT_TOKEN"},
+		{"kiro", "aws-kiro", "mcpServers", "WACONNECT_TOKEN"},
+		{"trae", "trae-ide", "mcpServers", "WACONNECT_TOKEN"},
+		{"roo-code", "roo", "mcpServers", "WACONNECT_TOKEN"},
+		{"amp", "ampcode", "amp.mcpServers", "WACONNECT_TOKEN"},
+		{"lmstudio", "lm-studio", "mcpServers", "WACONNECT_TOKEN"},
+	}
+
+	for _, tc := range jsonTargets {
+		res := setup.ConfigureTarget(tc.alias, home, exe, url, "wac_"+tc.target, false)
+		if !res.Applied || res.Error != "" || res.Agent != tc.target {
+			t.Fatalf("%s (%s) configure failed: %+v", tc.target, tc.alias, res)
+		}
+		raw, err := os.ReadFile(res.ConfigPath)
+		if err != nil {
+			t.Fatalf("%s missing config file %s: %v", tc.target, res.ConfigPath, err)
+		}
+		var doc map[string]map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("%s invalid JSON in %s: %v\n%s", tc.target, res.ConfigPath, err, string(raw))
+		}
+		if _, ok := doc[tc.rootKey]["whatsapp"]; !ok {
+			t.Fatalf("%s missing %s.whatsapp in %s:\n%s", tc.target, tc.rootKey, res.ConfigPath, string(raw))
+		}
+		if !strings.Contains(string(raw), "wac_"+tc.target) || !strings.Contains(string(raw), tc.tokKey) {
+			t.Fatalf("%s missing env token in %s:\n%s", tc.target, res.ConfigPath, string(raw))
+		}
+	}
+
+	// Goose YAML: preserves existing extensions and updates idempotently.
+	gooseRes1 := setup.ConfigureTarget("block-goose", home, exe, url, "wac_goose_1", false)
+	if !gooseRes1.Applied || gooseRes1.Error != "" || gooseRes1.Agent != "goose" {
+		t.Fatalf("goose initial configure failed: %+v", gooseRes1)
+	}
+	// Prepend existing key + extension and ensure re-running preserves it without duplicating whatsapp.
+	_ = os.WriteFile(gooseRes1.ConfigPath, []byte("GOOSE_PROVIDER: anthropic\nextensions:\n  developer:\n    enabled: true\n"), 0o600)
+	_ = setup.ConfigureTarget("goose", home, exe, url, "wac_goose_2", false)
+	_ = setup.ConfigureTarget("goose", home, exe, url, "wac_goose_3", false)
+	gooseRaw, _ := os.ReadFile(gooseRes1.ConfigPath)
+	s := string(gooseRaw)
+	if !strings.Contains(s, "GOOSE_PROVIDER: anthropic") || !strings.Contains(s, "  developer:") || strings.Count(s, "  whatsapp:") != 1 || !strings.Contains(s, "wac_goose_3") {
+		t.Fatalf("goose YAML not preserved/updated cleanly:\n%s", s)
+	}
+}

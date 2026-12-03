@@ -57,6 +57,8 @@ type TargetResult struct {
 var SupportedTargets = []string{
 	"claude-code", "claude-desktop", "cursor", "antigravity",
 	"codex", "gemini-cli", "vscode", "openclaw",
+	"windsurf", "opencode", "zed", "cline", "kiro",
+	"trae", "roo-code", "amp", "goose", "lmstudio",
 }
 
 func DefaultDataDir() (string, error) {
@@ -332,6 +334,36 @@ func DetectInstalledTargets(home string) []string {
 	if _, err := exec.LookPath("openclaw"); err == nil || dirExists(filepath.Join(home, ".openclaw")) {
 		add("openclaw")
 	}
+	if dirExists(filepath.Join(home, ".codeium", "windsurf")) {
+		add("windsurf")
+	}
+	if _, err := exec.LookPath("opencode"); err == nil || dirExists(filepath.Join(home, ".config", "opencode")) {
+		add("opencode")
+	}
+	if _, err := exec.LookPath("zed"); err == nil || dirExists(filepath.Dir(zedConfigPath(home))) {
+		add("zed")
+	}
+	if clineInstalled(home) {
+		add("cline")
+	}
+	if _, err := exec.LookPath("kiro"); err == nil || dirExists(filepath.Join(home, ".kiro")) {
+		add("kiro")
+	}
+	if dirExists(filepath.Dir(traeMCPConfigPath(home))) {
+		add("trae")
+	}
+	if dirExists(filepath.Dir(filepath.Dir(rooCodeMCPConfigPath(home)))) {
+		add("roo-code")
+	}
+	if _, err := exec.LookPath("amp"); err == nil || dirExists(filepath.Join(home, ".config", "amp")) {
+		add("amp")
+	}
+	if _, err := exec.LookPath("goose"); err == nil || dirExists(filepath.Dir(gooseConfigPath(home))) {
+		add("goose")
+	}
+	if dirExists(filepath.Join(home, ".lmstudio")) {
+		add("lmstudio")
+	}
 	if len(found) == 0 {
 		found = append(found, "generic")
 	}
@@ -444,6 +476,137 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 			}
 		}
 
+	case "windsurf":
+		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".codeium", "windsurf", "mcp_config.json")
+		res.ReloadHint = "Refresh MCP servers in Windsurf Cascade."
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "opencode":
+		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".config", "opencode", "opencode.json")
+		res.ReloadHint = "Start a new OpenCode session."
+		entry := map[string]any{
+			"type":        "local",
+			"command":     []string{exePath, "stdio"},
+			"environment": map[string]string{"WACONNECT_TOKEN": token},
+			"enabled":     true,
+		}
+		res.StdioConfig = entry
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcp", "whatsapp", entry); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "zed":
+		res.Transport, res.ConfigPath = "stdio", zedConfigPath(home)
+		res.ReloadHint = "Restart Zed or reload context servers in Assistant."
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "context_servers", "whatsapp", stdioSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "cline":
+		res.Transport, res.ConfigPath = "stdio", clineMCPConfigPath(home)
+		res.ReloadHint = "Reload MCP Servers in Cline."
+		entry := map[string]any{
+			"command":  exePath,
+			"args":     []string{"stdio"},
+			"env":      map[string]string{"WACONNECT_TOKEN": token},
+			"disabled": false,
+		}
+		res.StdioConfig = entry
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", entry); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "kiro":
+		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".kiro", "settings", "mcp.json")
+		res.ReloadHint = "Reconnect MCP servers in Kiro."
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "trae":
+		res.Transport, res.ConfigPath = "stdio", traeMCPConfigPath(home)
+		res.ReloadHint = "Reload MCP servers in Trae."
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "roo-code":
+		res.Transport, res.ConfigPath = "stdio", rooCodeMCPConfigPath(home)
+		res.ReloadHint = "Reload MCP Servers in Roo Code."
+		entry := map[string]any{
+			"command":  exePath,
+			"args":     []string{"stdio"},
+			"env":      map[string]string{"WACONNECT_TOKEN": token},
+			"disabled": false,
+		}
+		res.StdioConfig = entry
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", entry); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "amp":
+		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".config", "amp", "settings.json")
+		res.ReloadHint = "Start a new Amp session."
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "amp.mcpServers", "whatsapp", stdioSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "goose":
+		res.Transport, res.ConfigPath = "stdio", gooseConfigPath(home)
+		res.ReloadHint = "Start a new Goose session."
+		if !dryRun {
+			if err := upsertGooseYAML(res.ConfigPath, exePath, token); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
+	case "lmstudio":
+		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".lmstudio", "mcp.json")
+		res.ReloadHint = "Reload MCP servers in LM Studio."
+		if !dryRun {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Applied = true
+			}
+		}
+
 	default:
 		res.Transport = "http"
 		res.ReloadHint = "Add http_config or stdio_config to your agent's MCP config."
@@ -463,6 +626,26 @@ func normalizeTarget(t string) string {
 		return "vscode"
 	case "agy":
 		return "antigravity"
+	case "codeium":
+		return "windsurf"
+	case "open-code", "open_code":
+		return "opencode"
+	case "zed-editor":
+		return "zed"
+	case "claude-dev":
+		return "cline"
+	case "aws-kiro":
+		return "kiro"
+	case "trae-ide":
+		return "trae"
+	case "roo", "roocode", "roo_code":
+		return "roo-code"
+	case "ampcode", "sourcegraph-amp":
+		return "amp"
+	case "block-goose":
+		return "goose"
+	case "lm-studio", "lm_studio":
+		return "lmstudio"
 	case "":
 		return "generic"
 	default:
@@ -496,18 +679,127 @@ func claudeDesktopConfigPath(home string) string {
 	}
 }
 
-func vscodeMCPConfigPath(home string) string {
+func vscodeUserDir(home string) string {
 	switch runtime.GOOS {
 	case "darwin":
-		return filepath.Join(home, "Library", "Application Support", "Code", "User", "mcp.json")
+		return filepath.Join(home, "Library", "Application Support", "Code", "User")
 	case "windows":
 		if appData := os.Getenv("APPDATA"); appData != "" {
-			return filepath.Join(appData, "Code", "User", "mcp.json")
+			return filepath.Join(appData, "Code", "User")
 		}
-		return filepath.Join(home, "AppData", "Roaming", "Code", "User", "mcp.json")
+		return filepath.Join(home, "AppData", "Roaming", "Code", "User")
 	default:
-		return filepath.Join(home, ".config", "Code", "User", "mcp.json")
+		return filepath.Join(home, ".config", "Code", "User")
 	}
+}
+
+func vscodeMCPConfigPath(home string) string {
+	return filepath.Join(vscodeUserDir(home), "mcp.json")
+}
+
+func zedConfigPath(home string) string {
+	if runtime.GOOS == "windows" {
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			return filepath.Join(appData, "Zed", "settings.json")
+		}
+		return filepath.Join(home, "AppData", "Roaming", "Zed", "settings.json")
+	}
+	return filepath.Join(home, ".config", "zed", "settings.json")
+}
+
+func clineInstalled(home string) bool {
+	if dirExists(filepath.Join(home, ".cline", "data")) {
+		return true
+	}
+	return dirExists(filepath.Join(vscodeUserDir(home), "globalStorage", "saoudrizwan.claude-dev"))
+}
+
+func clineMCPConfigPath(home string) string {
+	vscodePath := filepath.Join(vscodeUserDir(home), "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json")
+	if fileExists(vscodePath) || dirExists(filepath.Dir(filepath.Dir(vscodePath))) {
+		return vscodePath
+	}
+	return filepath.Join(home, ".cline", "data", "settings", "cline_mcp_settings.json")
+}
+
+func rooCodeMCPConfigPath(home string) string {
+	return filepath.Join(vscodeUserDir(home), "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json")
+}
+
+func traeMCPConfigPath(home string) string {
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "Trae", "User", "mcp.json")
+	case "windows":
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			return filepath.Join(appData, "Trae", "User", "mcp.json")
+		}
+		return filepath.Join(home, "AppData", "Roaming", "Trae", "User", "mcp.json")
+	default:
+		return filepath.Join(home, ".config", "Trae", "User", "mcp.json")
+	}
+}
+
+func gooseConfigPath(home string) string {
+	if runtime.GOOS == "windows" {
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			return filepath.Join(appData, "Block", "goose", "config", "config.yaml")
+		}
+		return filepath.Join(home, "AppData", "Roaming", "Block", "goose", "config", "config.yaml")
+	}
+	return filepath.Join(home, ".config", "goose", "config.yaml")
+}
+
+func upsertGooseYAML(path, exePath, token string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	const beginMarker = "  # BEGIN waconnect"
+	const endMarker = "  # END waconnect"
+	block := fmt.Sprintf(
+		"%s\n  whatsapp:\n    name: whatsapp\n    type: stdio\n    cmd: %q\n    args:\n      - stdio\n    envs:\n      WACONNECT_TOKEN: %q\n    enabled: true\n    timeout: 300\n%s\n",
+		beginMarker, exePath, token, endMarker,
+	)
+
+	existing := ""
+	if raw, err := os.ReadFile(path); err == nil {
+		existing = string(raw)
+	}
+	if start := strings.Index(existing, beginMarker); start != -1 {
+		if end := strings.Index(existing[start:], endMarker); end != -1 {
+			endIdx := start + end + len(endMarker)
+			if endIdx < len(existing) && existing[endIdx] == '\n' {
+				endIdx++
+			}
+			return atomicWriteFile(path, []byte(existing[:start]+block+existing[endIdx:]), 0o600)
+		}
+	}
+	if idx := findYAMLTopKey(existing, "extensions:"); idx != -1 {
+		lineEnd := strings.IndexByte(existing[idx:], '\n')
+		if lineEnd == -1 {
+			return atomicWriteFile(path, []byte(existing+"\n"+block), 0o600)
+		}
+		insertAt := idx + lineEnd + 1
+		return atomicWriteFile(path, []byte(existing[:insertAt]+block+existing[insertAt:]), 0o600)
+	}
+	if existing != "" && !strings.HasSuffix(existing, "\n") {
+		existing += "\n"
+	}
+	if existing != "" {
+		existing += "\n"
+	}
+	return atomicWriteFile(path, []byte(existing+"extensions:\n"+block), 0o600)
+}
+
+func findYAMLTopKey(doc, key string) int {
+	offset := 0
+	for _, line := range strings.Split(doc, "\n") {
+		if strings.HasPrefix(line, key) {
+			return offset
+		}
+		offset += len(line) + 1
+	}
+	return -1
 }
 
 func upsertJSON(path, rootKey, name string, entry map[string]any) error {

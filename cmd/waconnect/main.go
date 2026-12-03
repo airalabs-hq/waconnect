@@ -151,7 +151,7 @@ func cmdServe(args []string) error {
 
 func cmdConnect(args []string) error {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
-	agentFlag := fs.String("agent", "auto", "Target AI agent: auto, all, claude-code, claude-desktop, cursor, antigravity, codex, gemini-cli, vscode, openclaw, or custom name")
+	agentFlag := fs.String("agent", "auto", "Target AI agent: auto, all, "+strings.Join(setup.SupportedTargets, ", ")+", or custom name")
 	mode := fs.String("mode", "read_send", "Permission scope: read_send (default) or read_only")
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
 	addr := fs.String("addr", "", "Loopback bind address")
