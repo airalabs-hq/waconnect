@@ -1,9 +1,9 @@
 <div align="center">
   <br />
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/logo-light.svg" />
-    <img src=".github/assets/logo-light.svg" alt="waconnect" width="68" height="68" />
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/header-lockup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/header-lockup-light.svg" />
+    <img src=".github/assets/header-lockup-light.svg" alt="aira · waconnect" width="236" height="60" />
   </picture>
   <h1>waconnect</h1>
   <p><strong>WhatsApp for your local AI agents, over MCP.</strong></p>
