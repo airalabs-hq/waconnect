@@ -119,18 +119,17 @@ Also exposes MCP resources (`whatsapp://status`, `whatsapp://brief`, `whatsapp:/
 
 ## Agents
 
-`waconnect connect --agent auto` configures installed hosts without touching your other MCP servers:
+`waconnect connect --agent auto` configures every installed host without touching your other MCP servers:
 
-| | Agent | Transport | Config Path |
-| :---: | :--- | :--- | :--- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents/claudecode-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/agents/claudecode-light.svg" /><img src=".github/assets/agents/claudecode-light.svg" alt="Claude Code" width="18" height="18" /></picture> | **Claude Code** | HTTP | `~/.claude.json` |
-| <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents/antigravity-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/agents/antigravity-light.svg" /><img src=".github/assets/agents/antigravity-light.svg" alt="Antigravity 2.0+" width="18" height="18" /></picture> | **Antigravity 2.0+** | `stdio` | `~/.gemini/config/mcp_config.json` |
-| <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents/cursor-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/agents/cursor-light.svg" /><img src=".github/assets/agents/cursor-light.svg" alt="Cursor" width="18" height="18" /></picture> | **Cursor** | HTTP | `~/.cursor/mcp.json` |
-| <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents/claude-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/agents/claude-light.svg" /><img src=".github/assets/agents/claude-light.svg" alt="Claude Desktop" width="18" height="18" /></picture> | **Claude Desktop** | `stdio` | `~/Library/Application Support/Claude/claude_desktop_config.json` |
-| <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents/codex-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/agents/codex-light.svg" /><img src=".github/assets/agents/codex-light.svg" alt="Codex" width="18" height="18" /></picture> | **Codex** | `stdio` | `~/.codex/config.toml` |
-| <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents/gemini-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/agents/gemini-light.svg" /><img src=".github/assets/agents/gemini-light.svg" alt="Gemini CLI" width="18" height="18" /></picture> | **Gemini CLI** | HTTP | `~/.gemini/settings.json` |
-| <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents/githubcopilot-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/agents/githubcopilot-light.svg" /><img src=".github/assets/agents/githubcopilot-light.svg" alt="VS Code Copilot" width="18" height="18" /></picture> | **VS Code Copilot** | HTTP | `.../Code/User/mcp.json` |
-| <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents/openclaw-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/agents/openclaw-light.svg" /><img src=".github/assets/agents/openclaw-light.svg" alt="OpenClaw" width="18" height="18" /></picture> | **OpenClaw** | HTTP | `~/.openclaw/mcp.json` |
+<div align="center">
+  <br />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents-strip-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/agents-strip-light.svg" />
+    <img src=".github/assets/agents-strip-light.svg" alt="Claude Code, Antigravity, Cursor, Claude Desktop, Codex, Gemini CLI, VS Code, OpenClaw" width="100%" />
+  </picture>
+  <br />
+</div>
 
 Using another MCP client? Run `waconnect connect --no-write --json` to print a ready-to-paste config snippet.
 
