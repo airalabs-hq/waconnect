@@ -123,7 +123,7 @@ Also exposes MCP resources (`whatsapp://status`, `whatsapp://brief`, `whatsapp:/
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents-strip-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/agents-strip-light.svg" />
-    <img src=".github/assets/agents-strip-light.svg" alt="Claude Code, Antigravity, Cursor, Claude Desktop, Codex, Gemini CLI, VS Code, OpenClaw" width="382" height="44" />
+    <img src=".github/assets/agents-strip-light.svg" alt="Claude Code, Antigravity, Cursor, Claude Desktop, Codex, Gemini CLI, VS Code, OpenClaw" width="560" height="65" />
   </picture>
 </p>
 
