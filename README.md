@@ -1,11 +1,11 @@
 <div align="center">
   <br />
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/brand-lockup-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/brand-lockup-light.svg" />
-    <img src=".github/assets/brand-lockup-light.svg" alt="aira · waconnect" width="320" />
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/logo-light.svg" />
+    <img src=".github/assets/logo-light.svg" alt="waconnect" width="68" height="68" />
   </picture>
-  <br />
+  <h1>waconnect</h1>
   <p><strong>WhatsApp for your local AI agents, over MCP.</strong></p>
   <p>One Go binary. Runs on your machine. Pair with a QR code right inside chat.</p>
 </div>
