@@ -119,6 +119,8 @@ Also exposes MCP resources (`whatsapp://status`, `whatsapp://brief`, `whatsapp:/
 
 ## Agents
 
+<p align="center">Currently available to</p>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents-strip-dark.svg" />
@@ -127,7 +129,9 @@ Also exposes MCP resources (`whatsapp://status`, `whatsapp://brief`, `whatsapp:/
   </picture>
 </p>
 
-`waconnect connect --agent auto` detects and configures all 18 supported hosts automatically without touching your other MCP servers.
+<p align="center">
+  <code>waconnect connect --agent auto</code> detects and configures all 18 supported hosts automatically without touching your other MCP servers.
+</p>
 
 <p align="center">
   <picture>
