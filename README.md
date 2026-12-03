@@ -39,7 +39,7 @@
 
 <br />
 
-`waconnect` links your personal WhatsApp account as a local Linked Device and exposes it over MCP to Claude Code, Antigravity, Cursor, Claude Desktop, Codex, Gemini CLI, VS Code, and OpenClaw.
+`waconnect` links your personal WhatsApp account as a local Linked Device and exposes it over MCP to Claude Code, Antigravity, Cursor, Codex, Windsurf, Zed, OpenCode, and 11 more local AI hosts.
 
 No Node, Python, Docker, browser automation, or web UI. Your messages stay in a local SQLite database on your machine.
 
@@ -123,11 +123,11 @@ Also exposes MCP resources (`whatsapp://status`, `whatsapp://brief`, `whatsapp:/
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/agents-strip-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/agents-strip-light.svg" />
-    <img src=".github/assets/agents-strip-light.svg" alt="Claude Code, Antigravity, Cursor, Claude Desktop, Codex, Gemini CLI, VS Code, OpenClaw" width="560" height="65" />
+    <img src=".github/assets/agents-strip-light.svg" alt="18 supported AI agents: Claude Code, Antigravity, Cursor, Claude Desktop, Codex, Gemini CLI, VS Code, OpenClaw, Windsurf, OpenCode, Zed, Cline, Kiro, Trae, Roo Code, Amp, Goose, LM Studio" width="620" height="124" />
   </picture>
 </p>
 
-`waconnect connect --agent auto` configures every installed host without touching your other MCP servers. Using another MCP client? Run `waconnect connect --no-write --json` to print a ready-to-paste config snippet.
+`waconnect connect --agent auto` detects and configures all 18 supported hosts automatically without touching your other MCP servers. Using another MCP client? Run `waconnect connect --no-write --json` to print a ready-to-paste config snippet.
 
 ---
 
