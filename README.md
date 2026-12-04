@@ -47,16 +47,6 @@ No Node, Python, Docker, browser automation, or web UI. Your messages stay in a 
 
 ## Install
 
-<div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/install-flow-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/install-flow-light.svg" />
-    <img src=".github/assets/install-flow-light.svg" alt="3-step install: download one static binary, auto-wire 18 agents, scan QR in chat" width="100%" />
-  </picture>
-</div>
-
-<br />
-
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/install-label-agent-dark.svg" />
