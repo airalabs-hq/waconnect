@@ -245,7 +245,26 @@ Requires Go 1.27+ (see [`go.mod`](go.mod)), with no CGO or external system libra
 
 <br />
 
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/footer-rule-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/footer-rule-light.svg" />
+    <img src=".github/assets/footer-rule-light.svg" alt="" width="100%" />
+  </picture>
+</div>
+
 <p align="center">
-  Built with <a href="https://github.com/tulir/whatsmeow">whatsmeow</a>, <a href="https://github.com/modelcontextprotocol/go-sdk">go-sdk</a>, and <a href="https://gitlab.com/cznic/sqlite">modernc.org/sqlite</a>.<br />
-  <sub><a href="https://airaai.in">AiRA Labs</a> · <code>airaai.in</code></sub>
+  Built with <a href="https://github.com/tulir/whatsmeow">whatsmeow</a>, <a href="https://github.com/modelcontextprotocol/go-sdk">go-sdk</a>, and <a href="https://gitlab.com/cznic/sqlite">modernc.org/sqlite</a>.
 </p>
+
+<p align="center">
+  <a href="https://airaai.in">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/footer-aira-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset=".github/assets/footer-aira-light.svg" />
+      <img src=".github/assets/footer-aira-light.svg" alt="AiRA Labs, airaai.in" width="145" height="28" />
+    </picture>
+  </a>
+</p>
+
+<br />
