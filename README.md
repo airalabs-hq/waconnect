@@ -253,18 +253,20 @@ Requires Go 1.27+ (see [`go.mod`](go.mod)), with no CGO or external system libra
   </picture>
 </div>
 
+<br />
+
 <p align="center">
   Built with <a href="https://github.com/tulir/whatsmeow">whatsmeow</a>, <a href="https://github.com/modelcontextprotocol/go-sdk">go-sdk</a>, and <a href="https://gitlab.com/cznic/sqlite">modernc.org/sqlite</a>.
 </p>
 
+<br />
+
 <p align="center">
   <a href="https://airaai.in">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/footer-badge-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset=".github/assets/footer-badge-light.svg" />
-      <img src=".github/assets/footer-badge-light.svg" alt="AiRA Labs, airaai.in" width="200" height="40" />
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/footer-pill-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset=".github/assets/footer-pill-light.svg" />
+      <img src=".github/assets/footer-pill-light.svg" alt="aira" width="106" height="40" />
     </picture>
   </a>
 </p>
-
-<br />
