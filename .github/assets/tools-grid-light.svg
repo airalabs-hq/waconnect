@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 506" width="920" height="506" fill="none" role="img" aria-label="waconnect MCP tools, Daylight">
+  <text x="2" y="17" fill="#4A4E57" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11" font-weight="600" letter-spacing="0.08em">READ-ONLY</text>
+  <rect x="695" y="2" width="224" height="22" rx="11" fill="#EEF7F2" stroke="#CBE5D7" stroke-opacity="1" stroke-width="1"/>
+  <text x="807.0" y="16.5" text-anchor="middle" fill="#246B4D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.04em">4 TOOLS · --mode read_only</text>
+  <rect x="1" y="34" width="451" height="96" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+  <rect x="17" y="50" width="38" height="38" rx="11" fill="#FFFFFF" stroke="#E2E5EC" stroke-opacity="1" stroke-width="1"/>
+  <g transform="translate(26, 59)" stroke="#101114" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><path d="M2.5 11.5h4.2l1.5 2h3.6l1.5-2h4.2"/></g>
+  <text x="69" y="64" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_brief</text>
+  <text x="434" y="63" text-anchor="end" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">INBOX</text>
+  <text x="69" y="89" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Live status, unreplied DMs, active groups, and</text>
+  <text x="69" y="108" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">recent media in one compact call.</text>
+  <rect x="468" y="34" width="451" height="96" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+  <rect x="484" y="50" width="38" height="38" rx="11" fill="#FFFFFF" stroke="#E2E5EC" stroke-opacity="1" stroke-width="1"/>
+  <g transform="translate(493, 59)" stroke="#101114" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.5A2.5 2.5 0 0 1 5.5 3h9A2.5 2.5 0 0 1 17 5.5v5.8a2.5 2.5 0 0 1-2.5 2.5H8.6L4.8 16.8v-3.2A2.5 2.5 0 0 1 3 11.3z"/><path d="M6.8 7.2h6.4M6.8 10h4"/></g>
+  <text x="536" y="64" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_chat</text>
+  <text x="901" y="63" text-anchor="end" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">THREADS &amp; EXPORT</text>
+  <text x="536" y="89" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Read up to 5 chats by name, typo, or phone, browse</text>
+  <text x="536" y="108" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">recent threads, or export to md, json, csv, or txt.</text>
+  <rect x="1" y="144" width="451" height="96" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+  <rect x="17" y="160" width="38" height="38" rx="11" fill="#FFFFFF" stroke="#E2E5EC" stroke-opacity="1" stroke-width="1"/>
+  <g transform="translate(26, 169)" stroke="#101114" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="5.5"/><path d="M13.2 13.2L17 17"/></g>
+  <text x="69" y="174" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_search</text>
+  <text x="434" y="173" text-anchor="end" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">FTS5 SEARCH</text>
+  <text x="69" y="199" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Full-text search across messages, captions, and</text>
+  <text x="69" y="218" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">filenames with sender, date, and context filters.</text>
+  <rect x="468" y="144" width="451" height="96" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+  <rect x="484" y="160" width="38" height="38" rx="11" fill="#FFFFFF" stroke="#E2E5EC" stroke-opacity="1" stroke-width="1"/>
+  <g transform="translate(493, 169)" stroke="#101114" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><circle cx="7" cy="7.5" r="1.2"/><path d="M3.2 14.5l4.1-4.1a1 1 0 0 1 1.4 0l2.1 2.1 1.7-1.7a1 1 0 0 1 1.4 0l3 3"/></g>
+  <text x="536" y="174" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_media</text>
+  <text x="901" y="173" text-anchor="end" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">ATTACHMENTS</text>
+  <text x="536" y="199" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Download photos, videos, voice notes, stickers, or</text>
+  <text x="536" y="218" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">documents locally with inline image previews.</text>
+  <text x="2" y="285" fill="#4A4E57" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11" font-weight="600" letter-spacing="0.08em">WRITE &amp; CONTROL</text>
+  <rect x="683" y="270" width="236" height="22" rx="11" fill="#F3F4F7" stroke="#E2E5EC" stroke-opacity="1" stroke-width="1"/>
+  <text x="801.0" y="284.5" text-anchor="middle" fill="#4A4E57" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="500" letter-spacing="0.04em">+4 TOOLS · DEFAULT FULL MODE</text>
+  <rect x="1" y="302" width="451" height="96" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+  <rect x="17" y="318" width="38" height="38" rx="11" fill="#FFFFFF" stroke="#E2E5EC" stroke-opacity="1" stroke-width="1"/>
+  <g transform="translate(26, 327)" stroke="#101114" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M17.2 2.8L9.6 10.4"/><path d="M17.2 2.8l-4.6 14.2-3-6.2-6.2-3z"/></g>
+  <text x="69" y="332" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_send</text>
+  <text x="434" y="331" text-anchor="end" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">MESSAGING</text>
+  <text x="69" y="357" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Send text, replies, files, locations, polls, or</text>
+  <text x="69" y="376" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">reactions, and edit or delete your own messages.</text>
+  <rect x="468" y="302" width="451" height="96" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+  <rect x="484" y="318" width="38" height="38" rx="11" fill="#FFFFFF" stroke="#E2E5EC" stroke-opacity="1" stroke-width="1"/>
+  <g transform="translate(493, 327)" stroke="#101114" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.8h14M3 10h14M3 15.2h14"/><circle cx="7.2" cy="4.8" r="1.7" fill="#FFFFFF"/><circle cx="13" cy="10" r="1.7" fill="#FFFFFF"/><circle cx="8.6" cy="15.2" r="1.7" fill="#FFFFFF"/></g>
+  <text x="536" y="332" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_manage</text>
+  <text x="901" y="331" text-anchor="end" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">CHATS &amp; GROUPS</text>
+  <text x="536" y="357" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Archive, mute, pin, star, read state, disappearing</text>
+  <text x="536" y="376" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">timers, profile pics, and group administration.</text>
+  <rect x="1" y="412" width="451" height="96" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+  <rect x="17" y="428" width="38" height="38" rx="11" fill="#FFFFFF" stroke="#E2E5EC" stroke-opacity="1" stroke-width="1"/>
+  <g transform="translate(26, 437)" stroke="#101114" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="2.8" width="5.2" height="5.2" rx="1"/><rect x="12" y="2.8" width="5.2" height="5.2" rx="1"/><rect x="2.8" y="12" width="5.2" height="5.2" rx="1"/><rect x="11.8" y="11.8" width="2.2" height="2.2" rx="0.5" fill="#101114" stroke="none"/><rect x="15.2" y="11.8" width="2.2" height="2.2" rx="0.5" fill="#101114" stroke="none"/><rect x="11.8" y="15.2" width="2.2" height="2.2" rx="0.5" fill="#101114" stroke="none"/><rect x="15.2" y="15.2" width="2.2" height="2.2" rx="0.5" fill="#101114" stroke="none"/></g>
+  <text x="69" y="442" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_pair</text>
+  <text x="434" y="441" text-anchor="end" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">LINK DEVICE</text>
+  <text x="69" y="467" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Pair or relink WhatsApp using an inline QR code</text>
+  <text x="69" y="486" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">or an 8-digit phone code right inside chat.</text>
+  <rect x="468" y="412" width="451" height="96" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
+  <rect x="484" y="428" width="38" height="38" rx="11" fill="#FFFFFF" stroke="#E2E5EC" stroke-opacity="1" stroke-width="1"/>
+  <g transform="translate(493, 437)" stroke="#101114" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5l6.2 2.4v4.7c0 4.1-2.6 6.8-6.2 8-3.6-1.2-6.2-3.9-6.2-8V4.9z"/><path d="M7.6 10.1l1.7 1.7 3.3-3.5"/></g>
+  <text x="536" y="442" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_firewall</text>
+  <text x="901" y="441" text-anchor="end" fill="#73767E" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">PRIVACY</text>
+  <text x="536" y="467" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Hide private chats from every AI tool at once.</text>
+  <text x="536" y="486" fill="#4A4E57" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Unblocking is restricted to your local terminal.</text>
+</svg>

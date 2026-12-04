@@ -112,20 +112,22 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
 
 ## Tools
 
-8 tools total (`4` in `read_only` mode).
+8 consolidated tools (`~1,100` tokens total). Pass `--mode read_only` to expose only the 4 read tools.
 
-| Tool | Mode | What it does |
-| :--- | :--- | :--- |
-| `wa_brief` | Read | Connection status, unreplied DMs, active groups, and recent media in one call. |
-| `wa_chat` | Read | Read up to 5 chats by name, typo, phone, or JID, browse recent chats, or export to `md`, `json`, `jsonl`, `csv`, or `txt`. |
-| `wa_search` | Read | Full-text search across messages, captions, and document filenames with chat, sender, type, date, and context filters. |
-| `wa_media` | Read | Download synced photos, videos, voice notes, stickers, or documents to `~/.waconnect/downloads/`. |
-| `wa_send` | Full | Send text, replies, files, locations, polls, or reactions, and edit or delete your own sent messages. |
-| `wa_manage` | Full | Mark read/unread, archive, mute, pin, star, disappearing timers, typing status, profile pics, and group management. |
-| `wa_pair` | Full | Pair or relink WhatsApp via inline QR code or 8-digit phone code inside chat. |
-| `wa_firewall` | Full | Hide private chats from all AI tools (`unblock` is CLI-only). |
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/tools-grid-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/tools-grid-light.svg" />
+    <img src=".github/assets/tools-grid-light.svg" alt="8 waconnect MCP tools split into 4 Read-Only tools (wa_brief, wa_chat, wa_search, wa_media) and 4 Write and Control tools (wa_send, wa_manage, wa_pair, wa_firewall)" width="100%" />
+  </picture>
+</div>
 
-Also exposes MCP resources (`whatsapp://status`, `whatsapp://brief`, `whatsapp://chat/{chat}`) and prompts (`catch_up`, `chat_digest`, `draft_reply`).
+<br />
+
+| MCP Primitive | Available |
+| :--- | :--- |
+| **Resources** | `whatsapp://status` · `whatsapp://brief` · `whatsapp://chat/{chat}` |
+| **Prompts** | `catch_up` · `chat_digest` · `draft_reply` |
 
 <details>
 <summary>What's intentionally not included</summary>
