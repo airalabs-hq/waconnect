@@ -178,19 +178,9 @@ Measured on Apple M4 (`CGO_ENABLED=0`, 2,000 messages, 500 contacts).
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/benchmarks-light.svg" />
-    <img src=".github/assets/benchmarks-light.svg" alt="waconnect benchmarks: 0.25 ms tools/list, 82.9 ns ResolveChat, 0.37 ms wa_brief" width="100%" />
+    <img src=".github/assets/benchmarks-light.svg" alt="waconnect benchmarks on Apple M4, ResolveChat 82.9 ns, tools/list 0.25 ms, wa_brief 0.37 ms, wa_chat 0.51 ms, wa_search 2.34 ms" width="100%" />
   </picture>
 </div>
-
-<br />
-
-| Operation | Latency | Size |
-| :--- | :---: | :---: |
-| `tools/list` (all 8 tools) | `0.25 ms` | `4,397 B` (~1,100 tok) |
-| `ResolveChat` (fuzzy / typo) | `82.9 ns` | `152 B` · 2 allocs |
-| `wa_brief` (full HTTP RPC) | `0.37 ms` | `1,613 B` (~403 tok) |
-| `wa_chat` (thread read) | `0.51 ms` | `2,733 B` |
-| `wa_search` (FTS5 + context) | `2.34 ms` | `1,704 B` |
 
 ---
 
