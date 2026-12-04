@@ -214,13 +214,7 @@ One background `waconnect serve` process holds the WhatsApp connection via `what
 
 ## CLI
 
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/cli-label-setup-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/cli-label-setup-light.svg" />
-    <img src=".github/assets/icons/cli-label-setup-light.svg" alt="Setup and daemon" width="142" height="24" />
-  </picture>
-</p>
+**Setup & daemon**
 
 ```bash
 waconnect connect --agent auto       # Start daemon and wire installed agents
@@ -229,13 +223,7 @@ waconnect status                     # Check link and sync state
 waconnect stop                       # Stop the background daemon
 ```
 
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/cli-label-pair-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/cli-label-pair-light.svg" />
-    <img src=".github/assets/icons/cli-label-pair-light.svg" alt="Pairing and export" width="139" height="24" />
-  </picture>
-</p>
+**Pairing & export**
 
 ```bash
 waconnect pair                               # Print QR code in terminal
@@ -243,13 +231,7 @@ waconnect pair --phone 919876543210          # Pair with an 8-digit phone code
 waconnect export --chat "Rahul" --format md  # Export one chat (omit --chat for all)
 ```
 
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/cli-label-firewall-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/cli-label-firewall-light.svg" />
-    <img src=".github/assets/icons/cli-label-firewall-light.svg" alt="Privacy firewall" width="132" height="24" />
-  </picture>
-</p>
+**Privacy firewall**
 
 ```bash
 waconnect firewall list                      # List hidden chats
