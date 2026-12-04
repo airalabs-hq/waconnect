@@ -47,40 +47,61 @@ No Node, Python, Docker, browser automation, or web UI. Your messages stay in a 
 
 ## Install
 
-**1. Download the binary**
-
-```bash
-# macOS / Linux (arm64 & x64)
-curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
-```
-
-```powershell
-# Windows (PowerShell x64)
-irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
-```
-
-**2. Connect your AI agents**
-
-```bash
-~/.local/bin/waconnect connect --agent auto --json
-```
-
-This starts the local daemon on `127.0.0.1:18742` and adds `whatsapp` to every detected agent config. Pass `--mode read_only` if you only want reading tools.
-
-**3. Pair WhatsApp in chat**
-
-Ask your agent to call `wa_pair` and scan the QR code from **WhatsApp → Linked Devices** (or pass your phone number for an 8-digit code). Once linked, ask for `wa_brief`.
-
-<details>
-<summary>Letting an AI agent install this for you?</summary>
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/install-flow-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/install-flow-light.svg" />
+    <img src=".github/assets/install-flow-light.svg" alt="3-step install: download one static binary, auto-wire 18 agents, scan QR in chat" width="100%" />
+  </picture>
+</div>
 
 <br />
 
-Paste this repo URL and ask your agent to connect it. Machine-readable setup instructions live in [`llms.txt`](llms.txt) and [`SKILL.md`](SKILL.md):
+<p>
+  <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/mcp-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/mcp-light.svg" /><img src=".github/assets/icons/mcp-light.svg" alt="" width="16" height="16" /></picture>&nbsp;&nbsp;<strong>Ask your AI agent</strong> <sub>(easiest — 1 prompt)</sub>
+</p>
 
-1. Run the install script above (or `./install.sh` from a local clone).
-2. Run `~/.local/bin/waconnect connect --agent auto --json`.
-3. If status is `awaiting_qr_scan`, call `wa_pair` in chat (or `~/.local/bin/waconnect pair`), then confirm with `wa_brief`.
+```text
+Install and connect https://github.com/airalabs-hq/waconnect
+```
+
+<p>
+  <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/apple-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/apple-light.svg" /><img src=".github/assets/icons/apple-light.svg" alt="macOS" width="16" height="16" /></picture>&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/linux-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/linux-light.svg" /><img src=".github/assets/icons/linux-light.svg" alt="Linux" width="16" height="16" /></picture>&nbsp;
+  <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/curl-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/curl-light.svg" /><img src=".github/assets/icons/curl-light.svg" alt="curl" width="16" height="16" /></picture>&nbsp;&nbsp;<strong>macOS &amp; Linux</strong> <sub>(arm64 &amp; x64)</sub>
+</p>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
+~/.local/bin/waconnect connect --agent auto
+```
+
+<p>
+  <img src=".github/assets/icons/windows.svg" alt="Windows" width="15" height="15" />&nbsp;
+  <img src=".github/assets/icons/powershell.svg" alt="PowerShell" width="16" height="16" />&nbsp;&nbsp;<strong>Windows</strong> <sub>(PowerShell x64)</sub>
+</p>
+
+```powershell
+irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
+waconnect connect --agent auto
+```
+
+<p>
+  <img src=".github/assets/icons/whatsapp.svg" alt="WhatsApp" width="16" height="16" />&nbsp;&nbsp;<strong>Pair inside chat</strong>
+</p>
+
+Open your agent and say **"Pair my WhatsApp"** — scan the QR code from **WhatsApp → Linked Devices** (or give it your phone number for an 8-digit code). Add `--mode read_only` to restrict agents to reading only.
+
+<details>
+<summary>Automated agent setup protocol (<code>llms.txt</code> &amp; <code>SKILL.md</code>)</summary>
+
+<br />
+
+Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SKILL.md):
+
+1. Run the platform installer above (or `./install.sh` from a local clone).
+2. Run `~/.local/bin/waconnect connect --agent auto --json` (or `waconnect connect --agent auto --json` on Windows).
+3. If status is `awaiting_qr_scan`, call `wa_pair` in chat (or `waconnect pair`), then confirm with `wa_brief`.
 
 </details>
 
