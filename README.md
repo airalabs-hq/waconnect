@@ -249,7 +249,7 @@ Requires Go 1.27+ (see [`go.mod`](go.mod)), with no CGO or external system libra
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/footer-rule-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/footer-rule-light.svg" />
-    <img src=".github/assets/footer-rule-light.svg" alt="" width="100%" />
+    <img src=".github/assets/footer-rule-light.svg" alt="" width="112" height="8" />
   </picture>
 </div>
 
@@ -262,7 +262,7 @@ Requires Go 1.27+ (see [`go.mod`](go.mod)), with no CGO or external system libra
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/footer-aira-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset=".github/assets/footer-aira-light.svg" />
-      <img src=".github/assets/footer-aira-light.svg" alt="AiRA Labs, airaai.in" width="145" height="28" />
+      <img src=".github/assets/footer-aira-light.svg" alt="AiRA Labs, airaai.in" width="200" height="40" />
     </picture>
   </a>
 </p>
