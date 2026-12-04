@@ -31,9 +31,9 @@
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/demo-dark.gif" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/demo-light.gif" />
-    <img src=".github/assets/demo-light.gif" alt="waconnect walkthrough" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/walkthrough-dark.gif" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/walkthrough-light.gif" />
+    <img src=".github/assets/walkthrough-light.gif" alt="waconnect walkthrough" width="100%" />
   </picture>
 </div>
 
