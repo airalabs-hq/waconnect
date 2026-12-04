@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/airalabs-hq/waconnect/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/v/release/airalabs-hq/waconnect?label=release&style=flat&labelColor=0B0C0F&color=181A1F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/v/release/airalabs-hq/waconnect?label=release&style=flat&labelColor=F4F5F7&color=101114" /><img src="https://img.shields.io/github/v/release/airalabs-hq/waconnect?label=release&style=flat&labelColor=F4F5F7&color=101114" alt="Latest release" /></picture></a>
   <a href="https://github.com/airalabs-hq/waconnect/releases"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/downloads/airalabs-hq/waconnect/total?label=downloads&style=flat&labelColor=0B0C0F&color=181A1F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/downloads/airalabs-hq/waconnect/total?label=downloads&style=flat&labelColor=F4F5F7&color=101114" /><img src="https://img.shields.io/github/downloads/airalabs-hq/waconnect/total?label=downloads&style=flat&labelColor=F4F5F7&color=101114" alt="Total downloads" /></picture></a>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-181A1F?style=flat&labelColor=0B0C0F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-101114?style=flat&labelColor=F4F5F7" /><img src="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-101114?style=flat&labelColor=F4F5F7" alt="macOS, Linux, Windows — Pure Go" /></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-181A1F?style=flat&labelColor=0B0C0F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-101114?style=flat&labelColor=F4F5F7" /><img src="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-101114?style=flat&labelColor=F4F5F7" alt="macOS, Linux, Windows, Pure Go" /></picture>
   <a href="https://github.com/airalabs-hq/waconnect/stargazers"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=F7F8FA&labelColor=0B0C0F&color=181A1F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=101114&labelColor=F4F5F7&color=101114" /><img src="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=101114&labelColor=F4F5F7&color=101114" alt="GitHub Stars" /></picture></a>
 </p>
 
@@ -93,14 +93,14 @@ waconnect connect --agent auto
   </picture>
 </p>
 
-Open your agent and say **"Pair my WhatsApp"** — scan the QR code from **WhatsApp → Linked Devices** (or give it your phone number for an 8-digit code). Add `--mode read_only` to restrict agents to reading only.
+Open your agent and say **"Pair my WhatsApp"**, then scan the QR code from **WhatsApp → Linked Devices** (or give it your phone number for an 8-digit code). Add `--mode read_only` to restrict agents to reading only.
 
 <details>
 <summary>Automated agent setup protocol (<code>llms.txt</code> &amp; <code>SKILL.md</code>)</summary>
 
 <br />
 
-Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SKILL.md):
+Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SKILL.md).
 
 1. Run the platform installer above (or `./install.sh` from a local clone).
 2. Run `~/.local/bin/waconnect connect --agent auto --json` (or `waconnect connect --agent auto --json` on Windows).
@@ -112,15 +112,15 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
 
 ## Tools
 
-8 tools total (`4` in `read_only` mode):
+8 tools total (`4` in `read_only` mode).
 
 | Tool | Mode | What it does |
 | :--- | :--- | :--- |
 | `wa_brief` | Read | Connection status, unreplied DMs, active groups, and recent media in one call. |
-| `wa_chat` | Read | Read up to 5 chats by name, typo, phone, or JID; browse recent chats; or export to `md`, `json`, `jsonl`, `csv`, or `txt`. |
+| `wa_chat` | Read | Read up to 5 chats by name, typo, phone, or JID, browse recent chats, or export to `md`, `json`, `jsonl`, `csv`, or `txt`. |
 | `wa_search` | Read | Full-text search across messages, captions, and document filenames with chat, sender, type, date, and context filters. |
 | `wa_media` | Read | Download synced photos, videos, voice notes, stickers, or documents to `~/.waconnect/downloads/`. |
-| `wa_send` | Full | Send text, replies, files, locations, polls, or reactions; edit or delete your own sent messages. |
+| `wa_send` | Full | Send text, replies, files, locations, polls, or reactions, and edit or delete your own sent messages. |
 | `wa_manage` | Full | Mark read/unread, archive, mute, pin, star, disappearing timers, typing status, profile pics, and group management. |
 | `wa_pair` | Full | Pair or relink WhatsApp via inline QR code or 8-digit phone code inside chat. |
 | `wa_firewall` | Full | Hide private chats from all AI tools (`unblock` is CLI-only). |
@@ -132,10 +132,10 @@ Also exposes MCP resources (`whatsapp://status`, `whatsapp://brief`, `whatsapp:/
 
 <br />
 
-- **Calls & call logs** — not exposed by WhatsApp's Linked Devices protocol.
-- **Statuses (Stories) & Channels** — kept out of sync so broadcast feeds don't clutter your inbox.
-- **Built-in speech-to-text** — `wa_media` saves raw audio files so you can transcribe them with your own model or Whisper.
-- **Editing or deleting others' messages** — limited to your own messages per WhatsApp rules.
+- **Calls & call logs.** Not exposed by WhatsApp's Linked Devices protocol.
+- **Statuses (Stories) & Channels.** Kept out of sync so broadcast feeds don't clutter your inbox.
+- **Built-in speech-to-text.** `wa_media` saves raw audio files so you can transcribe them with your own model or Whisper.
+- **Editing or deleting others' messages.** Limited to your own messages per WhatsApp rules.
 
 </details>
 
@@ -170,7 +170,7 @@ Also exposes MCP resources (`whatsapp://status`, `whatsapp://brief`, `whatsapp:/
 
 ## Speed
 
-Measured on Apple M4 (`CGO_ENABLED=0`, 2,000 messages, 500 contacts):
+Measured on Apple M4 (`CGO_ENABLED=0`, 2,000 messages, 500 contacts).
 
 <div align="center">
   <picture>
@@ -210,11 +210,11 @@ One background `waconnect serve` process holds the WhatsApp connection via `what
 
 ## Privacy & Safety
 
-- **Local only** — Everything stays under `~/.waconnect/` (`0600`/`0700`). Zero cloud relays or telemetry.
-- **Loopback only** — Listens strictly on `127.0.0.1` with scoped Bearer tokens (`read_only` or `read_send`).
-- **OTP scrubbing** — Verification codes are replaced with `[REDACTED_OTP]` before reaching any model.
-- **CLI-only unblock** — Private chats can be hidden in chat via `wa_firewall`, but can only be unblocked from your terminal.
-- **Safe sending** — Ambiguous recipient names are refused, sends are rate-capped (`15/hr`, `2s` cooldown), and incoming messages are wrapped in `<whatsapp_messages>` tags.
+- **Local only.** Everything stays under `~/.waconnect/` (`0600`/`0700`). Zero cloud relays or telemetry.
+- **Loopback only.** Listens strictly on `127.0.0.1` with scoped Bearer tokens (`read_only` or `read_send`).
+- **OTP scrubbing.** Verification codes are replaced with `[REDACTED_OTP]` before reaching any model.
+- **CLI-only unblock.** Private chats can be hidden in chat via `wa_firewall`, and can only be unblocked from your terminal.
+- **Safe sending.** Ambiguous recipient names are refused, sends are rate-capped (`15/hr`, `2s` cooldown), and incoming messages are wrapped in `<whatsapp_messages>` tags.
 
 ---
 
@@ -237,7 +237,7 @@ waconnect stop                                # Stop the background daemon
 
 ## Build from Source
 
-Requires Go (see [`go.mod`](go.mod)), no CGO needed:
+Requires Go (see [`go.mod`](go.mod)), no CGO needed.
 
 ```bash
 CGO_ENABLED=0 go build -o ~/.local/bin/waconnect ./cmd/waconnect
