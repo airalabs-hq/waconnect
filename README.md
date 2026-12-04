@@ -58,7 +58,11 @@ No Node, Python, Docker, browser automation, or web UI. Your messages stay in a 
 <br />
 
 <p>
-  <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/mcp-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/mcp-light.svg" /><img src=".github/assets/icons/mcp-light.svg" alt="" width="16" height="16" /></picture>&nbsp;&nbsp;<strong>Ask your AI agent</strong> <sub>(easiest — 1 prompt)</sub>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/install-label-agent-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/install-label-agent-light.svg" />
+    <img src=".github/assets/icons/install-label-agent-light.svg" alt="Ask your AI agent" width="151" height="24" />
+  </picture>
 </p>
 
 ```text
@@ -66,9 +70,11 @@ Install and connect https://github.com/airalabs-hq/waconnect
 ```
 
 <p>
-  <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/apple-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/apple-light.svg" /><img src=".github/assets/icons/apple-light.svg" alt="macOS" width="16" height="16" /></picture>&nbsp;
-  <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/linux-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/linux-light.svg" /><img src=".github/assets/icons/linux-light.svg" alt="Linux" width="16" height="16" /></picture>&nbsp;
-  <picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/curl-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/curl-light.svg" /><img src=".github/assets/icons/curl-light.svg" alt="curl" width="16" height="16" /></picture>&nbsp;&nbsp;<strong>macOS &amp; Linux</strong> <sub>(arm64 &amp; x64)</sub>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/install-label-unix-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/install-label-unix-light.svg" />
+    <img src=".github/assets/icons/install-label-unix-light.svg" alt="macOS &amp; Linux" width="179" height="24" />
+  </picture>
 </p>
 
 ```bash
@@ -77,8 +83,11 @@ curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.
 ```
 
 <p>
-  <img src=".github/assets/icons/windows.svg" alt="Windows" width="15" height="15" />&nbsp;
-  <img src=".github/assets/icons/powershell.svg" alt="PowerShell" width="16" height="16" />&nbsp;&nbsp;<strong>Windows</strong> <sub>(PowerShell x64)</sub>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/install-label-windows-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/install-label-windows-light.svg" />
+    <img src=".github/assets/icons/install-label-windows-light.svg" alt="Windows" width="115" height="24" />
+  </picture>
 </p>
 
 ```powershell
@@ -87,7 +96,11 @@ waconnect connect --agent auto
 ```
 
 <p>
-  <img src=".github/assets/icons/whatsapp.svg" alt="WhatsApp" width="16" height="16" />&nbsp;&nbsp;<strong>Pair inside chat</strong>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/install-label-pair-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/install-label-pair-light.svg" />
+    <img src=".github/assets/icons/install-label-pair-light.svg" alt="Pair inside chat" width="135" height="24" />
+  </picture>
 </p>
 
 Open your agent and say **"Pair my WhatsApp"** — scan the QR code from **WhatsApp → Linked Devices** (or give it your phone number for an 8-digit code). Add `--mode read_only` to restrict agents to reading only.
