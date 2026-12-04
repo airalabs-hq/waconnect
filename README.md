@@ -43,8 +43,6 @@
 
 No Node, Python, Docker, browser automation, or web UI. Your messages stay in a local SQLite database on your machine.
 
----
-
 ## Install
 
 <p>
@@ -108,8 +106,6 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
 
 </details>
 
----
-
 ## Tools
 
 8 consolidated tools (`~1,100` tokens total). Pass `--mode read_only` to expose only the 4 read tools.
@@ -141,8 +137,6 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
 
 </details>
 
----
-
 ## Agents
 
 <p align="center">Currently available to</p>
@@ -168,8 +162,6 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
   </picture>
 </p>
 
----
-
 ## Speed
 
 Measured on Apple M4 (`CGO_ENABLED=0`, 2,000 messages, 500 contacts).
@@ -181,8 +173,6 @@ Measured on Apple M4 (`CGO_ENABLED=0`, 2,000 messages, 500 contacts).
     <img src=".github/assets/benchmarks-light.svg" alt="waconnect benchmarks on Apple M4, ResolveChat 82.9 ns, tools/list 0.25 ms, wa_brief 0.37 ms, wa_chat 0.51 ms, wa_search 2.34 ms" width="100%" />
   </picture>
 </div>
-
----
 
 ## How It Works
 
@@ -198,8 +188,6 @@ Measured on Apple M4 (`CGO_ENABLED=0`, 2,000 messages, 500 contacts).
 
 One background `waconnect serve` process holds the WhatsApp connection via `whatsmeow`, syncs into SQLite (`~/.waconnect/waconnect.db`), and serves MCP on `127.0.0.1:18742/mcp`. Agents using `stdio` talk through `waconnect stdio`, which auto-starts the daemon if it isn't running.
 
----
-
 ## Privacy & Safety
 
 <div align="center">
@@ -209,8 +197,6 @@ One background `waconnect serve` process holds the WhatsApp connection via `what
     <img src=".github/assets/privacy-grid-light.svg" alt="waconnect privacy and safety guarantees, local only, loopback only, OTP scrubbing, CLI-only unblock, safe sending, and prompt isolation" width="100%" />
   </picture>
 </div>
-
----
 
 ## CLI
 
@@ -239,8 +225,6 @@ waconnect firewall block "Family Group"      # Hide a chat from all AI tools
 waconnect firewall unblock "Family Group"    # Unhide a chat (terminal only)
 ```
 
----
-
 ## Build from Source
 
 <p>
@@ -259,7 +243,7 @@ CGO_ENABLED=0 go test ./...
 
 Requires Go 1.27+ (see [`go.mod`](go.mod)), with no CGO or external system libraries.
 
----
+<br />
 
 <p align="center">
   Built with <a href="https://github.com/tulir/whatsmeow">whatsmeow</a>, <a href="https://github.com/modelcontextprotocol/go-sdk">go-sdk</a>, and <a href="https://gitlab.com/cznic/sqlite">modernc.org/sqlite</a>.<br />
