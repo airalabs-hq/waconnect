@@ -1,54 +1,54 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 356" width="920" height="356" fill="none" role="img" aria-label="waconnect benchmarks on Apple M4, Daylight">
   <rect x="1" y="1" width="298" height="118" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
-  <text x="23" y="29" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">CHAT LOOKUP</text>
-  <text x="23" y="75" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">82.9<tspan fill="#73767E" font-size="19" font-weight="400" dx="5">ns</tspan></text>
-  <text x="23" y="100" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11" font-weight="400">ResolveChat · 2 allocs</text>
+  <text x="150" y="29" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">CHAT LOOKUP</text>
+  <text x="150" y="75" text-anchor="middle" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">82.9<tspan fill="#73767E" font-size="19" font-weight="400" dx="5">ns</tspan></text>
+  <text x="150" y="100" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11" font-weight="400">ResolveChat · 2 allocs</text>
   <rect x="311" y="1" width="298" height="118" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
-  <text x="333" y="29" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">TOOL DISCOVERY</text>
-  <text x="333" y="75" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">0.25<tspan fill="#73767E" font-size="19" font-weight="400" dx="5">ms</tspan></text>
-  <text x="333" y="100" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11" font-weight="400">tools/list · ~1,100 tok</text>
+  <text x="460" y="29" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">TOOL DISCOVERY</text>
+  <text x="460" y="75" text-anchor="middle" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">0.25<tspan fill="#73767E" font-size="19" font-weight="400" dx="5">ms</tspan></text>
+  <text x="460" y="100" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11" font-weight="400">tools/list · ~1,100 tok</text>
   <rect x="621" y="1" width="298" height="118" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
-  <text x="643" y="29" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">INBOX BRIEF</text>
-  <text x="643" y="75" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">0.37<tspan fill="#73767E" font-size="19" font-weight="400" dx="5">ms</tspan></text>
-  <text x="643" y="100" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11" font-weight="400">wa_brief · ~403 tok</text>
+  <text x="770" y="29" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">INBOX BRIEF</text>
+  <text x="770" y="75" text-anchor="middle" fill="#101114" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="38" font-weight="500" letter-spacing="-0.035em">0.37<tspan fill="#73767E" font-size="19" font-weight="400" dx="5">ms</tspan></text>
+  <text x="770" y="100" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11" font-weight="400">wa_brief · ~403 tok</text>
   <rect x="1" y="133" width="918" height="222" rx="20" fill="#F8F9FB" stroke="#E5E8EE" stroke-opacity="1" stroke-width="1"/>
-  <text x="24" y="159" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">OPERATION</text>
-  <text x="330" y="159" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">RELATIVE LATENCY</text>
-  <text x="686" y="159" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">LATENCY</text>
-  <text x="895" y="159" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">PAYLOAD</text>
-  <line x1="24" y1="171" x2="895" y2="171" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
-  <text x="24" y="193" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">ResolveChat</text>
-  <text x="146" y="193" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12" font-weight="400">fuzzy / typo</text>
-  <rect x="330" y="185.5" width="248" height="6" rx="3" fill="#E8EBF1"/>
-  <rect x="330" y="185.5" width="6" height="6" rx="3" fill="#14161A"/>
-  <text x="686" y="193" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">82.9 ns</text>
-  <text x="895" y="193" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400">152 B · 2 allocs</text>
-  <line x1="24" y1="206" x2="895" y2="206" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
-  <text x="24" y="228" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">tools/list</text>
-  <text x="146" y="228" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12" font-weight="400">all 8 tools</text>
-  <rect x="330" y="220.5" width="248" height="6" rx="3" fill="#E8EBF1"/>
-  <rect x="330" y="220.5" width="26" height="6" rx="3" fill="#14161A"/>
-  <text x="686" y="228" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">0.25 ms</text>
-  <text x="895" y="228" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400">4,397 B · ~1,100 tok</text>
-  <line x1="24" y1="241" x2="895" y2="241" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
-  <text x="24" y="263" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">wa_brief</text>
-  <text x="146" y="263" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12" font-weight="400">full HTTP RPC</text>
-  <rect x="330" y="255.5" width="248" height="6" rx="3" fill="#E8EBF1"/>
-  <rect x="330" y="255.5" width="39" height="6" rx="3" fill="#14161A"/>
-  <text x="686" y="263" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">0.37 ms</text>
-  <text x="895" y="263" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400">1,613 B · ~403 tok</text>
-  <line x1="24" y1="276" x2="895" y2="276" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
-  <text x="24" y="298" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">wa_chat</text>
-  <text x="146" y="298" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12" font-weight="400">thread read</text>
-  <rect x="330" y="290.5" width="248" height="6" rx="3" fill="#E8EBF1"/>
-  <rect x="330" y="290.5" width="54" height="6" rx="3" fill="#14161A"/>
-  <text x="686" y="298" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">0.51 ms</text>
-  <text x="895" y="298" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400">2,733 B</text>
-  <line x1="24" y1="311" x2="895" y2="311" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
-  <text x="24" y="333" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">wa_search</text>
-  <text x="146" y="333" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12" font-weight="400">FTS5 + context</text>
-  <rect x="330" y="325.5" width="248" height="6" rx="3" fill="#E8EBF1"/>
-  <rect x="330" y="325.5" width="248" height="6" rx="3" fill="#14161A"/>
-  <text x="686" y="333" text-anchor="end" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">2.34 ms</text>
-  <text x="895" y="333" text-anchor="end" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400">1,704 B</text>
+  <text x="140" y="159" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">OPERATION</text>
+  <text x="450" y="159" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">RELATIVE LATENCY</text>
+  <text x="660" y="159" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">LATENCY</text>
+  <text x="816" y="159" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="10" font-weight="600" letter-spacing="0.08em">PAYLOAD</text>
+  <line x1="24" y1="171" x2="896" y2="171" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+  <text x="30" y="193" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">ResolveChat</text>
+  <text x="150" y="193" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12" font-weight="400">fuzzy / typo</text>
+  <rect x="326" y="185.5" width="248" height="6" rx="3" fill="#E8EBF1"/>
+  <rect x="326" y="185.5" width="6" height="6" rx="3" fill="#14161A"/>
+  <text x="660" y="193" text-anchor="middle" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">82.9 ns</text>
+  <text x="816" y="193" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400">152 B · 2 allocs</text>
+  <line x1="24" y1="206" x2="896" y2="206" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+  <text x="30" y="228" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">tools/list</text>
+  <text x="150" y="228" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12" font-weight="400">all 8 tools</text>
+  <rect x="326" y="220.5" width="248" height="6" rx="3" fill="#E8EBF1"/>
+  <rect x="326" y="220.5" width="26" height="6" rx="3" fill="#14161A"/>
+  <text x="660" y="228" text-anchor="middle" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">0.25 ms</text>
+  <text x="816" y="228" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400">4,397 B · ~1,100 tok</text>
+  <line x1="24" y1="241" x2="896" y2="241" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+  <text x="30" y="263" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">wa_brief</text>
+  <text x="150" y="263" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12" font-weight="400">full HTTP RPC</text>
+  <rect x="326" y="255.5" width="248" height="6" rx="3" fill="#E8EBF1"/>
+  <rect x="326" y="255.5" width="39" height="6" rx="3" fill="#14161A"/>
+  <text x="660" y="263" text-anchor="middle" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">0.37 ms</text>
+  <text x="816" y="263" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400">1,613 B · ~403 tok</text>
+  <line x1="24" y1="276" x2="896" y2="276" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+  <text x="30" y="298" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">wa_chat</text>
+  <text x="150" y="298" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12" font-weight="400">thread read</text>
+  <rect x="326" y="290.5" width="248" height="6" rx="3" fill="#E8EBF1"/>
+  <rect x="326" y="290.5" width="54" height="6" rx="3" fill="#14161A"/>
+  <text x="660" y="298" text-anchor="middle" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">0.51 ms</text>
+  <text x="816" y="298" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400">2,733 B</text>
+  <line x1="24" y1="311" x2="896" y2="311" stroke="#EAEDF3" stroke-opacity="1" stroke-width="1"/>
+  <text x="30" y="333" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">wa_search</text>
+  <text x="150" y="333" fill="#73767E" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif" font-size="12" font-weight="400">FTS5 + context</text>
+  <rect x="326" y="325.5" width="248" height="6" rx="3" fill="#E8EBF1"/>
+  <rect x="326" y="325.5" width="248" height="6" rx="3" fill="#14161A"/>
+  <text x="660" y="333" text-anchor="middle" fill="#101114" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="12.5" font-weight="600">2.34 ms</text>
+  <text x="816" y="333" text-anchor="middle" fill="#6E737D" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="11.5" font-weight="400">1,704 B</text>
 </svg>
