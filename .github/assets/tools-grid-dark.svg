@@ -11,7 +11,7 @@
   <rect x="1" y="34" width="451" height="96" rx="20" fill="url(#tgD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
   <line x1="23" y1="35" x2="430" y2="35" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
   <rect x="17" y="50" width="38" height="38" rx="11" fill="#0B0D11" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
-  <g transform="translate(26, 59)" stroke="#F0F2F5" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><path d="M2.5 11.5h4.2l1.5 2h3.6l1.5-2h4.2"/></g>
+  <g transform="translate(27, 60) scale(0.75)" stroke="#F0F2F5" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12" /> <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11" /></g>
   <text x="69" y="64" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_brief</text>
   <text x="434" y="63" text-anchor="end" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">INBOX</text>
   <text x="69" y="89" fill="#A4A8B2" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Live status, unreplied DMs, active groups, and</text>
@@ -19,7 +19,7 @@
   <rect x="468" y="34" width="451" height="96" rx="20" fill="url(#tgD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
   <line x1="490" y1="35" x2="897" y2="35" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
   <rect x="484" y="50" width="38" height="38" rx="11" fill="#0B0D11" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
-  <g transform="translate(493, 59)" stroke="#F0F2F5" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5.5A2.5 2.5 0 0 1 5.5 3h9A2.5 2.5 0 0 1 17 5.5v5.8a2.5 2.5 0 0 1-2.5 2.5H8.6L4.8 16.8v-3.2A2.5 2.5 0 0 1 3 11.3z"/><path d="M6.8 7.2h6.4M6.8 10h4"/></g>
+  <g transform="translate(494, 60) scale(0.75)" stroke="#F0F2F5" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /> <path d="M7 11h10" /> <path d="M7 15h6" /> <path d="M7 7h8" /></g>
   <text x="536" y="64" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_chat</text>
   <text x="901" y="63" text-anchor="end" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">THREADS &amp; EXPORT</text>
   <text x="536" y="89" fill="#A4A8B2" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Read up to 5 chats by name, typo, or phone, browse</text>
@@ -27,7 +27,7 @@
   <rect x="1" y="144" width="451" height="96" rx="20" fill="url(#tgD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
   <line x1="23" y1="145" x2="430" y2="145" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
   <rect x="17" y="160" width="38" height="38" rx="11" fill="#0B0D11" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
-  <g transform="translate(26, 169)" stroke="#F0F2F5" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="5.5"/><path d="M13.2 13.2L17 17"/></g>
+  <g transform="translate(27, 170) scale(0.75)" stroke="#F0F2F5" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21-4.34-4.34" /> <circle cx="11" cy="11" r="8" /></g>
   <text x="69" y="174" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_search</text>
   <text x="434" y="173" text-anchor="end" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">FTS5 SEARCH</text>
   <text x="69" y="199" fill="#A4A8B2" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Full-text search across messages, captions, and</text>
@@ -35,7 +35,7 @@
   <rect x="468" y="144" width="451" height="96" rx="20" fill="url(#tgD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
   <line x1="490" y1="145" x2="897" y2="145" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
   <rect x="484" y="160" width="38" height="38" rx="11" fill="#0B0D11" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
-  <g transform="translate(493, 169)" stroke="#F0F2F5" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><circle cx="7" cy="7.5" r="1.2"/><path d="M3.2 14.5l4.1-4.1a1 1 0 0 1 1.4 0l2.1 2.1 1.7-1.7a1 1 0 0 1 1.4 0l3 3"/></g>
+  <g transform="translate(494, 170) scale(0.75)" stroke="#F0F2F5" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10l-3.1-3.1a2 2 0 0 0-2.814.014L6 21" /> <path d="m14 19 3 3v-5.5" /> <path d="m17 22 3-3" /> <circle cx="9" cy="9" r="2" /></g>
   <text x="536" y="174" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_media</text>
   <text x="901" y="173" text-anchor="end" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">ATTACHMENTS</text>
   <text x="536" y="199" fill="#A4A8B2" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Download photos, videos, voice notes, stickers, or</text>
@@ -46,7 +46,7 @@
   <rect x="1" y="302" width="451" height="96" rx="20" fill="url(#tgD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
   <line x1="23" y1="303" x2="430" y2="303" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
   <rect x="17" y="318" width="38" height="38" rx="11" fill="#0B0D11" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
-  <g transform="translate(26, 327)" stroke="#F0F2F5" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M17.2 2.8L9.6 10.4"/><path d="M17.2 2.8l-4.6 14.2-3-6.2-6.2-3z"/></g>
+  <g transform="translate(27, 328) scale(0.75)" stroke="#F0F2F5" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M10.03 15.76a3 3 0 0 0-1.8-1.8l-5.71-2.08a1 1 0 0 1 .1-1.8l17-7a1 1 0 0 1 1.3 1.3l-7 17a1 1 0 0 1-1.86-.04z" /> <path d="M20.7 3.3 9.34 14.66" /></g>
   <text x="69" y="332" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_send</text>
   <text x="434" y="331" text-anchor="end" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">MESSAGING</text>
   <text x="69" y="357" fill="#A4A8B2" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Send text, replies, files, locations, polls, or</text>
@@ -54,7 +54,7 @@
   <rect x="468" y="302" width="451" height="96" rx="20" fill="url(#tgD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
   <line x1="490" y1="303" x2="897" y2="303" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
   <rect x="484" y="318" width="38" height="38" rx="11" fill="#0B0D11" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
-  <g transform="translate(493, 327)" stroke="#F0F2F5" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.8h14M3 10h14M3 15.2h14"/><circle cx="7.2" cy="4.8" r="1.7" fill="#0B0D11"/><circle cx="13" cy="10" r="1.7" fill="#0B0D11"/><circle cx="8.6" cy="15.2" r="1.7" fill="#0B0D11"/></g>
+  <g transform="translate(494, 328) scale(0.75)" stroke="#F0F2F5" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M10 5H3" /> <path d="M12 19H3" /> <path d="M14 3v4" /> <path d="M16 17v4" /> <path d="M21 12h-9" /> <path d="M21 19h-5" /> <path d="M21 5h-7" /> <path d="M8 10v4" /> <path d="M8 12H3" /></g>
   <text x="536" y="332" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_manage</text>
   <text x="901" y="331" text-anchor="end" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">CHATS &amp; GROUPS</text>
   <text x="536" y="357" fill="#A4A8B2" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Archive, mute, pin, star, read state, disappearing</text>
@@ -62,7 +62,7 @@
   <rect x="1" y="412" width="451" height="96" rx="20" fill="url(#tgD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
   <line x1="23" y1="413" x2="430" y2="413" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
   <rect x="17" y="428" width="38" height="38" rx="11" fill="#0B0D11" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
-  <g transform="translate(26, 437)" stroke="#F0F2F5" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="2.8" width="5.2" height="5.2" rx="1"/><rect x="12" y="2.8" width="5.2" height="5.2" rx="1"/><rect x="2.8" y="12" width="5.2" height="5.2" rx="1"/><rect x="11.8" y="11.8" width="2.2" height="2.2" rx="0.5" fill="#F0F2F5" stroke="none"/><rect x="15.2" y="11.8" width="2.2" height="2.2" rx="0.5" fill="#F0F2F5" stroke="none"/><rect x="11.8" y="15.2" width="2.2" height="2.2" rx="0.5" fill="#F0F2F5" stroke="none"/><rect x="15.2" y="15.2" width="2.2" height="2.2" rx="0.5" fill="#F0F2F5" stroke="none"/></g>
+  <g transform="translate(27, 438) scale(0.75)" stroke="#F0F2F5" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><rect width="5" height="5" x="3" y="3" rx="1" /> <rect width="5" height="5" x="16" y="3" rx="1" /> <rect width="5" height="5" x="3" y="16" rx="1" /> <path d="M21 16h-3a2 2 0 0 0-2 2v3" /> <path d="M21 21v.01" /> <path d="M12 7v3a2 2 0 0 1-2 2H7" /> <path d="M3 12h.01" /> <path d="M12 3h.01" /> <path d="M12 16v.01" /> <path d="M16 12h1" /> <path d="M21 12v.01" /> <path d="M12 21v-1" /></g>
   <text x="69" y="442" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_pair</text>
   <text x="434" y="441" text-anchor="end" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">LINK DEVICE</text>
   <text x="69" y="467" fill="#A4A8B2" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Pair or relink WhatsApp using an inline QR code</text>
@@ -70,7 +70,7 @@
   <rect x="468" y="412" width="451" height="96" rx="20" fill="url(#tgD-card)" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="1"/>
   <line x1="490" y1="413" x2="897" y2="413" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1"/>
   <rect x="484" y="428" width="38" height="38" rx="11" fill="#0B0D11" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
-  <g transform="translate(493, 437)" stroke="#F0F2F5" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5l6.2 2.4v4.7c0 4.1-2.6 6.8-6.2 8-3.6-1.2-6.2-3.9-6.2-8V4.9z"/><path d="M7.6 10.1l1.7 1.7 3.3-3.5"/></g>
+  <g transform="translate(494, 438) scale(0.75)" stroke="#F0F2F5" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /> <path d="m4.243 5.21 14.39 12.472" /></g>
   <text x="536" y="442" fill="#F7F8FA" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="14.5" font-weight="600" letter-spacing="-0.01em">wa_firewall</text>
   <text x="901" y="441" text-anchor="end" fill="#7D818B" font-family="'SF Mono', 'IBM Plex Mono', Menlo, ui-monospace, monospace" font-size="9.5" font-weight="500" letter-spacing="0.06em">PRIVACY</text>
   <text x="536" y="467" fill="#A4A8B2" font-family="'Helvetica Neue', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.6" font-weight="400">Hide private chats from every AI tool at once.</text>
