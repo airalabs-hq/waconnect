@@ -247,9 +247,9 @@ Requires Go 1.27+ (see [`go.mod`](go.mod)), with no CGO or external system libra
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/footer-rule-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/footer-rule-light.svg" />
-    <img src=".github/assets/footer-rule-light.svg" alt="" width="112" height="8" />
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/footer-divider-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/footer-divider-light.svg" />
+    <img src=".github/assets/footer-divider-light.svg" alt="" width="112" height="8" />
   </picture>
 </div>
 
@@ -260,9 +260,9 @@ Requires Go 1.27+ (see [`go.mod`](go.mod)), with no CGO or external system libra
 <p align="center">
   <a href="https://airaai.in">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/footer-aira-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset=".github/assets/footer-aira-light.svg" />
-      <img src=".github/assets/footer-aira-light.svg" alt="AiRA Labs, airaai.in" width="200" height="40" />
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/footer-badge-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset=".github/assets/footer-badge-light.svg" />
+      <img src=".github/assets/footer-badge-light.svg" alt="AiRA Labs, airaai.in" width="200" height="40" />
     </picture>
   </a>
 </p>
