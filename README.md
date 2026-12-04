@@ -202,39 +202,80 @@ One background `waconnect serve` process holds the WhatsApp connection via `what
 
 ## Privacy & Safety
 
-- **Local only.** Everything stays under `~/.waconnect/` (`0600`/`0700`). Zero cloud relays or telemetry.
-- **Loopback only.** Listens strictly on `127.0.0.1` with scoped Bearer tokens (`read_only` or `read_send`).
-- **OTP scrubbing.** Verification codes are replaced with `[REDACTED_OTP]` before reaching any model.
-- **CLI-only unblock.** Private chats can be hidden in chat via `wa_firewall`, and can only be unblocked from your terminal.
-- **Safe sending.** Ambiguous recipient names are refused, sends are rate-capped (`15/hr`, `2s` cooldown), and incoming messages are wrapped in `<whatsapp_messages>` tags.
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/privacy-grid-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/privacy-grid-light.svg" />
+    <img src=".github/assets/privacy-grid-light.svg" alt="waconnect privacy and safety guarantees, local only, loopback only, OTP scrubbing, CLI-only unblock, safe sending, and prompt isolation" width="100%" />
+  </picture>
+</div>
 
 ---
 
 ## CLI
 
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/cli-label-setup-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/cli-label-setup-light.svg" />
+    <img src=".github/assets/icons/cli-label-setup-light.svg" alt="Setup and daemon" width="142" height="24" />
+  </picture>
+</p>
+
 ```bash
-waconnect connect --agent auto                # Start daemon and wire installed agents
-waconnect connect --mode read_only            # Wire with read-only tools
-waconnect pair                                # Print QR code in terminal
-waconnect pair --phone 919876543210           # Pair with an 8-digit code
-waconnect status                              # Check connection and sync state
-waconnect export --chat "Rahul" --format md   # Export one chat (omit --chat for all)
-waconnect firewall list                       # List hidden chats
-waconnect firewall block "Family Group"       # Hide a chat from AI tools
-waconnect firewall unblock "Family Group"     # Unhide a chat (terminal only)
-waconnect stop                                # Stop the background daemon
+waconnect connect --agent auto       # Start daemon and wire installed agents
+waconnect connect --mode read_only   # Wire with read-only tools only
+waconnect status                     # Check link and sync state
+waconnect stop                       # Stop the background daemon
+```
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/cli-label-pair-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/cli-label-pair-light.svg" />
+    <img src=".github/assets/icons/cli-label-pair-light.svg" alt="Pairing and export" width="139" height="24" />
+  </picture>
+</p>
+
+```bash
+waconnect pair                               # Print QR code in terminal
+waconnect pair --phone 919876543210          # Pair with an 8-digit phone code
+waconnect export --chat "Rahul" --format md  # Export one chat (omit --chat for all)
+```
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/cli-label-firewall-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/cli-label-firewall-light.svg" />
+    <img src=".github/assets/icons/cli-label-firewall-light.svg" alt="Privacy firewall" width="132" height="24" />
+  </picture>
+</p>
+
+```bash
+waconnect firewall list                      # List hidden chats
+waconnect firewall block "Family Group"      # Hide a chat from all AI tools
+waconnect firewall unblock "Family Group"    # Unhide a chat (terminal only)
 ```
 
 ---
 
 ## Build from Source
 
-Requires Go (see [`go.mod`](go.mod)), no CGO needed.
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icons/build-label-go-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/icons/build-label-go-light.svg" />
+    <img src=".github/assets/icons/build-label-go-light.svg" alt="Pure Go, zero CGO" width="167" height="24" />
+  </picture>
+</p>
 
 ```bash
+git clone https://github.com/airalabs-hq/waconnect.git && cd waconnect
 CGO_ENABLED=0 go build -o ~/.local/bin/waconnect ./cmd/waconnect
 CGO_ENABLED=0 go test ./...
 ```
+
+Requires Go 1.27+ (see [`go.mod`](go.mod)), with no CGO or external system libraries.
 
 ---
 
