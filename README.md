@@ -29,7 +29,13 @@
 
 <br />
 
-https://github.com/user-attachments/assets/800ed66f-db0b-4ba9-89e7-e02c85e3b858
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/walkthrough-dark.gif" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/walkthrough-light.gif" />
+    <img src=".github/assets/walkthrough-light.gif" alt="waconnect walkthrough" width="100%" />
+  </picture>
+</div>
 
 <br />
 
