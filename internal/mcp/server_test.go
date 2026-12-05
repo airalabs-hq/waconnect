@@ -146,6 +146,13 @@ func (m *mockWA) PostStatus(_ context.Context, text, filePath, _, _ string) (str
 	return "mock_status_1", nil
 }
 
+func (m *mockWA) FetchOlderHistory(_ context.Context, chatJID string, count int) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "backfill:"+chatJID)
+	return 12, nil
+}
+
 func (m *mockWA) Status() wa.StatusSnapshot {
 	m.mu.Lock()
 	paired := m.paired
@@ -663,6 +670,14 @@ func TestChannelsAndStatuses(t *testing.T) {
 	}
 	if len(mwa.actions) == 0 || len(mwa2.actions) < 8 {
 		t.Fatalf("unexpected channel/status mock actions: %+v / %+v", mwa.actions, mwa2.actions)
+	}
+
+	// 3. On-demand history backfill via wa_chat(fetch_older=true)
+	bfRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tok.ReadOnly, "wa_chat", map[string]any{
+		"chat": "Rahul Sharma", "fetch_older": true,
+	})
+	if err != nil || bfRes.IsError || !strings.Contains(extractText(bfRes), "+12 older messages") {
+		t.Fatalf("wa_chat fetch_older failed: err=%v body=%s", err, extractText(bfRes))
 	}
 }
 

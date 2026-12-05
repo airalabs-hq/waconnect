@@ -441,4 +441,16 @@ func TestStatusesFirewallAndOTPRedaction(t *testing.T) {
 	if items[0].SenderName != "Rahul Sharma" || !strings.Contains(items[0].Body, "[REDACTED_OTP]") {
 		t.Fatalf("unexpected status item: %+v", items[0])
 	}
+
+	// Verify OldestMessage returns lowest timestamp anchor.
+	_ = d.UpsertBatch(ctx, db.Batch{
+		Messages: []db.Message{
+			{ChatJID: "919876543210@s.whatsapp.net", ID: "m_new", Timestamp: now - 10, MsgType: "text", Body: "newer"},
+			{ChatJID: "919876543210@s.whatsapp.net", ID: "m_old", Timestamp: now - 900, MsgType: "text", Body: "oldest"},
+		},
+	})
+	oldest, err := d.OldestMessage(ctx, "919876543210@s.whatsapp.net")
+	if err != nil || oldest == nil || oldest.ID != "m_old" {
+		t.Fatalf("expected oldest m_old, got %+v err=%v", oldest, err)
+	}
 }

@@ -230,7 +230,7 @@ func (s *Service) regResources(srv *sdkmcp.Server, mode string) {
 				}},
 			}, nil
 		}
-		txt, toolErr := s.readSingleChatText(ctx, target, 25, 0, 0, time.Now())
+		txt, toolErr := s.readSingleChatText(ctx, target, 25, 0, 0, false, time.Now())
 		if toolErr != "" {
 			txt = toolErr
 		}
@@ -431,14 +431,15 @@ type chatArgs struct {
 	After        string   `json:"after,omitempty"`
 	Before       string   `json:"before,omitempty"`
 	Limit        int      `json:"limit,omitempty"`
+	FetchOlder   bool     `json:"fetch_older,omitempty"`
 	ExportFormat string   `json:"export_format,omitempty"`
 }
 
 func (s *Service) regChat(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_chat",
-		Description: "Read 1-5 chats (chat/chats[]; after/before: 24h,7d,today,YYYY-MM-DD), browse chats, or export to disk (export_format).",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"chat":{"type":"string"},"chats":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"only_groups":{"type":"boolean"},"only_direct":{"type":"boolean"},"hours":{"type":"integer"},"after":{"type":"string"},"before":{"type":"string"},"limit":{"type":"integer"},"export_format":{"type":"string","enum":["md","json","jsonl","csv","txt"]}}}`),
+		Description: "Read 1-5 chats (chat/chats[]; after/before: 24h,7d,today,YYYY-MM-DD; fetch_older=true pulls deeper history from phone), browse chats, or export to disk (export_format).",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"chat":{"type":"string"},"chats":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"only_groups":{"type":"boolean"},"only_direct":{"type":"boolean"},"hours":{"type":"integer"},"after":{"type":"string"},"before":{"type":"string"},"limit":{"type":"integer"},"fetch_older":{"type":"boolean"},"export_format":{"type":"string","enum":["md","json","jsonl","csv","txt"]}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args chatArgs
@@ -553,7 +554,7 @@ func (s *Service) regChat(srv *sdkmcp.Server) {
 		}
 
 		if len(targets) == 1 {
-			txt, toolErr := s.readSingleChatText(ctx, targets[0], clamp(args.Limit, 25, 150), afterTS, beforeTS, now)
+			txt, toolErr := s.readSingleChatText(ctx, targets[0], clamp(args.Limit, 25, 150), afterTS, beforeTS, args.FetchOlder, now)
 			if toolErr != "" {
 				return errResult(toolErr), nil
 			}
@@ -569,7 +570,7 @@ func (s *Service) regChat(srv *sdkmcp.Server) {
 			if i > 0 {
 				b.WriteString("\n\n---\n\n")
 			}
-			txt, toolErr := s.readSingleChatText(ctx, tgt, perLimit, afterTS, beforeTS, now)
+			txt, toolErr := s.readSingleChatText(ctx, tgt, perLimit, afterTS, beforeTS, false, now)
 			if toolErr != "" {
 				fmt.Fprintf(&b, "Chat %q: %s", tgt, toolErr)
 			} else {
@@ -580,7 +581,7 @@ func (s *Service) regChat(srv *sdkmcp.Server) {
 	})
 }
 
-func (s *Service) readSingleChatText(ctx context.Context, target string, limit int, afterTS, beforeTS int64, now time.Time) (string, string) {
+func (s *Service) readSingleChatText(ctx context.Context, target string, limit int, afterTS, beforeTS int64, fetchOlder bool, now time.Time) (string, string) {
 	if s.db.IsBlocked(target) {
 		return "", fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry reading it unless the user unblocks it via CLI (`waconnect firewall unblock`).", target)
 	}
@@ -590,6 +591,18 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 	}
 	if s.db.IsBlocked(best.JID) {
 		return "", fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry reading it unless the user unblocks it via CLI (`waconnect firewall unblock`).", best.JID)
+	}
+
+	var backfillNote string
+	if fetchOlder {
+		added, bErr := s.ctrl.FetchOlderHistory(ctx, best.JID, clamp(limit, 50, 100))
+		if bErr != nil {
+			backfillNote = fmt.Sprintf("Backfill: %v\n", bErr)
+		} else if added > 0 {
+			backfillNote = fmt.Sprintf("Backfill: +%d older messages synced from phone\n", added)
+		} else {
+			backfillNote = "Backfill: requested older history from phone (no additional messages arrived yet)\n"
+		}
 	}
 
 	msgs, err := s.db.ReadThread(ctx, best.JID, limit, afterTS, beforeTS)
@@ -631,6 +644,9 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Chat: %s | total:%d | showing:%d\n", fmtChatLabel(best.Name, best.JID), sum.MessageCount, len(msgs))
+	if backfillNote != "" {
+		b.WriteString(backfillNote)
+	}
 	if len(also) > 0 {
 		alts := make([]string, 0, len(also))
 		for _, a := range also {

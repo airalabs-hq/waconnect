@@ -1598,6 +1598,26 @@ func (d *DB) GetMessage(ctx context.Context, chatJID, msgID string) (*Message, e
 	return &m, nil
 }
 
+// OldestMessage returns the oldest synced message in a chat (anchor for on-demand history backfill).
+func (d *DB) OldestMessage(ctx context.Context, chatJID string) (*Message, error) {
+	resolved := d.ResolveLID(chatJID)
+	row := d.r.QueryRowContext(ctx, `
+		SELECT chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body
+		FROM messages WHERE chat_jid = ?
+		ORDER BY timestamp ASC, id ASC LIMIT 1
+	`, resolved)
+	var m Message
+	var fromMe int
+	if err := row.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp, &m.MsgType, &m.Body); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	m.FromMe = fromMe != 0
+	return &m, nil
+}
+
 func (d *DB) UpdateMessageBody(ctx context.Context, chatJID, msgID, newBody string) error {
 	resolved := d.ResolveLID(chatJID)
 	if _, err := d.w.ExecContext(ctx, `

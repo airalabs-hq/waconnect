@@ -106,6 +106,7 @@ type Controller interface {
 	ManageGroup(ctx context.Context, req ManageGroupReq) (string, error)
 	ManageChannel(ctx context.Context, req ManageChannelReq) (string, error)
 	PostStatus(ctx context.Context, text, filePath, caption, mediaType string) (string, error)
+	FetchOlderHistory(ctx context.Context, chatJID string, count int) (int, error)
 	Status() StatusSnapshot
 	RestartPairing(ctx context.Context) error
 	PairWithPhone(ctx context.Context, phone string) (string, error)
@@ -132,6 +133,7 @@ type Manager struct {
 	pairCancel  context.CancelFunc
 	closed      bool
 	activeCalls map[string]activeCall
+	histWaiters map[chan struct{}]struct{}
 }
 
 func NewManager(sessionDBPath string, database *db.DB, logger *log.Logger) *Manager {
@@ -1060,6 +1062,35 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	for _, ve := range pollVoteEvts {
 		m.applyPollVoteEvent(ctx, ve, localLIDs)
 	}
+	m.notifyHistorySyncWaiters()
+}
+
+func (m *Manager) registerHistoryWaiter() chan struct{} {
+	ch := make(chan struct{}, 1)
+	m.mu.Lock()
+	if m.histWaiters == nil {
+		m.histWaiters = make(map[chan struct{}]struct{})
+	}
+	m.histWaiters[ch] = struct{}{}
+	m.mu.Unlock()
+	return ch
+}
+
+func (m *Manager) unregisterHistoryWaiter(ch chan struct{}) {
+	m.mu.Lock()
+	delete(m.histWaiters, ch)
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyHistorySyncWaiters() {
+	m.mu.RLock()
+	for ch := range m.histWaiters {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	m.mu.RUnlock()
 }
 
 func (m *Manager) parseEventMsg(ctx context.Context, evt *events.Message) (*db.Message, *db.Contact) {

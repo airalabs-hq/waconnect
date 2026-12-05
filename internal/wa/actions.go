@@ -1614,6 +1614,74 @@ func (m *Manager) ManageChannel(ctx context.Context, req ManageChannelReq) (stri
 	}
 }
 
+// FetchOlderHistory requests an on-demand batch of older messages from the linked phone
+// starting before the oldest locally synced message in chatJID, waiting briefly for the
+// incoming ON_DEMAND HistorySync chunk to commit to SQLite.
+func (m *Manager) FetchOlderHistory(ctx context.Context, chatJID string, count int) (int, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return 0, err
+	}
+	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	if err != nil {
+		return 0, err
+	}
+	if m.db == nil {
+		return 0, fmt.Errorf("local message store unavailable")
+	}
+	canonical := target.ToNonAD().String()
+	oldest, err := m.db.OldestMessage(ctx, canonical)
+	if err != nil {
+		return 0, fmt.Errorf("lookup oldest message: %w", err)
+	}
+	if oldest == nil {
+		return 0, fmt.Errorf("no synced anchor message in %s yet (open the chat on your phone once first)", canonical)
+	}
+	if count <= 0 {
+		count = 50
+	} else if count > 100 {
+		count = 100
+	}
+
+	beforeCount := m.db.ChatSummary(ctx, canonical).MessageCount
+	waitCh := m.registerHistoryWaiter()
+	defer m.unregisterHistoryWaiter(waitCh)
+
+	anchor := &types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     target,
+			IsFromMe: oldest.FromMe,
+			IsGroup:  target.Server == types.GroupServer,
+		},
+		ID:        oldest.ID,
+		Timestamp: time.Unix(oldest.Timestamp, 0),
+	}
+	reqMsg := cli.BuildHistorySyncRequest(anchor, count)
+	if _, err := cli.SendPeerMessage(ctx, reqMsg); err != nil {
+		return 0, fmt.Errorf("history backfill request failed: %w", err)
+	}
+
+	waitTimer := time.NewTimer(6 * time.Second)
+	defer waitTimer.Stop()
+	for {
+		select {
+		case <-waitCh:
+			afterCount := m.db.ChatSummary(ctx, canonical).MessageCount
+			if afterCount > beforeCount {
+				return afterCount - beforeCount, nil
+			}
+		case <-waitTimer.C:
+			afterCount := m.db.ChatSummary(ctx, canonical).MessageCount
+			if afterCount > beforeCount {
+				return afterCount - beforeCount, nil
+			}
+			return 0, nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+}
+
 func (m *Manager) parseParticipants(raw []string) ([]types.JID, error) {
 	out := make([]types.JID, 0, len(raw))
 	for _, r := range raw {
