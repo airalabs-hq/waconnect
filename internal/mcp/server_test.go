@@ -132,6 +132,20 @@ func (m *mockWA) ManageGroup(_ context.Context, req wa.ManageGroupReq) (string, 
 	return "ok:" + req.Action, nil
 }
 
+func (m *mockWA) ManageChannel(_ context.Context, req wa.ManageChannelReq) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "manage_channel:"+req.Action+":"+req.ChannelJID)
+	return "ok:" + req.Action, nil
+}
+
+func (m *mockWA) PostStatus(_ context.Context, text, filePath, _, _ string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "post_status:"+text+":"+filepath.Base(filePath))
+	return "mock_status_1", nil
+}
+
 func (m *mockWA) Status() wa.StatusSnapshot {
 	m.mu.Lock()
 	paired := m.paired
@@ -428,8 +442,8 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	if len(lines) != 2 || !strings.Contains(lines[1], "wa_brief") || !strings.Contains(lines[1], "wa_chat") {
 		t.Fatalf("unexpected stdio output: %s", stdoutBuf.String())
 	}
-	if len(lines[1]) >= 6000 {
-		t.Fatalf("expected compact 8-tool tools/list < 6000B, got %dB:\n%s", len(lines[1]), lines[1])
+	if len(lines[1]) >= 6500 {
+		t.Fatalf("expected compact 8-tool tools/list < 6500B, got %dB:\n%s", len(lines[1]), lines[1])
 	}
 }
 
@@ -600,6 +614,55 @@ func TestExtendedGroupCommunityAccountAndCalls(t *testing.T) {
 	}
 	if len(mwa.actions) < 14 {
 		t.Fatalf("expected at least 14 recorded mock actions, got %d: %+v", len(mwa.actions), mwa.actions)
+	}
+}
+
+func TestChannelsAndStatuses(t *testing.T) {
+	ctx := context.Background()
+	ts, d, mwa, tok := setupTestServer(t, true)
+	now := time.Now().Unix()
+
+	_ = d.UpsertStatus(ctx, db.StatusUpdate{
+		ID: "st_1", SenderJID: "919876543210@s.whatsapp.net", SenderName: "Rahul Sharma",
+		Timestamp: now - 120, MsgType: "text", Body: "Building local AI tools",
+	})
+
+	// 1. status_list + status_post via wa_manage + wa_send(chat="status@broadcast")
+	stList, err := mcp.CallTool(ctx, ts.URL+"/mcp", tok.Full, "wa_manage", map[string]any{"action": "status_list"})
+	if err != nil || stList.IsError || !strings.Contains(extractText(stList), "Building local AI tools") {
+		t.Fatalf("status_list failed: err=%v body=%s", err, extractText(stList))
+	}
+	stPost, err := mcp.CallTool(ctx, ts.URL+"/mcp", tok.Full, "wa_manage", map[string]any{
+		"action": "status_post", "text": "Hello Status",
+	})
+	if err != nil || stPost.IsError || !strings.Contains(extractText(stPost), "Posted WhatsApp Status") {
+		t.Fatalf("status_post failed: err=%v body=%s", err, extractText(stPost))
+	}
+
+	// 2. Channels via wa_manage + convenience wa_send(chat="<id>@newsletter")
+	ts2, _, mwa2, tok2 := setupTestServer(t, true)
+	for _, tc := range []map[string]any{
+		{"action": "channel_list"},
+		{"action": "channel_preview", "invite_link": "https://whatsapp.com/channel/0029Va12345"},
+		{"action": "channel_follow", "invite_link": "https://whatsapp.com/channel/0029Va12345"},
+		{"action": "channel_messages", "chat": "120363999@newsletter", "limit": 5},
+		{"action": "channel_react", "chat": "120363999@newsletter", "server_id": 42, "emoji": "🔥"},
+		{"action": "channel_create", "name": "AiRA Updates", "description": "Releases"},
+		{"action": "channel_post", "chat": "120363999@newsletter", "text": "v0.7 is out!"},
+	} {
+		res, err := mcp.CallTool(ctx, ts2.URL+"/mcp", tok2.Full, "wa_manage", tc)
+		if err != nil || res.IsError {
+			t.Fatalf("channel action %v failed: err=%v body=%s", tc["action"], err, extractText(res))
+		}
+	}
+	nlSend, err := mcp.CallTool(ctx, ts2.URL+"/mcp", tok2.Full, "wa_send", map[string]any{
+		"chat": "120363999@newsletter", "body": "Direct send to channel",
+	})
+	if err != nil || nlSend.IsError {
+		t.Fatalf("wa_send @newsletter failed: err=%v body=%s", err, extractText(nlSend))
+	}
+	if len(mwa.actions) == 0 || len(mwa2.actions) < 8 {
+		t.Fatalf("unexpected channel/status mock actions: %+v / %+v", mwa.actions, mwa2.actions)
 	}
 }
 

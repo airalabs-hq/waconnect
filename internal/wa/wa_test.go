@@ -339,4 +339,22 @@ func TestInviteCodeAndCallEventLifecycle(t *testing.T) {
 	if gotEnded == nil || !strings.Contains(gotEnded.Body, "Missed video call") {
 		t.Fatalf("expected Missed video call after timeout, got %+v", gotEnded)
 	}
+
+	// 3. Incoming Status update lands in statuses table, not regular messages table
+	stEvt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: types.StatusBroadcastJID, Sender: peer},
+			ID:            "ST_1",
+			PushName:      "Rahul",
+			Timestamp:     time.Unix(1700000200, 0),
+		},
+		Message: &waE2E.Message{Conversation: proto.String("Coffee at Blue Tokai")},
+	}
+	if !mgr.handleStatusEvent(ctx, stEvt) {
+		t.Fatal("expected status event to be handled")
+	}
+	statuses, err := database.ListStatuses(ctx, "", 1700000000, 10)
+	if err != nil || len(statuses) != 1 || statuses[0].Body != "Coffee at Blue Tokai" {
+		t.Fatalf("unexpected statuses: %+v err=%v", statuses, err)
+	}
 }

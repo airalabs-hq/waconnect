@@ -408,3 +408,37 @@ func TestPollsAndTallies(t *testing.T) {
 		t.Fatalf("expected Sushi vote retracted, got %+v", tallies2)
 	}
 }
+
+func TestStatusesFirewallAndOTPRedaction(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/statuses.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	ctx := context.Background()
+	now := time.Now().Unix()
+	_ = d.UpsertBatch(ctx, db.Batch{
+		Contacts: []db.Contact{
+			{JID: "919876543210@s.whatsapp.net", Phone: "919876543210", FullName: "Rahul Sharma"},
+			{JID: "919111222333@s.whatsapp.net", Phone: "919111222333", FullName: "Private Contact"},
+		},
+	})
+	_ = d.SetChatBlocked(ctx, "919111222333@s.whatsapp.net", true)
+	_ = d.UpsertStatus(ctx, db.StatusUpdate{
+		ID: "st1", SenderJID: "919876543210@s.whatsapp.net", Timestamp: now - 60,
+		MsgType: "text", Body: "Launching v0.7 today! Verification code is 482910",
+	})
+	_ = d.UpsertStatus(ctx, db.StatusUpdate{
+		ID: "st2", SenderJID: "919111222333@s.whatsapp.net", Timestamp: now - 30,
+		MsgType: "text", Body: "Secret blocked status",
+	})
+
+	items, err := d.ListStatuses(ctx, "", now-3600, 20)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("expected 1 visible status (blocked hidden), got %d err=%v", len(items), err)
+	}
+	if items[0].SenderName != "Rahul Sharma" || !strings.Contains(items[0].Body, "[REDACTED_OTP]") {
+		t.Fatalf("unexpected status item: %+v", items[0])
+	}
+}

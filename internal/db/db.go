@@ -127,6 +127,23 @@ type PollTally struct {
 	Voters []string `json:"voters,omitempty"`
 }
 
+type StatusUpdate struct {
+	ID              string `json:"id"`
+	SenderJID       string `json:"sender_jid"`
+	SenderName      string `json:"sender_name"`
+	FromMe          bool   `json:"from_me"`
+	Timestamp       int64  `json:"timestamp"`
+	MsgType         string `json:"msg_type"`
+	Body            string `json:"body"`
+	MediaCaption    string `json:"media_caption,omitempty"`
+	MediaMime       string `json:"media_mime,omitempty"`
+	MediaDirectPath string `json:"-"`
+	MediaKey        []byte `json:"-"`
+	MediaEncSHA256  []byte `json:"-"`
+	MediaSHA256     []byte `json:"-"`
+	MediaFileLength uint64 `json:"media_file_length,omitempty"`
+}
+
 type Batch struct {
 	LIDs      [][2]string
 	Contacts  []Contact
@@ -325,7 +342,7 @@ func (d *DB) Close() error {
 func (d *DB) migrate(ctx context.Context) error {
 	var userVer int
 	_ = d.w.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVer)
-	if userVer >= 4 {
+	if userVer >= 5 {
 		return nil
 	}
 
@@ -355,10 +372,31 @@ func (d *DB) migrate(ctx context.Context) error {
 			PRIMARY KEY (chat_jid, poll_msg_id, voter_jid)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes(chat_jid, poll_msg_id);`,
-		`PRAGMA user_version = 4;`,
 	}
 
-	if userVer == 2 || userVer == 3 {
+	v5Statuses := []string{
+		`CREATE TABLE IF NOT EXISTS statuses (
+			id TEXT PRIMARY KEY,
+			sender_jid TEXT NOT NULL,
+			sender_name TEXT NOT NULL DEFAULT '',
+			from_me INTEGER NOT NULL DEFAULT 0,
+			timestamp INTEGER NOT NULL,
+			msg_type TEXT NOT NULL DEFAULT 'text',
+			body TEXT NOT NULL DEFAULT '',
+			media_caption TEXT NOT NULL DEFAULT '',
+			media_mime TEXT NOT NULL DEFAULT '',
+			media_direct_path TEXT NOT NULL DEFAULT '',
+			media_key BLOB,
+			media_enc_sha256 BLOB,
+			media_sha256 BLOB,
+			media_file_length INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_statuses_ts ON statuses(timestamp DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_statuses_sender ON statuses(sender_jid, timestamp DESC);`,
+		`PRAGMA user_version = 5;`,
+	}
+
+	if userVer >= 2 && userVer <= 4 {
 		var alters []string
 		if userVer == 2 {
 			alters = append(alters,
@@ -369,16 +407,19 @@ func (d *DB) migrate(ctx context.Context) error {
 				`ALTER TABLE messages ADD COLUMN media_file_length INTEGER NOT NULL DEFAULT 0;`,
 			)
 		}
-		alters = append(alters, v4Polls...)
+		if userVer <= 3 {
+			alters = append(alters, v4Polls...)
+		}
+		alters = append(alters, v5Statuses...)
 		for _, s := range alters {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
 				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-					return fmt.Errorf("migrate v4: %w\nSQL: %s", err, s)
+					return fmt.Errorf("migrate v5: %w\nSQL: %s", err, s)
 				}
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("migrate v4 commit: %w", err)
+			return fmt.Errorf("migrate v5 commit: %w", err)
 		}
 		return nil
 	}
@@ -494,7 +535,25 @@ func (d *DB) migrate(ctx context.Context) error {
 			VALUES (new.rowid, new.sender_name, new.body, new.media_caption, new.media_filename, new.transcript);
 		END;`,
 		`INSERT INTO messages_fts(messages_fts) VALUES('rebuild');`,
-		`PRAGMA user_version = 4;`,
+		`CREATE TABLE IF NOT EXISTS statuses (
+			id TEXT PRIMARY KEY,
+			sender_jid TEXT NOT NULL,
+			sender_name TEXT NOT NULL DEFAULT '',
+			from_me INTEGER NOT NULL DEFAULT 0,
+			timestamp INTEGER NOT NULL,
+			msg_type TEXT NOT NULL DEFAULT 'text',
+			body TEXT NOT NULL DEFAULT '',
+			media_caption TEXT NOT NULL DEFAULT '',
+			media_mime TEXT NOT NULL DEFAULT '',
+			media_direct_path TEXT NOT NULL DEFAULT '',
+			media_key BLOB,
+			media_enc_sha256 BLOB,
+			media_sha256 BLOB,
+			media_file_length INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_statuses_ts ON statuses(timestamp DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_statuses_sender ON statuses(sender_jid, timestamp DESC);`,
+		`PRAGMA user_version = 5;`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
@@ -1986,6 +2045,84 @@ func (d *DB) resolveVoterName(voterJID, storedName string) string {
 		return "+" + p
 	}
 	return resolved
+}
+
+// UpsertStatus stores an incoming or self-posted WhatsApp Status (Story) update.
+func (d *DB) UpsertStatus(ctx context.Context, s StatusUpdate) error {
+	if strings.TrimSpace(s.ID) == "" || strings.TrimSpace(s.SenderJID) == "" {
+		return nil
+	}
+	ts := s.Timestamp
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	_, err := d.w.ExecContext(ctx, `
+		INSERT INTO statuses(id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_direct_path, media_key, media_enc_sha256, media_sha256, media_file_length)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			sender_name = CASE WHEN excluded.sender_name != '' AND excluded.sender_name NOT LIKE '%@%' THEN excluded.sender_name ELSE statuses.sender_name END,
+			body = CASE WHEN excluded.body != '' THEN excluded.body ELSE statuses.body END,
+			media_caption = CASE WHEN excluded.media_caption != '' THEN excluded.media_caption ELSE statuses.media_caption END
+	`, s.ID, d.ResolveLID(s.SenderJID), s.SenderName, boolInt(s.FromMe), ts,
+		firstNonEmptyStr(s.MsgType, "text"), s.Body, s.MediaCaption, s.MediaMime,
+		s.MediaDirectPath, s.MediaKey, s.MediaEncSHA256, s.MediaSHA256, int64(s.MediaFileLength))
+	return err
+}
+
+// ListStatuses returns recent WhatsApp Status updates (respecting privacy firewall and OTP redaction).
+func (d *DB) ListStatuses(ctx context.Context, senderJID string, afterTS int64, limit int) ([]StatusUpdate, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 25
+	}
+	var rows *sql.Rows
+	var err error
+	if senderJID = strings.TrimSpace(senderJID); senderJID != "" {
+		resolved := d.ResolveLID(senderJID)
+		if d.IsBlocked(resolved) {
+			return nil, nil
+		}
+		rows, err = d.r.QueryContext(ctx, `
+			SELECT id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime
+			FROM statuses
+			WHERE sender_jid = ? AND timestamp >= ?
+			ORDER BY timestamp DESC LIMIT ?
+		`, resolved, afterTS, limit)
+	} else {
+		rows, err = d.r.QueryContext(ctx, `
+			SELECT id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime
+			FROM statuses
+			WHERE timestamp >= ?
+			ORDER BY timestamp DESC LIMIT ?
+		`, afterTS, limit*2)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]StatusUpdate, 0, limit)
+	for rows.Next() {
+		var s StatusUpdate
+		var fromMe int
+		if err := rows.Scan(&s.ID, &s.SenderJID, &s.SenderName, &fromMe, &s.Timestamp, &s.MsgType, &s.Body, &s.MediaCaption, &s.MediaMime); err != nil {
+			continue
+		}
+		s.FromMe = fromMe != 0
+		if !s.FromMe && d.IsBlocked(s.SenderJID) {
+			continue
+		}
+		if s.FromMe {
+			s.SenderName = "Me"
+		} else {
+			s.SenderName = d.resolveVoterName(s.SenderJID, s.SenderName)
+		}
+		s.Body = RedactOTP(s.Body)
+		s.MediaCaption = RedactOTP(s.MediaCaption)
+		out = append(out, s)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 // Brief aggregates WhatsApp stats, unreplied direct chats, active groups, and recent media

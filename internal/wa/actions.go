@@ -1281,6 +1281,339 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 	}
 }
 
+// PostStatus publishes a text or photo/video WhatsApp Status update (Story) to status@broadcast.
+func (m *Manager) PostStatus(ctx context.Context, text, filePath, caption, mediaType string) (string, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return "", err
+	}
+	fp := strings.TrimSpace(filePath)
+	text = strings.TrimSpace(text)
+	if fp == "" && text == "" {
+		return "", fmt.Errorf("either text or file_path is required to post a Status update")
+	}
+
+	var waMsg *waE2E.Message
+	msgType := "text"
+	body := text
+	mediaCaption := strings.TrimSpace(caption)
+	mimeType := ""
+	var up whatsmeow.UploadResponse
+
+	if fp != "" {
+		info, sErr := os.Stat(fp)
+		if sErr != nil {
+			return "", fmt.Errorf("stat %q: %w", fp, sErr)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("%q is not a regular file", fp)
+		}
+		if info.Size() > maxUploadBytes {
+			return "", fmt.Errorf("file exceeds 64 MiB limit")
+		}
+		data, rErr := os.ReadFile(fp)
+		if rErr != nil {
+			return "", fmt.Errorf("read %q: %w", fp, rErr)
+		}
+		ext := strings.ToLower(filepath.Ext(fp))
+		mimeType = mime.TypeByExtension(ext)
+		if mimeType == "" {
+			mimeType = http.DetectContentType(data)
+		}
+		if idx := strings.Index(mimeType, ";"); idx != -1 {
+			mimeType = strings.TrimSpace(mimeType[:idx])
+		}
+		kind := strings.ToLower(strings.TrimSpace(mediaType))
+		if kind == "" {
+			if strings.HasPrefix(mimeType, "video/") {
+				kind = "video"
+			} else if strings.HasPrefix(mimeType, "image/") {
+				kind = "image"
+			} else {
+				return "", fmt.Errorf("status media must be an image or video (got %s)", mimeType)
+			}
+		}
+		if kind != "image" && kind != "video" {
+			return "", fmt.Errorf("status media only supports image or video (got %s)", kind)
+		}
+		wmType := whatsmeow.MediaImage
+		if kind == "video" {
+			wmType = whatsmeow.MediaVideo
+		}
+		up, err = cli.Upload(ctx, data, wmType)
+		if err != nil {
+			return "", fmt.Errorf("status media upload failed: %w", err)
+		}
+		capText := firstNonEmpty(mediaCaption, text)
+		mediaCaption = capText
+		msgType = kind
+		body = ""
+		waMsg = buildMediaE2EMessage(kind, mimeType, filepath.Base(fp), capText, up, nil, false)
+	} else {
+		waMsg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String(text),
+		}}
+	}
+
+	resp, err := cli.SendMessage(ctx, types.StatusBroadcastJID, waMsg)
+	if err != nil {
+		return "", fmt.Errorf("whatsapp status post failed: %w", err)
+	}
+	ts := resp.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	if m.db != nil {
+		_ = m.db.UpsertStatus(ctx, db.StatusUpdate{
+			ID: resp.ID, SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
+			FromMe: true, Timestamp: ts, MsgType: msgType, Body: body,
+			MediaCaption: mediaCaption, MediaMime: mimeType,
+			MediaDirectPath: up.DirectPath, MediaKey: up.MediaKey,
+			MediaEncSHA256: up.FileEncSHA256, MediaSHA256: up.FileSHA256, MediaFileLength: up.FileLength,
+		})
+	}
+	return resp.ID, nil
+}
+
+// ManageChannel handles WhatsApp Channels (Newsletters): list, preview, messages, follow, unfollow, mute, unmute, react, create, and post.
+func (m *Manager) ManageChannel(ctx context.Context, req ManageChannelReq) (string, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return "", err
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	switch action {
+	case "channel_list":
+		list, err := cli.GetSubscribedNewsletters(ctx)
+		if err != nil {
+			return "", fmt.Errorf("channel_list failed: %w", err)
+		}
+		if len(list) == 0 {
+			return "No subscribed WhatsApp Channels.", nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Subscribed Channels (%d):", len(list))
+		for _, ch := range list {
+			if ch == nil {
+				continue
+			}
+			role := "subscriber"
+			mute := ""
+			if ch.ViewerMeta != nil {
+				if ch.ViewerMeta.Role != "" {
+					role = string(ch.ViewerMeta.Role)
+				}
+				if ch.ViewerMeta.Mute == types.NewsletterMuteOn {
+					mute = ", muted"
+				}
+			}
+			fmt.Fprintf(&b, "\n- %s (%s) [%s%s, %d subscribers]",
+				firstNonEmpty(ch.ThreadMeta.Name.Text, ch.ID.String()), ch.ID.String(), role, mute, ch.ThreadMeta.SubscriberCount)
+		}
+		return b.String(), nil
+
+	case "channel_preview":
+		code := extractInviteCode(req.InviteLink)
+		if code == "" {
+			return "", fmt.Errorf("invite_link is required for channel_preview")
+		}
+		meta, err := cli.GetNewsletterInfoWithInvite(ctx, code)
+		if err != nil {
+			return "", fmt.Errorf("channel_preview failed: %w", err)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Channel preview: %s (%s) | %d subscribers",
+			firstNonEmpty(meta.ThreadMeta.Name.Text, meta.ID.String()), meta.ID.String(), meta.ThreadMeta.SubscriberCount)
+		if desc := strings.TrimSpace(meta.ThreadMeta.Description.Text); desc != "" {
+			fmt.Fprintf(&b, "\nDescription: %s", desc)
+		}
+		return b.String(), nil
+
+	case "channel_create":
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			return "", fmt.Errorf("name is required for channel_create")
+		}
+		meta, err := cli.CreateNewsletter(ctx, whatsmeow.CreateNewsletterParams{
+			Name: name, Description: strings.TrimSpace(req.Description),
+		})
+		if err != nil {
+			return "", fmt.Errorf("channel_create failed: %w", err)
+		}
+		return fmt.Sprintf("Created channel %q (%s)", meta.ThreadMeta.Name.Text, meta.ID.String()), nil
+	}
+
+	// Resolve channel JID from explicit @newsletter JID or invite_link.
+	var chanJID types.JID
+	if raw := strings.TrimSpace(req.ChannelJID); raw != "" {
+		if parsed, pErr := types.ParseJID(raw); pErr == nil && parsed.Server == types.NewsletterServer {
+			chanJID = parsed.ToNonAD()
+		} else {
+			return "", fmt.Errorf("channel JID must end with @newsletter (got %q)", raw)
+		}
+	} else if code := extractInviteCode(req.InviteLink); code != "" {
+		meta, mErr := cli.GetNewsletterInfoWithInvite(ctx, code)
+		if mErr != nil {
+			return "", fmt.Errorf("resolve channel invite failed: %w", mErr)
+		}
+		chanJID = meta.ID.ToNonAD()
+	} else {
+		return "", fmt.Errorf("chat (<id>@newsletter) or invite_link is required for %s", action)
+	}
+
+	switch action {
+	case "channel_follow":
+		if err := cli.FollowNewsletter(ctx, chanJID); err != nil {
+			return "", fmt.Errorf("channel_follow failed: %w", err)
+		}
+		return fmt.Sprintf("Followed channel %s", chanJID.String()), nil
+
+	case "channel_unfollow":
+		if err := cli.UnfollowNewsletter(ctx, chanJID); err != nil {
+			return "", fmt.Errorf("channel_unfollow failed: %w", err)
+		}
+		return fmt.Sprintf("Unfollowed channel %s", chanJID.String()), nil
+
+	case "channel_mute", "channel_unmute":
+		mute := action == "channel_mute"
+		if err := cli.NewsletterToggleMute(ctx, chanJID, mute); err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		if mute {
+			return fmt.Sprintf("Muted channel %s", chanJID.String()), nil
+		}
+		return fmt.Sprintf("Unmuted channel %s", chanJID.String()), nil
+
+	case "channel_react":
+		if req.ServerID <= 0 {
+			return "", fmt.Errorf("server_id is required for channel_react")
+		}
+		emoji := strings.TrimSpace(req.Emoji)
+		if strings.EqualFold(emoji, "remove") || strings.EqualFold(emoji, "none") {
+			emoji = ""
+		}
+		if err := cli.NewsletterSendReaction(ctx, chanJID, types.MessageServerID(req.ServerID), emoji, ""); err != nil {
+			return "", fmt.Errorf("channel_react failed: %w", err)
+		}
+		if emoji == "" {
+			return fmt.Sprintf("Removed reaction on post #%d in %s", req.ServerID, chanJID.String()), nil
+		}
+		return fmt.Sprintf("Reacted %s on post #%d in %s", emoji, req.ServerID, chanJID.String()), nil
+
+	case "channel_messages":
+		cnt := req.Limit
+		if cnt <= 0 || cnt > 50 {
+			cnt = 15
+		}
+		msgs, err := cli.GetNewsletterMessages(ctx, chanJID, &whatsmeow.GetNewsletterMessagesParams{Count: cnt})
+		if err != nil {
+			return "", fmt.Errorf("channel_messages failed: %w", err)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Channel %s posts (%d):\n<whatsapp_messages>\n", chanJID.String(), len(msgs))
+		for _, nm := range msgs {
+			if nm == nil {
+				continue
+			}
+			body := "[" + firstNonEmpty(nm.Type, "post") + "]"
+			if nm.Message != nil {
+				mt, txt, capTxt, _, fname, _, _, skip := extractContent(nm.Message)
+				if !skip {
+					body = firstNonEmpty(txt, capTxt, fname, "["+mt+"]")
+				}
+			}
+			body = db.RedactOTP(strings.ReplaceAll(strings.TrimSpace(body), "\n", " "))
+			fmt.Fprintf(&b, "- [%s] #%d (views:%d): %s\n",
+				nm.Timestamp.UTC().Format("2006-01-02 15:04"), nm.MessageServerID, nm.ViewsCount, body)
+		}
+		b.WriteString("</whatsapp_messages>")
+		return b.String(), nil
+
+	case "channel_post":
+		fp := strings.TrimSpace(req.FilePath)
+		txt := strings.TrimSpace(req.Text)
+		if fp == "" && txt == "" {
+			return "", fmt.Errorf("text or file_path is required for channel_post")
+		}
+		if fp != "" {
+			info, sErr := os.Stat(fp)
+			if sErr != nil {
+				return "", fmt.Errorf("stat %q: %w", fp, sErr)
+			}
+			if !info.Mode().IsRegular() || info.Size() > maxUploadBytes {
+				return "", fmt.Errorf("invalid or oversized file %q", fp)
+			}
+			data, rErr := os.ReadFile(fp)
+			if rErr != nil {
+				return "", fmt.Errorf("read %q: %w", fp, rErr)
+			}
+			ext := strings.ToLower(filepath.Ext(fp))
+			mimeType := mime.TypeByExtension(ext)
+			if mimeType == "" {
+				mimeType = http.DetectContentType(data)
+			}
+			if idx := strings.Index(mimeType, ";"); idx != -1 {
+				mimeType = strings.TrimSpace(mimeType[:idx])
+			}
+			kind := strings.ToLower(strings.TrimSpace(req.MediaType))
+			if kind == "" {
+				switch {
+				case strings.HasPrefix(mimeType, "image/"):
+					kind = "image"
+				case strings.HasPrefix(mimeType, "video/"):
+					kind = "video"
+				default:
+					kind = "document"
+				}
+			}
+			wmType := whatsmeow.MediaDocument
+			switch kind {
+			case "image":
+				wmType = whatsmeow.MediaImage
+			case "video":
+				wmType = whatsmeow.MediaVideo
+			}
+			up, uErr := cli.UploadNewsletter(ctx, data, wmType)
+			if uErr != nil {
+				return "", fmt.Errorf("channel media upload failed: %w", uErr)
+			}
+			var msg *waE2E.Message
+			capText := firstNonEmpty(txt, req.Description)
+			switch kind {
+			case "image":
+				msg = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+					Caption: proto.String(capText), Mimetype: proto.String(mimeType),
+					URL: &up.URL, DirectPath: &up.DirectPath, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
+				}}
+			case "video":
+				msg = &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
+					Caption: proto.String(capText), Mimetype: proto.String(mimeType),
+					URL: &up.URL, DirectPath: &up.DirectPath, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
+				}}
+			default:
+				fn := filepath.Base(fp)
+				msg = &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
+					Caption: proto.String(capText), Mimetype: proto.String(mimeType), FileName: proto.String(fn), Title: proto.String(fn),
+					URL: &up.URL, DirectPath: &up.DirectPath, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
+				}}
+			}
+			resp, sErr := cli.SendMessage(ctx, chanJID, msg, whatsmeow.SendRequestExtra{MediaHandle: up.Handle})
+			if sErr != nil {
+				return "", fmt.Errorf("channel_post failed: %w", sErr)
+			}
+			return fmt.Sprintf("Posted media %s to channel %s (id:%s)", filepath.Base(fp), chanJID.String(), resp.ID), nil
+		}
+		resp, sErr := cli.SendMessage(ctx, chanJID, &waE2E.Message{Conversation: proto.String(txt)})
+		if sErr != nil {
+			return "", fmt.Errorf("channel_post failed: %w", sErr)
+		}
+		return fmt.Sprintf("Posted update to channel %s (id:%s)", chanJID.String(), resp.ID), nil
+
+	default:
+		return "", fmt.Errorf("unknown channel action %q", req.Action)
+	}
+}
+
 func (m *Manager) parseParticipants(raw []string) ([]types.JID, error) {
 	out := make([]types.JID, 0, len(raw))
 	for _, r := range raw {

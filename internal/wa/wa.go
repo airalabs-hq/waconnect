@@ -66,6 +66,20 @@ type ManageGroupReq struct {
 	ResetInvite  bool
 }
 
+type ManageChannelReq struct {
+	Action      string
+	ChannelJID  string
+	InviteLink  string
+	Name        string
+	Description string
+	Text        string
+	FilePath    string
+	MediaType   string
+	ServerID    int
+	Emoji       string
+	Limit       int
+}
+
 type activeCall struct {
 	CallID    string
 	From      types.JID
@@ -90,6 +104,8 @@ type Controller interface {
 	DownloadMedia(ctx context.Context, msg db.Message, destDir string) (string, []byte, error)
 	ManageChat(ctx context.Context, req ManageChatReq) (string, error)
 	ManageGroup(ctx context.Context, req ManageGroupReq) (string, error)
+	ManageChannel(ctx context.Context, req ManageChannelReq) (string, error)
+	PostStatus(ctx context.Context, text, filePath, caption, mediaType string) (string, error)
 	Status() StatusSnapshot
 	RestartPairing(ctx context.Context) error
 	PairWithPhone(ctx context.Context, phone string) (string, error)
@@ -590,6 +606,9 @@ func (m *Manager) handleEvent(rawEvt any) {
 		if m.applyPollVoteEvent(ctx, evt, nil) {
 			return
 		}
+		if m.handleStatusEvent(ctx, evt) {
+			return
+		}
 		if msg, contact := m.parseEventMsg(ctx, evt); msg != nil {
 			var b db.Batch
 			if contact != nil {
@@ -1045,6 +1064,46 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 
 func (m *Manager) parseEventMsg(ctx context.Context, evt *events.Message) (*db.Message, *db.Contact) {
 	return m.parseEventMsgWithLIDs(ctx, evt, nil)
+}
+
+func (m *Manager) handleStatusEvent(ctx context.Context, evt *events.Message) bool {
+	if evt == nil || evt.Message == nil {
+		return false
+	}
+	if evt.Info.Chat.Server != types.BroadcastServer || evt.Info.Chat.User != "status" {
+		return false
+	}
+	msgType, body, caption, mime, _, _, media, skip := extractContent(evt.Message)
+	if skip || m.db == nil {
+		return true
+	}
+	senderJID := m.normalizeJID(ctx, evt.Info.Sender, nil)
+	if senderJID == "" && evt.Info.IsFromMe {
+		m.mu.RLock()
+		if m.client != nil && m.client.Store != nil && m.client.Store.ID != nil {
+			senderJID = m.client.Store.ID.ToNonAD().String()
+		}
+		m.mu.RUnlock()
+	}
+	senderName := evt.Info.PushName
+	if evt.Info.IsFromMe {
+		senderName = "Me"
+	} else if senderName == "" {
+		senderName = senderJID
+	}
+	ts := evt.Info.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	_ = m.db.UpsertStatus(ctx, db.StatusUpdate{
+		ID: evt.Info.ID, SenderJID: senderJID, SenderName: senderName,
+		FromMe: evt.Info.IsFromMe, Timestamp: ts, MsgType: msgType,
+		Body: body, MediaCaption: caption, MediaMime: mime,
+		MediaDirectPath: media.directPath, MediaKey: media.mediaKey,
+		MediaEncSHA256: media.encSHA256, MediaSHA256: media.fileSHA256,
+		MediaFileLength: media.fileLength,
+	})
+	return true
 }
 
 func (m *Manager) parseEventMsgWithLIDs(ctx context.Context, evt *events.Message, localLIDs map[string]string) (*db.Message, *db.Contact) {
