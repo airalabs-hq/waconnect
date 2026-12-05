@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -46,12 +47,23 @@ type Health struct {
 type TargetResult struct {
 	Agent       string         `json:"agent"`
 	Transport   string         `json:"transport"`
+	ServerName  string         `json:"server_name,omitempty"`
 	ConfigPath  string         `json:"config_path,omitempty"`
 	Applied     bool           `json:"applied"`
 	ReloadHint  string         `json:"reload_hint,omitempty"`
 	Error       string         `json:"error,omitempty"`
 	HTTPConfig  map[string]any `json:"http_config,omitempty"`
 	StdioConfig map[string]any `json:"stdio_config,omitempty"`
+}
+
+type ProfileInfo struct {
+	Name      string `json:"name"`
+	DataDir   string `json:"data_dir"`
+	BindAddr  string `json:"bind_addr,omitempty"`
+	Running   bool   `json:"running"`
+	Paired    bool   `json:"paired"`
+	Connected bool   `json:"connected"`
+	State     string `json:"state,omitempty"`
 }
 
 var SupportedTargets = []string{
@@ -70,6 +82,99 @@ func DefaultDataDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".waconnect"), nil
+}
+
+// NormalizeProfile validates and normalizes a multi-account profile slug.
+// Empty or "default" returns "" (the primary ~/.waconnect directory).
+func NormalizeProfile(raw string) (string, error) {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	if p == "" || p == "default" {
+		return "", nil
+	}
+	if len(p) > 32 {
+		return "", fmt.Errorf("profile name %q exceeds 32 characters", raw)
+	}
+	for _, r := range p {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return "", fmt.Errorf("invalid profile name %q (use lowercase letters, digits, '-' or '_')", raw)
+		}
+	}
+	return p, nil
+}
+
+// ProfileDataDir resolves the isolated data directory for a profile (defaulting to ~/.waconnect
+// for the default profile and ~/.waconnect/profiles/<name> for named profiles).
+func ProfileDataDir(explicitDir, profile string) (dataDir string, normProfile string, err error) {
+	if strings.TrimSpace(profile) == "" && strings.TrimSpace(explicitDir) == "" {
+		profile = strings.TrimSpace(os.Getenv("WACONNECT_PROFILE"))
+	}
+	normProfile, err = NormalizeProfile(profile)
+	if err != nil {
+		return "", "", err
+	}
+	if strings.TrimSpace(explicitDir) != "" {
+		return filepath.Clean(explicitDir), normProfile, nil
+	}
+	base, err := DefaultDataDir()
+	if err != nil {
+		return "", "", err
+	}
+	if normProfile == "" {
+		return base, "", nil
+	}
+	return filepath.Join(base, "profiles", normProfile), normProfile, nil
+}
+
+// ProfileServerName returns the MCP server config key ("whatsapp" or "whatsapp-<profile>").
+func ProfileServerName(profile string) string {
+	p, err := NormalizeProfile(profile)
+	if err != nil || p == "" {
+		return "whatsapp"
+	}
+	return "whatsapp-" + p
+}
+
+// ListProfiles discovers the default profile and all named profiles under <baseDir>/profiles/.
+func ListProfiles(ctx context.Context, baseDir string) ([]ProfileInfo, error) {
+	if strings.TrimSpace(baseDir) == "" {
+		var err error
+		baseDir, err = DefaultDataDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+	inspect := func(name, dir string) ProfileInfo {
+		pi := ProfileInfo{Name: name, DataDir: dir, State: "stopped"}
+		if m, err := ReadDaemonMeta(dir); err == nil && strings.TrimSpace(m.BindAddr) != "" {
+			pi.BindAddr = strings.TrimSpace(m.BindAddr)
+			if h, hErr := CheckHealth(ctx, "http://"+pi.BindAddr); hErr == nil {
+				pi.Running = true
+				pi.Paired = h.Paired
+				pi.Connected = h.Connected
+				pi.State = h.State
+			}
+		}
+		return pi
+	}
+
+	var out []ProfileInfo
+	if fileExists(filepath.Join(baseDir, "tokens.json")) || fileExists(filepath.Join(baseDir, "waconnect.db")) || fileExists(filepath.Join(baseDir, "daemon.json")) {
+		out = append(out, inspect("default", baseDir))
+	}
+	profRoot := filepath.Join(baseDir, "profiles")
+	if entries, err := os.ReadDir(profRoot); err == nil {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e.IsDir() {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			out = append(out, inspect(name, filepath.Join(profRoot, name)))
+		}
+	}
+	return out, nil
 }
 
 func LoadConfig(dataDir, bindAddr string) (*Config, error) {
@@ -371,26 +476,39 @@ func DetectInstalledTargets(home string) []string {
 }
 
 func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) TargetResult {
+	return ConfigureTargetForProfile(target, home, exePath, mcpURL, token, "", dryRun)
+}
+
+func ConfigureTargetForProfile(target, home, exePath, mcpURL, token, profile string, dryRun bool) TargetResult {
 	target = normalizeTarget(target)
+	normProf, _ := NormalizeProfile(profile)
+	serverName := ProfileServerName(normProf)
+
 	httpSnippet := map[string]any{
 		"type": "http", "url": mcpURL,
 		"headers": map[string]string{"Authorization": "Bearer " + token},
+	}
+	stdioArgs := []string{"stdio"}
+	stdioEnv := map[string]string{"WACONNECT_TOKEN": token}
+	if normProf != "" {
+		stdioArgs = append(stdioArgs, "--profile", normProf)
+		stdioEnv["WACONNECT_PROFILE"] = normProf
 	}
 	// Omit hardcoded --endpoint so the stdio shim always auto-discovers the active daemon port.
 	// Pass the Bearer token via env rather than CLI args so it stays out of process listings.
 	stdioSnippet := map[string]any{
 		"command": exePath,
-		"args":    []string{"stdio"},
-		"env":     map[string]string{"WACONNECT_TOKEN": token},
+		"args":    stdioArgs,
+		"env":     stdioEnv,
 	}
-	res := TargetResult{Agent: target, HTTPConfig: httpSnippet, StdioConfig: stdioSnippet}
+	res := TargetResult{Agent: target, ServerName: serverName, HTTPConfig: httpSnippet, StdioConfig: stdioSnippet}
 
 	switch target {
 	case "claude-code":
 		res.Transport, res.ConfigPath = "http", filepath.Join(home, ".claude.json")
 		res.ReloadHint = "Open a new Claude Code session (or run /mcp)."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", httpSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, httpSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -399,9 +517,9 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 
 	case "claude-desktop":
 		res.Transport, res.ConfigPath = "stdio", claudeDesktopConfigPath(home)
-		res.ReloadHint = "Restart Claude Desktop to load whatsapp."
+		res.ReloadHint = "Restart Claude Desktop to load " + serverName + "."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, stdioSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -412,7 +530,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.Transport, res.ConfigPath = "http", filepath.Join(home, ".cursor", "mcp.json")
 		res.ReloadHint = "Cursor auto-reloads ~/.cursor/mcp.json."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", httpSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, httpSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -423,7 +541,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.Transport, res.ConfigPath = "stdio", antigravityMCPConfigPath(home)
 		res.ReloadHint = "Reload MCP servers in Antigravity."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, stdioSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -436,7 +554,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		entry := map[string]any{"httpUrl": mcpURL, "headers": map[string]string{"Authorization": "Bearer " + token}}
 		res.HTTPConfig = entry
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", entry); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, entry); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -445,9 +563,9 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 
 	case "vscode":
 		res.Transport, res.ConfigPath = "http", vscodeMCPConfigPath(home)
-		res.ReloadHint = "Open VS Code Copilot Chat → MCP Servers and start whatsapp."
+		res.ReloadHint = "Open VS Code Copilot Chat → MCP Servers and start " + serverName + "."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "servers", "whatsapp", httpSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "servers", serverName, httpSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -458,7 +576,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".codex", "config.toml")
 		res.ReloadHint = "Start a new Codex session."
 		if !dryRun {
-			if err := upsertCodexTOML(res.ConfigPath, exePath, token); err != nil {
+			if err := upsertCodexTOML(res.ConfigPath, serverName, normProf, exePath, token); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -469,7 +587,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.Transport, res.ConfigPath = "http", filepath.Join(home, ".openclaw", "mcp.json")
 		res.ReloadHint = "Reload OpenClaw MCP configuration."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", httpSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, httpSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -480,7 +598,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".codeium", "windsurf", "mcp_config.json")
 		res.ReloadHint = "Refresh MCP servers in Windsurf Cascade."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, stdioSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -490,15 +608,16 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 	case "opencode":
 		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".config", "opencode", "opencode.json")
 		res.ReloadHint = "Start a new OpenCode session."
+		ocCmd := append([]string{exePath}, stdioArgs...)
 		entry := map[string]any{
 			"type":        "local",
-			"command":     []string{exePath, "stdio"},
-			"environment": map[string]string{"WACONNECT_TOKEN": token},
+			"command":     ocCmd,
+			"environment": stdioEnv,
 			"enabled":     true,
 		}
 		res.StdioConfig = entry
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcp", "whatsapp", entry); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcp", serverName, entry); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -509,7 +628,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.Transport, res.ConfigPath = "stdio", zedConfigPath(home)
 		res.ReloadHint = "Restart Zed or reload context servers in Assistant."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "context_servers", "whatsapp", stdioSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "context_servers", serverName, stdioSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -521,13 +640,13 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.ReloadHint = "Reload MCP Servers in Cline."
 		entry := map[string]any{
 			"command":  exePath,
-			"args":     []string{"stdio"},
-			"env":      map[string]string{"WACONNECT_TOKEN": token},
+			"args":     stdioArgs,
+			"env":      stdioEnv,
 			"disabled": false,
 		}
 		res.StdioConfig = entry
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", entry); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, entry); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -538,7 +657,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".kiro", "settings", "mcp.json")
 		res.ReloadHint = "Reconnect MCP servers in Kiro."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, stdioSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -549,7 +668,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.Transport, res.ConfigPath = "stdio", traeMCPConfigPath(home)
 		res.ReloadHint = "Reload MCP servers in Trae."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, stdioSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -561,13 +680,13 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.ReloadHint = "Reload MCP Servers in Roo Code."
 		entry := map[string]any{
 			"command":  exePath,
-			"args":     []string{"stdio"},
-			"env":      map[string]string{"WACONNECT_TOKEN": token},
+			"args":     stdioArgs,
+			"env":      stdioEnv,
 			"disabled": false,
 		}
 		res.StdioConfig = entry
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", entry); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, entry); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -578,7 +697,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".config", "amp", "settings.json")
 		res.ReloadHint = "Start a new Amp session."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "amp.mcpServers", "whatsapp", stdioSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "amp.mcpServers", serverName, stdioSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -589,7 +708,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.Transport, res.ConfigPath = "stdio", gooseConfigPath(home)
 		res.ReloadHint = "Start a new Goose session."
 		if !dryRun {
-			if err := upsertGooseYAML(res.ConfigPath, exePath, token); err != nil {
+			if err := upsertGooseYAML(res.ConfigPath, serverName, normProf, exePath, token); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -600,7 +719,7 @@ func ConfigureTarget(target, home, exePath, mcpURL, token string, dryRun bool) T
 		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".lmstudio", "mcp.json")
 		res.ReloadHint = "Reload MCP servers in LM Studio."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", "whatsapp", stdioSnippet); err != nil {
+			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, stdioSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -750,15 +869,23 @@ func gooseConfigPath(home string) string {
 	return filepath.Join(home, ".config", "goose", "config.yaml")
 }
 
-func upsertGooseYAML(path, exePath, token string) error {
+func upsertGooseYAML(path, serverName, profile, exePath, token string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	const beginMarker = "  # BEGIN waconnect"
-	const endMarker = "  # END waconnect"
+	beginMarker := "  # BEGIN waconnect"
+	endMarker := "  # END waconnect"
+	argsYAML := "      - stdio\n"
+	extraEnv := ""
+	if profile != "" {
+		beginMarker = "  # BEGIN waconnect-" + profile
+		endMarker = "  # END waconnect-" + profile
+		argsYAML = fmt.Sprintf("      - stdio\n      - --profile\n      - %s\n", profile)
+		extraEnv = fmt.Sprintf("      WACONNECT_PROFILE: %q\n", profile)
+	}
 	block := fmt.Sprintf(
-		"%s\n  whatsapp:\n    name: whatsapp\n    type: stdio\n    cmd: %q\n    args:\n      - stdio\n    envs:\n      WACONNECT_TOKEN: %q\n    enabled: true\n    timeout: 300\n%s\n",
-		beginMarker, exePath, token, endMarker,
+		"%s\n  %s:\n    name: %s\n    type: stdio\n    cmd: %q\n    args:\n%s    envs:\n      WACONNECT_TOKEN: %q\n%s    enabled: true\n    timeout: 300\n%s\n",
+		beginMarker, serverName, serverName, exePath, argsYAML, token, extraEnv, endMarker,
 	)
 
 	existing := ""
@@ -829,14 +956,23 @@ func upsertJSON(path, rootKey, name string, entry map[string]any) error {
 	return os.Rename(tmp, path)
 }
 
-func upsertCodexTOML(path, exePath, token string) error {
+func upsertCodexTOML(path, serverName, profile, exePath, token string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	const beginMarker = "# BEGIN waconnect"
-	const endMarker = "# END waconnect"
-	block := fmt.Sprintf("%s\n[mcp_servers.whatsapp]\ncommand = %q\nargs = [\"stdio\"]\n\n[mcp_servers.whatsapp.env]\nWACONNECT_TOKEN = %q\n%s\n",
-		beginMarker, exePath, token, endMarker)
+	tomlKey := strings.ReplaceAll(serverName, "-", "_")
+	beginMarker := "# BEGIN waconnect"
+	endMarker := "# END waconnect"
+	argsTOML := `["stdio"]`
+	extraEnv := ""
+	if profile != "" {
+		beginMarker = "# BEGIN waconnect-" + profile
+		endMarker = "# END waconnect-" + profile
+		argsTOML = fmt.Sprintf(`["stdio", "--profile", %q]`, profile)
+		extraEnv = fmt.Sprintf("WACONNECT_PROFILE = %q\n", profile)
+	}
+	block := fmt.Sprintf("%s\n[mcp_servers.%s]\ncommand = %q\nargs = %s\n\n[mcp_servers.%s.env]\nWACONNECT_TOKEN = %q\n%s%s\n",
+		beginMarker, tomlKey, exePath, argsTOML, tomlKey, token, extraEnv, endMarker)
 
 	existing := ""
 	if raw, err := os.ReadFile(path); err == nil {

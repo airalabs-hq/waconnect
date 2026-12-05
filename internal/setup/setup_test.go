@@ -1,6 +1,7 @@
 package setup_test
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"os"
@@ -157,5 +158,58 @@ func TestConfigureExtendedAgentTargets(t *testing.T) {
 	s := string(gooseRaw)
 	if !strings.Contains(s, "GOOSE_PROVIDER: anthropic") || !strings.Contains(s, "  developer:") || strings.Count(s, "  whatsapp:") != 1 || !strings.Contains(s, "wac_goose_3") {
 		t.Fatalf("goose YAML not preserved/updated cleanly:\n%s", s)
+	}
+}
+
+func TestMultiAccountProfilesIsolationAndConfigKeys(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("WACONNECT_DIR", base)
+
+	// 1. Profile slug validation and isolated data directories
+	defDir, defProf, err := setup.ProfileDataDir("", "default")
+	if err != nil || defProf != "" || defDir != base {
+		t.Fatalf("default profile mismatch: dir=%q prof=%q err=%v", defDir, defProf, err)
+	}
+	workDir, workProf, err := setup.ProfileDataDir("", "Work")
+	if err != nil || workProf != "work" || workDir != filepath.Join(base, "profiles", "work") {
+		t.Fatalf("work profile mismatch: dir=%q prof=%q err=%v", workDir, workProf, err)
+	}
+	if _, _, err := setup.ProfileDataDir("", "../escape"); err == nil {
+		t.Fatal("expected path traversal profile name to fail")
+	}
+
+	// 2. Coexisting default + work profiles inside Cursor, Codex TOML, and Goose YAML
+	home := t.TempDir()
+	_ = setup.ConfigureTargetForProfile("cursor", home, "/bin/waconnect", "http://127.0.0.1:18742/mcp", "tok_def", "", false)
+	resWork := setup.ConfigureTargetForProfile("cursor", home, "/bin/waconnect", "http://127.0.0.1:18743/mcp", "tok_work", "work", false)
+	if !resWork.Applied || resWork.ServerName != "whatsapp-work" {
+		t.Fatalf("cursor work profile failed: %+v", resWork)
+	}
+	curRaw, _ := os.ReadFile(resWork.ConfigPath)
+	if !strings.Contains(string(curRaw), `"whatsapp"`) || !strings.Contains(string(curRaw), `"whatsapp-work"`) {
+		t.Fatalf("expected both default and work entries in cursor mcp.json:\n%s", string(curRaw))
+	}
+
+	_ = setup.ConfigureTargetForProfile("codex", home, "/bin/waconnect", "http://127.0.0.1:18742/mcp", "tok_def", "", false)
+	_ = setup.ConfigureTargetForProfile("codex", home, "/bin/waconnect", "http://127.0.0.1:18743/mcp", "tok_work", "work", false)
+	tomlRaw, _ := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
+	if !strings.Contains(string(tomlRaw), "[mcp_servers.whatsapp]") || !strings.Contains(string(tomlRaw), "[mcp_servers.whatsapp_work]") || !strings.Contains(string(tomlRaw), `WACONNECT_PROFILE = "work"`) {
+		t.Fatalf("codex multi-profile TOML missing entries:\n%s", string(tomlRaw))
+	}
+
+	_ = setup.ConfigureTargetForProfile("goose", home, "/bin/waconnect", "http://127.0.0.1:18742/mcp", "tok_def", "", false)
+	gWork := setup.ConfigureTargetForProfile("goose", home, "/bin/waconnect", "http://127.0.0.1:18743/mcp", "tok_work", "work", false)
+	gooseRaw, _ := os.ReadFile(gWork.ConfigPath)
+	if !strings.Contains(string(gooseRaw), "  whatsapp:") || !strings.Contains(string(gooseRaw), "  whatsapp-work:") || !strings.Contains(string(gooseRaw), `WACONNECT_PROFILE: "work"`) {
+		t.Fatalf("goose multi-profile YAML missing entries:\n%s", string(gooseRaw))
+	}
+
+	// 3. ListProfiles discovers default + named profiles
+	_ = os.MkdirAll(workDir, 0o700)
+	_, _ = setup.LoadOrCreateTokens(base)
+	_, _ = setup.LoadOrCreateTokens(workDir)
+	profiles, err := setup.ListProfiles(context.Background(), base)
+	if err != nil || len(profiles) != 2 || profiles[0].Name != "default" || profiles[1].Name != "work" {
+		t.Fatalf("unexpected ListProfiles: %+v err=%v", profiles, err)
 	}
 }

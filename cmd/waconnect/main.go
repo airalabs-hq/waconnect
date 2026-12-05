@@ -49,6 +49,8 @@ func main() {
 		err = cmdSchedule(args)
 	case "events":
 		err = cmdEvents(args)
+	case "profiles":
+		err = cmdProfiles(args)
 	case "stdio":
 		err = cmdStdio(args)
 	case "serve":
@@ -81,6 +83,7 @@ Usage:
   waconnect firewall <cmd>    Manage privacy firewall (list, block <chat>, unblock <chat>)
   waconnect schedule <cmd>    Manage scheduled messages (list, cancel <id>)
   waconnect events [flags]    Stream live WhatsApp events over local SSE (/events)
+  waconnect profiles [flags]  List configured WhatsApp account profiles (--profile <name>)
   waconnect stdio [flags]     Self-healing stdio-to-HTTP MCP proxy shim
   waconnect serve [flags]     Run the background MCP + WhatsApp daemon in foreground
   waconnect stop              Stop the background daemon
@@ -91,11 +94,16 @@ Usage:
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
+	profile := fs.String("profile", "", "Account profile name (default ~/.waconnect, named ~/.waconnect/profiles/<name>)")
 	addr := fs.String("addr", "", "Loopback bind address (default 127.0.0.1:18742)")
 	webhook := fs.String("webhook-url", "", "Optional webhook URL for HMAC-signed live WhatsApp event push (or WACONNECT_WEBHOOK_URL)")
 	_ = fs.Parse(args)
 
-	cfg, err := setup.LoadConfig(*dir, *addr)
+	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, *addr)
 	if err != nil {
 		return err
 	}
@@ -167,6 +175,7 @@ func cmdConnect(args []string) error {
 	agentFlag := fs.String("agent", "auto", "Target AI agent: auto, all, "+strings.Join(setup.SupportedTargets, ", ")+", or custom name")
 	mode := fs.String("mode", "read_send", "Permission scope: read_send (default) or read_only")
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
+	profile := fs.String("profile", "", "Account profile name for multi-account setups (e.g. work)")
 	addr := fs.String("addr", "", "Loopback bind address")
 	noWrite := fs.Bool("no-write", false, "Output config snippets without modifying agent config files")
 	asJSON := fs.Bool("json", false, "Emit strict JSON output")
@@ -176,7 +185,11 @@ func cmdConnect(args []string) error {
 		return fmt.Errorf("invalid --mode %q (expected read_send or read_only)", *mode)
 	}
 
-	cfg, err := setup.LoadConfig(*dir, *addr)
+	dataDir, normProfile, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, *addr)
 	if err != nil {
 		return err
 	}
@@ -226,7 +239,7 @@ func cmdConnect(args []string) error {
 		wg.Add(1)
 		go func(idx int, target string) {
 			defer wg.Done()
-			results[idx] = setup.ConfigureTarget(target, home, exePath, cfg.MCPURL(), tok, *noWrite)
+			results[idx] = setup.ConfigureTargetForProfile(target, home, exePath, cfg.MCPURL(), tok, normProfile, *noWrite)
 		}(i, t)
 	}
 	wg.Wait()
@@ -278,6 +291,7 @@ func cmdStdio(args []string) error {
 	endpoint := fs.String("endpoint", "", "Optional explicit daemon MCP URL")
 	token := fs.String("token", "", "Bearer token (or WACONNECT_TOKEN env)")
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
+	profile := fs.String("profile", "", "Account profile name (or WACONNECT_PROFILE env)")
 	addr := fs.String("addr", "", "Loopback bind address")
 	_ = fs.Parse(args)
 
@@ -289,9 +303,9 @@ func cmdStdio(args []string) error {
 		return fmt.Errorf("--token (or WACONNECT_TOKEN) is required")
 	}
 
-	resolvedDir := *dir
-	if strings.TrimSpace(resolvedDir) == "" {
-		resolvedDir, _ = setup.DefaultDataDir()
+	resolvedDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
 	}
 
 	resolveEp := func() string {
@@ -337,12 +351,17 @@ func cmdStdio(args []string) error {
 func cmdStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	dir := fs.String("dir", "", "Data directory")
+	profile := fs.String("profile", "", "Account profile name")
 	addr := fs.String("addr", "", "Daemon address")
 	waitDur := fs.Duration("wait", 0, "Wait up to this duration for pairing (e.g. 120s)")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 	_ = fs.Parse(args)
 
-	cfg, err := setup.LoadConfig(*dir, *addr)
+	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, *addr)
 	if err != nil {
 		return err
 	}
@@ -386,12 +405,17 @@ func cmdStatus(args []string) error {
 func cmdPair(args []string) error {
 	fs := flag.NewFlagSet("pair", flag.ExitOnError)
 	dir := fs.String("dir", "", "Data directory")
+	profile := fs.String("profile", "", "Account profile name")
 	addr := fs.String("addr", "", "Daemon address")
 	phone := fs.String("phone", "", "Optional phone number with country code for 8-digit pairing code")
 	reset := fs.Bool("reset", false, "Unlink existing session before pairing")
 	_ = fs.Parse(args)
 
-	cfg, err := setup.LoadConfig(*dir, *addr)
+	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, *addr)
 	if err != nil {
 		return err
 	}
@@ -425,8 +449,13 @@ func cmdPair(args []string) error {
 func cmdStop(args []string) error {
 	fs := flag.NewFlagSet("stop", flag.ExitOnError)
 	dir := fs.String("dir", "", "Data directory")
+	profile := fs.String("profile", "", "Account profile name")
 	_ = fs.Parse(args)
-	cfg, err := setup.LoadConfig(*dir, "")
+	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, "")
 	if err != nil {
 		return err
 	}
@@ -460,6 +489,7 @@ func cmdStop(args []string) error {
 func cmdExport(args []string) error {
 	fs := flag.NewFlagSet("export", flag.ExitOnError)
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
+	profile := fs.String("profile", "", "Account profile name")
 	chat := fs.String("chat", "", "Chat name, phone, or JID (omit to export all non-blocked chats)")
 	format := fs.String("format", "md", "Export format: md, json, jsonl, csv, or txt")
 	after := fs.String("after", "", "Start time filter (e.g. 24h, 7d, 30d, today, 2026-11-01)")
@@ -467,7 +497,11 @@ func cmdExport(args []string) error {
 	outPath := fs.String("out", "", "Optional explicit output file path")
 	_ = fs.Parse(args)
 
-	cfg, err := setup.LoadConfig(*dir, "")
+	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, "")
 	if err != nil {
 		return err
 	}
@@ -517,6 +551,7 @@ func cmdExport(args []string) error {
 func cmdFirewall(args []string) error {
 	fs := flag.NewFlagSet("firewall", flag.ExitOnError)
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
+	profile := fs.String("profile", "", "Account profile name")
 	_ = fs.Parse(args)
 
 	rest := fs.Args()
@@ -529,7 +564,11 @@ func cmdFirewall(args []string) error {
 		target = strings.TrimSpace(strings.Join(rest[1:], " "))
 	}
 
-	cfg, err := setup.LoadConfig(*dir, "")
+	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, "")
 	if err != nil {
 		return err
 	}
@@ -615,6 +654,7 @@ func cmdFirewall(args []string) error {
 func cmdSchedule(args []string) error {
 	fs := flag.NewFlagSet("schedule", flag.ExitOnError)
 	dir := fs.String("dir", "", "Data directory")
+	profile := fs.String("profile", "", "Account profile name")
 	statusFilter := fs.String("status", "pending", "Filter status: pending, sent, failed, cancelled, or all")
 	_ = fs.Parse(args)
 
@@ -623,7 +663,11 @@ func cmdSchedule(args []string) error {
 	if len(rest) > 0 {
 		action = strings.ToLower(strings.TrimSpace(rest[0]))
 	}
-	cfg, err := setup.LoadConfig(*dir, "")
+	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, "")
 	if err != nil {
 		return err
 	}
@@ -678,10 +722,15 @@ func cmdSchedule(args []string) error {
 func cmdEvents(args []string) error {
 	fs := flag.NewFlagSet("events", flag.ExitOnError)
 	dir := fs.String("dir", "", "Data directory")
+	profile := fs.String("profile", "", "Account profile name")
 	addr := fs.String("addr", "", "Daemon address")
 	_ = fs.Parse(args)
 
-	cfg, err := setup.LoadConfig(*dir, *addr)
+	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, *addr)
 	if err != nil {
 		return err
 	}
@@ -721,6 +770,36 @@ func cmdEvents(args []string) error {
 		return nil
 	}
 	return sc.Err()
+}
+
+func cmdProfiles(args []string) error {
+	fs := flag.NewFlagSet("profiles", flag.ExitOnError)
+	dir := fs.String("dir", "", "Base data directory (default ~/.waconnect)")
+	asJSON := fs.Bool("json", false, "Emit JSON output")
+	_ = fs.Parse(args)
+
+	list, err := setup.ListProfiles(context.Background(), *dir)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(list)
+	}
+	if len(list) == 0 {
+		fmt.Println("No profiles configured yet. Run `waconnect connect` or `waconnect connect --profile work`.")
+		return nil
+	}
+	fmt.Printf("Profiles (%d):\n", len(list))
+	for _, p := range list {
+		addr := p.BindAddr
+		if addr == "" {
+			addr = "-"
+		}
+		fmt.Printf("  - %-12s state=%-12s paired=%-5v addr=%-18s dir=%s\n", p.Name, p.State, p.Paired, addr, p.DataDir)
+	}
+	return nil
 }
 
 func stripDigits(s string) string {
