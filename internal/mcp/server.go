@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	Version            = "0.6.2"
+	Version            = "0.7.0"
 	maxPayloadRunes    = 12000
 	maxBatchChatsRead  = 5
 	maxInlineImageByte = 512 * 1024

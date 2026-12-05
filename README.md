@@ -108,7 +108,7 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
 
 ## Tools
 
-8 consolidated tools (`~1,100` tokens total). Pass `--mode read_only` to expose only the 4 read tools.
+8 consolidated tools (`~1,500` tokens total). Pass `--mode read_only` to expose only the 4 read tools.
 
 <div align="center">
   <picture>
@@ -130,10 +130,10 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
 
 <br />
 
-- **Calls & call logs.** Not exposed by WhatsApp's Linked Devices protocol.
-- **Statuses (Stories) & Channels.** Kept out of sync so broadcast feeds don't clutter your inbox.
-- **Built-in speech-to-text.** `wa_media` saves raw audio files so you can transcribe them with your own model or Whisper.
+- **Placing or answering VoIP calls.** Not supported by WhatsApp's Linked Devices protocol (incoming and missed call events are logged and searchable, and ringing calls can be declined via `call_reject`).
+- **Cloud speech-to-text.** No audio leaves your machine. `wa_media(transcribe=true)` calls your local Whisper CLI (`mlx_whisper` / `whisper` or `WACONNECT_TRANSCRIBE_CMD`) and indexes transcripts into local SQLite FTS5.
 - **Editing or deleting others' messages.** Limited to your own messages per WhatsApp rules.
+- **Remote hosting or web UI.** Bound strictly to `127.0.0.1` loopback so WhatsApp traffic stays local.
 
 </details>
 
@@ -186,7 +186,7 @@ Measured on Apple M4 (`CGO_ENABLED=0`, 2,000 messages, 500 contacts).
 
 <br />
 
-One background `waconnect serve` process holds the WhatsApp connection via `whatsmeow`, syncs into SQLite (`~/.waconnect/waconnect.db`), and serves MCP on `127.0.0.1:18742/mcp`. Agents using `stdio` talk through `waconnect stdio`, which auto-starts the daemon if it isn't running.
+One background `waconnect serve` process holds the WhatsApp connection via `whatsmeow`, syncs into SQLite (`~/.waconnect/waconnect.db`), serves MCP on `127.0.0.1:18742/mcp`, and streams live events on `/events`. Agents using `stdio` talk through `waconnect stdio`, which auto-starts the daemon if it isn't running. Pass `--profile <name>` to run multiple isolated WhatsApp accounts side by side.
 
 ## Privacy & Safety
 
@@ -223,6 +223,17 @@ waconnect export --chat "Rahul" --format md  # Export one chat (omit --chat for 
 waconnect firewall list                      # List hidden chats
 waconnect firewall block "Family Group"      # Hide a chat from all AI tools
 waconnect firewall unblock "Family Group"    # Unhide a chat (terminal only)
+```
+
+**Schedules, live events & profiles**
+
+```bash
+waconnect schedule list                      # List pending scheduled sends
+waconnect schedule cancel sched_abc123       # Cancel a pending scheduled send
+waconnect events                             # Stream live WhatsApp events over local SSE
+waconnect serve --webhook-url http://127.0.0.1:9000/hook  # HMAC-signed webhook push
+waconnect connect --profile work --agent auto             # Add a second WhatsApp account
+waconnect profiles                           # List configured profiles and status
 ```
 
 ## Build from Source
