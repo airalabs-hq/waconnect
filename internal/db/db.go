@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -102,11 +103,37 @@ type Stats struct {
 	BlockedChats int `json:"blocked_chats"`
 }
 
+type Poll struct {
+	ChatJID    string   `json:"chat_jid"`
+	MsgID      string   `json:"msg_id"`
+	Question   string   `json:"question"`
+	Options    []string `json:"options"`
+	MaxChoices int      `json:"max_choices"`
+	CreatorJID string   `json:"creator_jid,omitempty"`
+}
+
+type PollVote struct {
+	ChatJID   string   `json:"chat_jid"`
+	PollMsgID string   `json:"poll_msg_id"`
+	VoterJID  string   `json:"voter_jid"`
+	VoterName string   `json:"voter_name,omitempty"`
+	Selected  []string `json:"selected"`
+	UpdatedAt int64    `json:"updated_at"`
+}
+
+type PollTally struct {
+	Option string   `json:"option"`
+	Count  int      `json:"count"`
+	Voters []string `json:"voters,omitempty"`
+}
+
 type Batch struct {
-	LIDs     [][2]string
-	Contacts []Contact
-	Chats    []Chat
-	Messages []Message
+	LIDs      [][2]string
+	Contacts  []Contact
+	Chats     []Chat
+	Messages  []Message
+	Polls     []Poll
+	PollVotes []PollVote
 }
 
 type ListFilter struct {
@@ -298,7 +325,7 @@ func (d *DB) Close() error {
 func (d *DB) migrate(ctx context.Context) error {
 	var userVer int
 	_ = d.w.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVer)
-	if userVer >= 3 {
+	if userVer >= 4 {
 		return nil
 	}
 
@@ -308,24 +335,50 @@ func (d *DB) migrate(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if userVer == 2 {
-		v3Alters := []string{
-			`ALTER TABLE messages ADD COLUMN media_direct_path TEXT NOT NULL DEFAULT '';`,
-			`ALTER TABLE messages ADD COLUMN media_key BLOB;`,
-			`ALTER TABLE messages ADD COLUMN media_enc_sha256 BLOB;`,
-			`ALTER TABLE messages ADD COLUMN media_sha256 BLOB;`,
-			`ALTER TABLE messages ADD COLUMN media_file_length INTEGER NOT NULL DEFAULT 0;`,
-			`PRAGMA user_version = 3;`,
+	v4Polls := []string{
+		`CREATE TABLE IF NOT EXISTS polls (
+			chat_jid TEXT NOT NULL,
+			msg_id TEXT NOT NULL,
+			question TEXT NOT NULL DEFAULT '',
+			options_json TEXT NOT NULL DEFAULT '[]',
+			max_choices INTEGER NOT NULL DEFAULT 1,
+			creator_jid TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (chat_jid, msg_id)
+		);`,
+		`CREATE TABLE IF NOT EXISTS poll_votes (
+			chat_jid TEXT NOT NULL,
+			poll_msg_id TEXT NOT NULL,
+			voter_jid TEXT NOT NULL,
+			voter_name TEXT NOT NULL DEFAULT '',
+			selected_json TEXT NOT NULL DEFAULT '[]',
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (chat_jid, poll_msg_id, voter_jid)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes(chat_jid, poll_msg_id);`,
+		`PRAGMA user_version = 4;`,
+	}
+
+	if userVer == 2 || userVer == 3 {
+		var alters []string
+		if userVer == 2 {
+			alters = append(alters,
+				`ALTER TABLE messages ADD COLUMN media_direct_path TEXT NOT NULL DEFAULT '';`,
+				`ALTER TABLE messages ADD COLUMN media_key BLOB;`,
+				`ALTER TABLE messages ADD COLUMN media_enc_sha256 BLOB;`,
+				`ALTER TABLE messages ADD COLUMN media_sha256 BLOB;`,
+				`ALTER TABLE messages ADD COLUMN media_file_length INTEGER NOT NULL DEFAULT 0;`,
+			)
 		}
-		for _, s := range v3Alters {
+		alters = append(alters, v4Polls...)
+		for _, s := range alters {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
 				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-					return fmt.Errorf("migrate v3: %w\nSQL: %s", err, s)
+					return fmt.Errorf("migrate v4: %w\nSQL: %s", err, s)
 				}
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("migrate v3 commit: %w", err)
+			return fmt.Errorf("migrate v4 commit: %w", err)
 		}
 		return nil
 	}
@@ -392,6 +445,25 @@ func (d *DB) migrate(ctx context.Context) error {
 			phone_jid TEXT NOT NULL,
 			updated_at INTEGER NOT NULL DEFAULT 0
 		);`,
+		`CREATE TABLE IF NOT EXISTS polls (
+			chat_jid TEXT NOT NULL,
+			msg_id TEXT NOT NULL,
+			question TEXT NOT NULL DEFAULT '',
+			options_json TEXT NOT NULL DEFAULT '[]',
+			max_choices INTEGER NOT NULL DEFAULT 1,
+			creator_jid TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (chat_jid, msg_id)
+		);`,
+		`CREATE TABLE IF NOT EXISTS poll_votes (
+			chat_jid TEXT NOT NULL,
+			poll_msg_id TEXT NOT NULL,
+			voter_jid TEXT NOT NULL,
+			voter_name TEXT NOT NULL DEFAULT '',
+			selected_json TEXT NOT NULL DEFAULT '[]',
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (chat_jid, poll_msg_id, voter_jid)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes(chat_jid, poll_msg_id);`,
 
 		`DROP TRIGGER IF EXISTS trg_messages_ai;`,
 		`DROP TRIGGER IF EXISTS trg_messages_ad;`,
@@ -422,7 +494,7 @@ func (d *DB) migrate(ctx context.Context) error {
 			VALUES (new.rowid, new.sender_name, new.body, new.media_caption, new.media_filename, new.transcript);
 		END;`,
 		`INSERT INTO messages_fts(messages_fts) VALUES('rebuild');`,
-		`PRAGMA user_version = 3;`,
+		`PRAGMA user_version = 4;`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
@@ -997,10 +1069,18 @@ func (d *DB) UpsertMessage(ctx context.Context, m Message) error {
 	return d.UpsertBatch(ctx, Batch{Messages: []Message{m}})
 }
 
-// UpsertBatch applies LIDs, chats, messages, and contacts in ONE single SQLite transaction
+func (d *DB) UpsertPoll(ctx context.Context, p Poll) error {
+	return d.UpsertBatch(ctx, Batch{Polls: []Poll{p}})
+}
+
+func (d *DB) UpsertPollVote(ctx context.Context, v PollVote) error {
+	return d.UpsertBatch(ctx, Batch{PollVotes: []PollVote{v}})
+}
+
+// UpsertBatch applies LIDs, chats, messages, polls, poll votes, and contacts in ONE single SQLite transaction
 // (running contacts last so chat names backfill immediately) and keeps in-memory caches synchronized.
 func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
-	if len(b.LIDs) == 0 && len(b.Contacts) == 0 && len(b.Chats) == 0 && len(b.Messages) == 0 {
+	if len(b.LIDs) == 0 && len(b.Contacts) == 0 && len(b.Chats) == 0 && len(b.Messages) == 0 && len(b.Polls) == 0 && len(b.PollVotes) == 0 {
 		return nil
 	}
 	tx, err := d.w.BeginTx(ctx, nil)
@@ -1126,6 +1206,71 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 		}
 		_ = mStmt.Close()
 		_ = cStmt.Close()
+	}
+
+	if len(b.Polls) > 0 {
+		pStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO polls(chat_jid, msg_id, question, options_json, max_choices, creator_jid)
+			VALUES(?, ?, ?, ?, ?, ?)
+			ON CONFLICT(chat_jid, msg_id) DO UPDATE SET
+				question = CASE WHEN excluded.question != '' THEN excluded.question ELSE polls.question END,
+				options_json = CASE WHEN excluded.options_json != '[]' THEN excluded.options_json ELSE polls.options_json END,
+				max_choices = CASE WHEN excluded.max_choices > 0 THEN excluded.max_choices ELSE polls.max_choices END,
+				creator_jid = CASE WHEN excluded.creator_jid != '' THEN excluded.creator_jid ELSE polls.creator_jid END
+		`)
+		if err != nil {
+			return err
+		}
+		for _, p := range b.Polls {
+			if strings.TrimSpace(p.ChatJID) == "" || strings.TrimSpace(p.MsgID) == "" {
+				continue
+			}
+			optsJSON := "[]"
+			if len(p.Options) > 0 {
+				if raw, mErr := json.Marshal(p.Options); mErr == nil {
+					optsJSON = string(raw)
+				}
+			}
+			if _, err := pStmt.ExecContext(ctx, p.ChatJID, p.MsgID, p.Question, optsJSON, p.MaxChoices, p.CreatorJID); err != nil {
+				_ = pStmt.Close()
+				return err
+			}
+		}
+		_ = pStmt.Close()
+	}
+
+	if len(b.PollVotes) > 0 {
+		vStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO poll_votes(chat_jid, poll_msg_id, voter_jid, voter_name, selected_json, updated_at)
+			VALUES(?, ?, ?, ?, ?, ?)
+			ON CONFLICT(chat_jid, poll_msg_id, voter_jid) DO UPDATE SET
+				voter_name = CASE WHEN excluded.voter_name != '' AND excluded.voter_name NOT LIKE '%@%' THEN excluded.voter_name ELSE poll_votes.voter_name END,
+				selected_json = CASE WHEN excluded.updated_at >= poll_votes.updated_at THEN excluded.selected_json ELSE poll_votes.selected_json END,
+				updated_at = CASE WHEN excluded.updated_at >= poll_votes.updated_at THEN excluded.updated_at ELSE poll_votes.updated_at END
+		`)
+		if err != nil {
+			return err
+		}
+		for _, v := range b.PollVotes {
+			if strings.TrimSpace(v.ChatJID) == "" || strings.TrimSpace(v.PollMsgID) == "" || strings.TrimSpace(v.VoterJID) == "" {
+				continue
+			}
+			selJSON := "[]"
+			if len(v.Selected) > 0 {
+				if raw, mErr := json.Marshal(v.Selected); mErr == nil {
+					selJSON = string(raw)
+				}
+			}
+			ts := v.UpdatedAt
+			if ts <= 0 {
+				ts = now
+			}
+			if _, err := vStmt.ExecContext(ctx, v.ChatJID, v.PollMsgID, v.VoterJID, v.VoterName, selJSON, ts); err != nil {
+				_ = vStmt.Close()
+				return err
+			}
+		}
+		_ = vStmt.Close()
 	}
 
 	if len(b.Contacts) > 0 {
@@ -1699,6 +1844,148 @@ func (d *DB) ReplyPreviews(ctx context.Context, chatJID string, ids []string) ma
 		}
 	}
 	return out
+}
+
+// GetPoll fetches a stored poll definition (question, ordered options, max choices, creator JID).
+func (d *DB) GetPoll(ctx context.Context, chatJID, msgID string) (*Poll, error) {
+	resolved := d.ResolveLID(chatJID)
+	row := d.r.QueryRowContext(ctx, `
+		SELECT chat_jid, msg_id, question, options_json, max_choices, creator_jid
+		FROM polls WHERE chat_jid = ? AND msg_id = ? LIMIT 1
+	`, resolved, strings.TrimSpace(msgID))
+	var p Poll
+	var optsJSON string
+	if err := row.Scan(&p.ChatJID, &p.MsgID, &p.Question, &optsJSON, &p.MaxChoices, &p.CreatorJID); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(optsJSON), &p.Options)
+	return &p, nil
+}
+
+// PollTallies batch-fetches live vote tallies for a set of poll message IDs in a single chat.
+func (d *DB) PollTallies(ctx context.Context, chatJID string, msgIDs []string) map[string][]PollTally {
+	if len(msgIDs) == 0 {
+		return nil
+	}
+	resolved := d.ResolveLID(chatJID)
+	seen := make(map[string]bool, len(msgIDs))
+	placeholders := make([]string, 0, minInt(len(msgIDs), 100))
+	args := make([]any, 0, minInt(len(msgIDs), 100)+1)
+	args = append(args, resolved)
+	for _, id := range msgIDs {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+		if len(placeholders) == 100 {
+			break
+		}
+	}
+	if len(placeholders) == 0 {
+		return nil
+	}
+	inClause := strings.Join(placeholders, ",")
+
+	// 1. Load declared poll options in original order.
+	pollOpts := make(map[string][]string, len(placeholders))
+	if pRows, err := d.r.QueryContext(ctx, `SELECT msg_id, options_json FROM polls WHERE chat_jid = ? AND msg_id IN (`+inClause+`)`, args...); err == nil {
+		for pRows.Next() {
+			var id, raw string
+			if pRows.Scan(&id, &raw) == nil {
+				var opts []string
+				_ = json.Unmarshal([]byte(raw), &opts)
+				pollOpts[id] = opts
+			}
+		}
+		_ = pRows.Close()
+	}
+
+	// 2. Load latest votes per voter.
+	type voteEntry struct {
+		voter  string
+		picked []string
+	}
+	votesByPoll := make(map[string][]voteEntry, len(placeholders))
+	if vRows, err := d.r.QueryContext(ctx, `
+		SELECT poll_msg_id, voter_jid, voter_name, selected_json
+		FROM poll_votes
+		WHERE chat_jid = ? AND poll_msg_id IN (`+inClause+`)
+		ORDER BY updated_at ASC, voter_jid ASC
+	`, args...); err == nil {
+		for vRows.Next() {
+			var pollID, voterJID, voterName, raw string
+			if vRows.Scan(&pollID, &voterJID, &voterName, &raw) == nil {
+				var sel []string
+				_ = json.Unmarshal([]byte(raw), &sel)
+				if len(sel) == 0 {
+					continue
+				}
+				disp := d.resolveVoterName(voterJID, voterName)
+				votesByPoll[pollID] = append(votesByPoll[pollID], voteEntry{voter: disp, picked: sel})
+			}
+		}
+		_ = vRows.Close()
+	}
+
+	if len(votesByPoll) == 0 {
+		return nil
+	}
+
+	out := make(map[string][]PollTally, len(votesByPoll))
+	for pollID, entries := range votesByPoll {
+		votersByOpt := make(map[string][]string)
+		var extraOpts []string
+		known := make(map[string]bool)
+		for _, o := range pollOpts[pollID] {
+			known[o] = true
+		}
+		for _, e := range entries {
+			for _, opt := range e.picked {
+				votersByOpt[opt] = append(votersByOpt[opt], e.voter)
+				if !known[opt] {
+					known[opt] = true
+					extraOpts = append(extraOpts, opt)
+				}
+			}
+		}
+		ordered := append(append([]string{}, pollOpts[pollID]...), extraOpts...)
+		tallies := make([]PollTally, 0, len(ordered))
+		for _, opt := range ordered {
+			vs := votersByOpt[opt]
+			tallies = append(tallies, PollTally{Option: opt, Count: len(vs), Voters: vs})
+		}
+		out[pollID] = tallies
+	}
+	return out
+}
+
+func (d *DB) resolveVoterName(voterJID, storedName string) string {
+	if storedName == "Me" {
+		return "Me"
+	}
+	resolved := d.ResolveLID(voterJID)
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if ct, ok := d.contactsByJID[resolved]; ok {
+		if disp := ct.DisplayName(); disp != "" && !strings.Contains(disp, "@") {
+			return disp
+		}
+	}
+	if ch, ok := d.chatsByJID[resolved]; ok && ch.Name != "" && !strings.Contains(ch.Name, "@") {
+		return ch.Name
+	}
+	if storedName != "" && !strings.Contains(storedName, "@") {
+		return storedName
+	}
+	if p := phoneFromJID(resolved); p != "" {
+		return "+" + p
+	}
+	return resolved
 }
 
 // Brief aggregates WhatsApp stats, unreplied direct chats, active groups, and recent media

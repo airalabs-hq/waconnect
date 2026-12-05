@@ -2,11 +2,13 @@ package wa
 
 import (
 	"context"
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -209,5 +211,76 @@ func TestExtractNestedWrapperPollV3AndProtocolEvents(t *testing.T) {
 	got2, _ := database.GetMessage(ctx, peer.String(), "orig_1")
 	if got2 == nil || got2.MsgType != "deleted" || got2.Body != "[deleted]" {
 		t.Fatalf("expected deleted message after revoke, got %+v", got2)
+	}
+}
+
+func TestRichMessageHelpers(t *testing.T) {
+	// 1. vCard build & phone extraction
+	vc, digits, err := buildVCard("Ananya Rao", "+91 98765-43210", "AiRA Labs")
+	if err != nil || digits != "919876543210" || !strings.Contains(vc, "waid=919876543210") || !strings.Contains(vc, "ORG:AiRA Labs;") {
+		t.Fatalf("unexpected vCard: digits=%q err=%v\n%s", digits, err, vc)
+	}
+	if gotPhone := extractVCardPhone(vc); gotPhone != "+919876543210" {
+		t.Fatalf("extractVCardPhone got %q, want +919876543210", gotPhone)
+	}
+	ctType, ctBody, _, _, _, _, _, skip := extractContent(&waE2E.Message{
+		ContactMessage: &waE2E.ContactMessage{DisplayName: proto.String("Ananya Rao"), Vcard: proto.String(vc)},
+	})
+	if skip || ctType != "contact" || ctBody != "[Contact: Ananya Rao (+919876543210)]" {
+		t.Fatalf("unexpected contact extract: type=%q body=%q skip=%v", ctType, ctBody, skip)
+	}
+
+	// 2. View-once wrapping & extraction (image -> ViewOnceMessageV2, voice_note -> ViewOnceMessageV2Extension)
+	up := whatsmeow.UploadResponse{URL: "https://cdn.example/x", DirectPath: "/v/x", MediaKey: []byte{1}, FileLength: 100}
+	voImg := buildMediaE2EMessage("image", "image/jpeg", "secret.jpg", "Look once", up, nil, true)
+	if voImg.GetViewOnceMessageV2().GetMessage().GetImageMessage().GetViewOnce() != true {
+		t.Fatalf("expected ViewOnceMessageV2 wrapping ImageMessage(ViewOnce=true)")
+	}
+	mt, body, capTxt, _, _, _, _, skip := extractContent(voImg)
+	if skip || mt != "image" || body != "[view-once image]" || capTxt != "Look once" {
+		t.Fatalf("unexpected view-once image extract: type=%q body=%q cap=%q", mt, body, capTxt)
+	}
+
+	voVoice := buildMediaE2EMessage("voice_note", "audio/ogg", "note.ogg", "", up, nil, true)
+	if voVoice.GetViewOnceMessageV2Extension().GetMessage().GetAudioMessage().GetViewOnce() != true {
+		t.Fatalf("expected ViewOnceMessageV2Extension wrapping AudioMessage(ViewOnce=true)")
+	}
+	mt, body, _, _, _, _, _, skip = extractContent(voVoice)
+	if skip || mt != "voice_note" || !strings.HasPrefix(body, "[view-once voice_note") {
+		t.Fatalf("unexpected view-once voice extract: type=%q body=%q", mt, body)
+	}
+
+	// 3. Sticker E2E message build & extraction
+	stMsg := buildMediaE2EMessage("sticker", "image/webp", "wave.webp", "", up, nil, false)
+	if stMsg.GetStickerMessage().GetMimetype() != "image/webp" {
+		t.Fatalf("expected StickerMessage with image/webp")
+	}
+	var mimeType string
+	mt, body, _, mimeType, _, _, _, skip = extractContent(stMsg)
+	if skip || mt != "sticker" || body != "[Sticker]" || mimeType != "image/webp" {
+		t.Fatalf("unexpected sticker extract: type=%q body=%q mime=%q", mt, body, mimeType)
+	}
+
+	// 4. Stored location parser for forwarding
+	name, lat, lon, ok := parseStoredLocation("[Location: Bengaluru Office (12.97160, 77.59460)]")
+	if !ok || name != "Bengaluru Office" || lat < 12.97 || lon < 77.59 {
+		t.Fatalf("parseStoredLocation failed: ok=%v name=%q lat=%f lon=%f", ok, name, lat, lon)
+	}
+
+	// 5. Poll option matching & SHA-256 vote hash decoding
+	matched, err := matchPollOptions([]string{"Pizza", "Sushi", "Tacos"}, []string{"pizza"}, 1)
+	if err != nil || len(matched) != 1 || matched[0] != "Pizza" {
+		t.Fatalf("expected case-insensitive match to 'Pizza', got %v err=%v", matched, err)
+	}
+	if _, err := matchPollOptions([]string{"Pizza", "Sushi"}, []string{"Pizza", "Sushi"}, 1); err == nil {
+		t.Fatalf("expected maxChoices=1 validation error")
+	}
+	if _, err := matchPollOptions([]string{"Pizza", "Sushi"}, []string{"Burger"}, 1); err == nil {
+		t.Fatalf("expected invalid option error")
+	}
+	h := sha256.Sum256([]byte("Sushi"))
+	decoded := resolvePollVoteHashes(&db.Poll{Options: []string{"Pizza", "Sushi"}}, [][]byte{h[:]})
+	if len(decoded) != 1 || decoded[0] != "Sushi" {
+		t.Fatalf("expected decoded hash 'Sushi', got %v", decoded)
 	}
 }

@@ -353,3 +353,58 @@ func BenchmarkResolveAndQuery(b *testing.B) {
 		}
 	})
 }
+
+func TestPollsAndTallies(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/polls.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	ctx := context.Background()
+	group := "120363000111@g.us"
+	_ = d.UpsertBatch(ctx, db.Batch{
+		Contacts: []db.Contact{
+			{JID: "919876543210@s.whatsapp.net", Phone: "919876543210", FullName: "Rahul Sharma"},
+			{JID: "919111222333@s.whatsapp.net", Phone: "919111222333", FullName: "Ananya Rao"},
+		},
+		Polls: []db.Poll{{
+			ChatJID: group, MsgID: "poll_1", Question: "Lunch?",
+			Options: []string{"Pizza", "Sushi", "Tacos"}, MaxChoices: 1,
+			CreatorJID: "919876543210@s.whatsapp.net",
+		}},
+		PollVotes: []db.PollVote{
+			{ChatJID: group, PollMsgID: "poll_1", VoterJID: "919999999999@s.whatsapp.net", VoterName: "Me", Selected: []string{"Pizza"}, UpdatedAt: 100},
+			{ChatJID: group, PollMsgID: "poll_1", VoterJID: "919876543210@s.whatsapp.net", Selected: []string{"Pizza"}, UpdatedAt: 101},
+			{ChatJID: group, PollMsgID: "poll_1", VoterJID: "919111222333@s.whatsapp.net", Selected: []string{"Sushi"}, UpdatedAt: 102},
+		},
+	})
+
+	p, err := d.GetPoll(ctx, group, "poll_1")
+	if err != nil || p == nil || p.Question != "Lunch?" || len(p.Options) != 3 {
+		t.Fatalf("unexpected poll: %+v err=%v", p, err)
+	}
+
+	// Older stale vote update must NOT overwrite newer vote.
+	_ = d.UpsertPollVote(ctx, db.PollVote{
+		ChatJID: group, PollMsgID: "poll_1", VoterJID: "919111222333@s.whatsapp.net",
+		Selected: []string{"Tacos"}, UpdatedAt: 99,
+	})
+	tallies := d.PollTallies(ctx, group, []string{"poll_1"})["poll_1"]
+	if len(tallies) != 3 || tallies[0].Option != "Pizza" || tallies[0].Count != 2 || tallies[1].Option != "Sushi" || tallies[1].Count != 1 || tallies[2].Count != 0 {
+		t.Fatalf("unexpected tallies: %+v", tallies)
+	}
+	if len(tallies[1].Voters) != 1 || tallies[1].Voters[0] != "Ananya Rao" {
+		t.Fatalf("expected resolved voter name 'Ananya Rao', got %+v", tallies[1].Voters)
+	}
+
+	// Newer retraction (empty Selected) removes voter from count.
+	_ = d.UpsertPollVote(ctx, db.PollVote{
+		ChatJID: group, PollMsgID: "poll_1", VoterJID: "919111222333@s.whatsapp.net",
+		Selected: nil, UpdatedAt: 105,
+	})
+	tallies2 := d.PollTallies(ctx, group, []string{"poll_1"})["poll_1"]
+	if tallies2[1].Count != 0 || tallies2[0].Count != 2 {
+		t.Fatalf("expected Sushi vote retracted, got %+v", tallies2)
+	}
+}

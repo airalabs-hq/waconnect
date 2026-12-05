@@ -47,10 +47,17 @@ func (m *mockWA) SendReaction(_ context.Context, chatJID, targetMsgID, emoji str
 	return "mock_react_1", nil
 }
 
-func (m *mockWA) SendMedia(_ context.Context, chatJID, filePath, _, _, _ string) (string, error) {
+func (m *mockWA) SendMedia(_ context.Context, chatJID, filePath, _, mediaType, _ string, viewOnce bool) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.actions = append(m.actions, "media:"+chatJID+":"+filepath.Base(filePath))
+	tag := "media:" + chatJID + ":" + filepath.Base(filePath)
+	if mediaType != "" {
+		tag += ":" + mediaType
+	}
+	if viewOnce {
+		tag += ":view_once"
+	}
+	m.actions = append(m.actions, tag)
 	return "mock_media_1", nil
 }
 
@@ -61,11 +68,32 @@ func (m *mockWA) SendLocation(_ context.Context, chatJID string, lat, lon float6
 	return "mock_loc_1", nil
 }
 
+func (m *mockWA) SendContact(_ context.Context, chatJID, name, phone, org, _ string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "contact:"+chatJID+":"+name+":"+phone+":"+org)
+	return "mock_contact_1", nil
+}
+
 func (m *mockWA) SendPoll(_ context.Context, chatJID, question string, _ []string, _ int) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.actions = append(m.actions, "poll:"+chatJID+":"+question)
 	return "mock_poll_1", nil
+}
+
+func (m *mockWA) VotePoll(_ context.Context, chatJID, pollMsgID string, options []string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "vote:"+chatJID+":"+pollMsgID+":"+strings.Join(options, ","))
+	return "mock_vote_1", nil
+}
+
+func (m *mockWA) ForwardMessage(_ context.Context, fromChatJID, msgID, toChatJID, _ string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "forward:"+fromChatJID+":"+msgID+"->"+toChatJID)
+	return "mock_fwd_1", nil
 }
 
 func (m *mockWA) EditMessage(_ context.Context, chatJID, msgID, newBody string) (string, error) {
@@ -400,8 +428,109 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	if len(lines) != 2 || !strings.Contains(lines[1], "wa_brief") || !strings.Contains(lines[1], "wa_chat") {
 		t.Fatalf("unexpected stdio output: %s", stdoutBuf.String())
 	}
-	if len(lines[1]) >= 4500 {
-		t.Fatalf("expected compact 8-tool tools/list < 4500B, got %dB:\n%s", len(lines[1]), lines[1])
+	if len(lines[1]) >= 5200 {
+		t.Fatalf("expected compact 8-tool tools/list < 5200B, got %dB:\n%s", len(lines[1]), lines[1])
+	}
+}
+
+func TestRichMessageActionsAndPollTallies(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Contact card send + missing phone validation
+	ts1, _, mwa1, tok1 := setupTestServer(t, true)
+	badCt, err := mcp.CallTool(ctx, ts1.URL+"/mcp", tok1.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "contact_name": "Ananya",
+	})
+	if err != nil || badCt == nil || !badCt.IsError {
+		t.Fatalf("expected contact validation error, got err=%v res=%+v", err, badCt)
+	}
+	ctRes, err := mcp.CallTool(ctx, ts1.URL+"/mcp", tok1.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "contact_name": "Ananya", "contact_phone": "+919800011122", "contact_org": "AiRA",
+	})
+	if err != nil || ctRes.IsError || !strings.Contains(extractText(ctRes), `Sent contact "Ananya"`) {
+		t.Fatalf("contact send failed: err=%v body=%s", err, extractText(ctRes))
+	}
+	if len(mwa1.actions) != 1 || !strings.Contains(mwa1.actions[0], "contact:919876543210@s.whatsapp.net:Ananya:+919800011122:AiRA") {
+		t.Fatalf("unexpected mock actions: %+v", mwa1.actions)
+	}
+
+	// 2. View-once media & sticker sends
+	ts2, _, mwa2, tok2 := setupTestServer(t, true)
+	voRes, err := mcp.CallTool(ctx, ts2.URL+"/mcp", tok2.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "file_path": "/tmp/photo.jpg", "media_type": "image", "view_once": true,
+	})
+	if err != nil || voRes.IsError || !strings.Contains(extractText(voRes), "[view-once]") {
+		t.Fatalf("view-once send failed: err=%v body=%s", err, extractText(voRes))
+	}
+	if len(mwa2.actions) != 1 || !strings.HasSuffix(mwa2.actions[0], ":image:view_once") {
+		t.Fatalf("unexpected view-once action: %+v", mwa2.actions)
+	}
+
+	ts3, _, mwa3, tok3 := setupTestServer(t, true)
+	stRes, err := mcp.CallTool(ctx, ts3.URL+"/mcp", tok3.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "file_path": "/tmp/wave.webp", "media_type": "sticker",
+	})
+	if err != nil || stRes.IsError || len(mwa3.actions) != 1 || !strings.HasSuffix(mwa3.actions[0], ":sticker") {
+		t.Fatalf("sticker send failed: err=%v body=%s actions=%+v", err, extractText(stRes), mwa3.actions)
+	}
+
+	// 3. Forward message + privacy firewall enforcement on source chat
+	ts4, d4, mwa4, tok4 := setupTestServer(t, true)
+	if err := d4.SetChatBlocked(ctx, "919876543210@s.whatsapp.net", true); err != nil {
+		t.Fatal(err)
+	}
+	blkFwdName, err := mcp.CallTool(ctx, ts4.URL+"/mcp", tok4.Full, "wa_send", map[string]any{
+		"chat": "Rahul Verma", "forward_from_chat": "Rahul Sharma", "forward_message_id": "m1",
+	})
+	if err != nil || blkFwdName == nil || !blkFwdName.IsError {
+		t.Fatalf("expected refusal forwarding by name from blocked chat, got err=%v body=%s", err, extractText(blkFwdName))
+	}
+	blkFwdJID, err := mcp.CallTool(ctx, ts4.URL+"/mcp", tok4.Full, "wa_send", map[string]any{
+		"chat": "Rahul Verma", "forward_from_chat": "919876543210@s.whatsapp.net", "forward_message_id": "m1",
+	})
+	if err != nil || blkFwdJID == nil || !blkFwdJID.IsError || !strings.Contains(extractText(blkFwdJID), "privacy firewall") {
+		t.Fatalf("expected firewall refusal forwarding by JID from blocked chat, got err=%v body=%s", err, extractText(blkFwdJID))
+	}
+	_ = d4.SetChatBlocked(ctx, "919876543210@s.whatsapp.net", false)
+	fwdRes, err := mcp.CallTool(ctx, ts4.URL+"/mcp", tok4.Full, "wa_send", map[string]any{
+		"chat": "Rahul Verma", "forward_from_chat": "Rahul Sharma", "forward_message_id": "m1",
+	})
+	if err != nil || fwdRes.IsError || len(mwa4.actions) != 1 || mwa4.actions[0] != "forward:919876543210@s.whatsapp.net:m1->919111222333@s.whatsapp.net" {
+		t.Fatalf("forward failed: err=%v body=%s actions=%+v", err, extractText(fwdRes), mwa4.actions)
+	}
+
+	// 4. Poll voting + live vote tallies rendered inside wa_chat
+	ts5, d5, mwa5, tok5 := setupTestServer(t, true)
+	now := time.Now().Unix()
+	_ = d5.UpsertBatch(ctx, db.Batch{
+		Messages: []db.Message{{
+			ChatJID: "919876543210@s.whatsapp.net", ID: "poll_42",
+			SenderJID: "919876543210@s.whatsapp.net", SenderName: "Rahul Sharma",
+			Timestamp: now, MsgType: "poll", Body: "[Poll: Dinner? (Pizza / Sushi / Tacos)]",
+		}},
+		Polls: []db.Poll{{
+			ChatJID: "919876543210@s.whatsapp.net", MsgID: "poll_42",
+			Question: "Dinner?", Options: []string{"Pizza", "Sushi", "Tacos"}, MaxChoices: 1,
+		}},
+		PollVotes: []db.PollVote{
+			{ChatJID: "919876543210@s.whatsapp.net", PollMsgID: "poll_42", VoterJID: "919999999999@s.whatsapp.net", VoterName: "Me", Selected: []string{"Pizza"}, UpdatedAt: now},
+			{ChatJID: "919876543210@s.whatsapp.net", PollMsgID: "poll_42", VoterJID: "919876543210@s.whatsapp.net", Selected: []string{"Pizza"}, UpdatedAt: now + 1},
+		},
+	})
+	chatRes, err := mcp.CallTool(ctx, ts5.URL+"/mcp", tok5.Full, "wa_chat", map[string]any{"chat": "Rahul Sharma"})
+	if err != nil || chatRes.IsError {
+		t.Fatalf("wa_chat failed: err=%v body=%s", err, extractText(chatRes))
+	}
+	chatTxt := extractText(chatRes)
+	if !strings.Contains(chatTxt, "Pizza: 2 [Me, Rahul Sharma]") || !strings.Contains(chatTxt, "Sushi: 0") {
+		t.Fatalf("expected live poll tallies in wa_chat output, got:\n%s", chatTxt)
+	}
+
+	voteRes, err := mcp.CallTool(ctx, ts5.URL+"/mcp", tok5.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "poll_message_id": "poll_42", "vote_options": []string{"Sushi"},
+	})
+	if err != nil || voteRes.IsError || len(mwa5.actions) != 1 || mwa5.actions[0] != "vote:919876543210@s.whatsapp.net:poll_42:Sushi" {
+		t.Fatalf("poll vote failed: err=%v body=%s actions=%+v", err, extractText(voteRes), mwa5.actions)
 	}
 }
 
