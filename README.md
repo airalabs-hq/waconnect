@@ -30,14 +30,14 @@
 <br />
 
 <div align="center">
-  <a href="https://youtu.be/YLtHr7d6_ow">
+  <a href="https://youtu.be/j5WOlm9uPiA">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/walkthrough-dark.gif" />
       <source media="(prefers-color-scheme: light)" srcset=".github/assets/walkthrough-light.gif" />
       <img src=".github/assets/walkthrough-light.gif" alt="waconnect walkthrough (watch in 1080p HD on YouTube)" width="100%" />
     </picture>
   </a>
-  <p><sub><a href="https://youtu.be/YLtHr7d6_ow">Watch in 1080p HD on YouTube</a></sub></p>
+  <p><sub><a href="https://youtu.be/j5WOlm9uPiA">Watch in 1080p HD on YouTube</a></sub></p>
 </div>
 
 <br />
