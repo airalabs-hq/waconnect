@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"go.mau.fi/whatsmeow"
+	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -282,5 +284,59 @@ func TestRichMessageHelpers(t *testing.T) {
 	decoded := resolvePollVoteHashes(&db.Poll{Options: []string{"Pizza", "Sushi"}}, [][]byte{h[:]})
 	if len(decoded) != 1 || decoded[0] != "Sushi" {
 		t.Fatalf("expected decoded hash 'Sushi', got %v", decoded)
+	}
+}
+
+func TestInviteCodeAndCallEventLifecycle(t *testing.T) {
+	// 1. Invite link extraction
+	cases := map[string]string{
+		"https://chat.whatsapp.com/AbCdEf123456":             "AbCdEf123456",
+		"https://chat.whatsapp.com/AbCdEf123456/?mode=ac_t":  "AbCdEf123456",
+		"chat.whatsapp.com/XYZ999/":                          "XYZ999",
+		"RAWCODE77":                                          "RAWCODE77",
+	}
+	for in, want := range cases {
+		if got := extractInviteCode(in); got != want {
+			t.Fatalf("extractInviteCode(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// 2. Incoming video call offer -> active tracking -> missed terminate update
+	database, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	ctx := context.Background()
+	peer := types.NewJID("919876543210", types.DefaultUserServer)
+	mgr := NewManager(filepath.Join(t.TempDir(), "session.db"), database, nil)
+
+	mgr.handleCallOffer(ctx, &events.CallOffer{
+		BasicCallMeta: types.BasicCallMeta{
+			From: peer, CallCreator: peer, CallID: "CALL_100", Timestamp: time.Unix(1700000100, 0),
+		},
+		Data: &waBinary.Node{Tag: "offer", Content: []waBinary.Node{{Tag: "video"}}},
+	})
+	ac, ok := mgr.lookupActiveCall(peer.String(), "")
+	if !ok || ac.CallID != "CALL_100" || ac.Media != "video" {
+		t.Fatalf("expected active video call CALL_100, got ok=%v ac=%+v", ok, ac)
+	}
+	gotMsg, err := database.GetMessage(ctx, peer.String(), "call_CALL_100")
+	if err != nil || gotMsg == nil || gotMsg.MsgType != "call" || !strings.Contains(gotMsg.Body, "Incoming video call") {
+		t.Fatalf("unexpected logged call offer: %+v err=%v", gotMsg, err)
+	}
+
+	mgr.handleCallTerminate(ctx, &events.CallTerminate{
+		BasicCallMeta: types.BasicCallMeta{
+			From: peer, CallCreator: peer, CallID: "CALL_100", Timestamp: time.Unix(1700000130, 0),
+		},
+		Reason: "timeout",
+	})
+	if _, stillActive := mgr.lookupActiveCall(peer.String(), "CALL_100"); stillActive {
+		t.Fatalf("expected CALL_100 removed from activeCalls after terminate")
+	}
+	gotEnded, _ := database.GetMessage(ctx, peer.String(), "call_CALL_100")
+	if gotEnded == nil || !strings.Contains(gotEnded.Body, "Missed video call") {
+		t.Fatalf("expected Missed video call after timeout, got %+v", gotEnded)
 	}
 }

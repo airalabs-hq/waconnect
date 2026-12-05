@@ -15,6 +15,7 @@ import (
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/airalabs-hq/waconnect/internal/db"
@@ -740,14 +741,15 @@ func (m *Manager) DownloadMedia(ctx context.Context, msg db.Message, destDir str
 	return outPath, data, nil
 }
 
-// ManageChat handles chat state & utility operations (mark read/unread, archive, mute, pin, star, disappearing, typing, check_whatsapp, profile_pic).
+// ManageChat handles chat state, account & call controls (mark read/unread, archive, mute, pin, star, disappearing, typing, profile_pic, check_whatsapp, blocklist, block_contact, unblock_contact, set_about, call_reject).
 func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, error) {
 	cli, err := m.connectedClient()
 	if err != nil {
 		return "", err
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
-	if action == "check_whatsapp" {
+	switch action {
+	case "check_whatsapp":
 		if len(req.Phones) == 0 {
 			return "", fmt.Errorf("phones[] is required for check_whatsapp")
 		}
@@ -772,6 +774,75 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			fmt.Fprintf(&b, "\n- %s: %s", r.Query, status)
 		}
 		return b.String(), nil
+
+	case "blocklist":
+		bl, err := cli.GetBlocklist(ctx, "")
+		if err != nil {
+			return "", fmt.Errorf("blocklist failed: %w", err)
+		}
+		if bl == nil || len(bl.Items) == 0 {
+			return "WhatsApp blocklist is empty (0 contacts).", nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "WhatsApp blocklist (%d):", len(bl.Items))
+		for _, item := range bl.Items {
+			jid := item.PN
+			if jid.IsEmpty() {
+				jid = item.LID
+			}
+			jidStr := m.normalizeJID(ctx, jid, nil)
+			if jidStr == "" {
+				jidStr = jid.String()
+			}
+			fmt.Fprintf(&b, "\n- %s", jidStr)
+		}
+		return b.String(), nil
+
+	case "set_about":
+		about := strings.TrimSpace(req.Text)
+		if about == "" {
+			return "", fmt.Errorf("text is required for set_about")
+		}
+		if err := cli.SetStatusMessage(ctx, types.SetStatusInput{Text: &about}); err != nil {
+			return "", fmt.Errorf("set_about failed: %w", err)
+		}
+		return fmt.Sprintf("Updated WhatsApp About text to %q", about), nil
+
+	case "call_reject":
+		chatFilter := ""
+		if strings.TrimSpace(req.ChatJID) != "" {
+			if t, pErr := parseTargetJID(m.db.ResolveLID(req.ChatJID)); pErr == nil {
+				chatFilter = t.ToNonAD().String()
+			}
+		}
+		callID := strings.TrimSpace(req.CallID)
+		ac, ok := m.lookupActiveCall(chatFilter, callID)
+		var callFrom types.JID
+		if ok {
+			callFrom = ac.From
+			callID = ac.CallID
+		} else {
+			if callID == "" || chatFilter == "" {
+				return "", fmt.Errorf("no active ringing call found (pass call_id and chat if known)")
+			}
+			callFrom, err = parseTargetJID(chatFilter)
+			if err != nil {
+				return "", err
+			}
+		}
+		if err := cli.RejectCall(ctx, callFrom, callID); err != nil {
+			return "", fmt.Errorf("call_reject failed: %w", err)
+		}
+		m.popActiveCall(callID)
+		if m.db != nil && ac.ChatJID != "" {
+			_ = m.db.UpsertMessage(ctx, db.Message{
+				ChatJID: ac.ChatJID, ID: "call_" + callID,
+				SenderJID: ac.CallerJID, SenderName: ac.CallerJID,
+				FromMe: false, Timestamp: time.Now().Unix(), MsgType: "call",
+				Body: fmt.Sprintf("[Rejected call (call_id:%s)]", callID),
+			})
+		}
+		return fmt.Sprintf("Rejected incoming call %s from %s", callID, callFrom.ToNonAD().String()), nil
 	}
 
 	target, err := parseTargetJID(m.db.ResolveLID(req.ChatJID))
@@ -901,19 +972,47 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		}
 		return fmt.Sprintf("Profile picture for %s: %s", canonical, pic.URL), nil
 
+	case "block_contact", "unblock_contact":
+		act := events.BlocklistChangeActionBlock
+		verb := "Blocked"
+		if action == "unblock_contact" {
+			act = events.BlocklistChangeActionUnblock
+			verb = "Unblocked"
+		}
+		if _, err := cli.UpdateBlocklist(ctx, target, act, ""); err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		return fmt.Sprintf("%s %s on WhatsApp", verb, canonical), nil
+
 	default:
 		return "", fmt.Errorf("unknown chat action %q", req.Action)
 	}
 }
 
-// ManageGroup handles full group lifecycle & admin actions.
+func extractInviteCode(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.IndexAny(s, "?#"); idx != -1 {
+		s = s[:idx]
+	}
+	s = strings.TrimRight(s, "/")
+	if idx := strings.LastIndex(s, "/"); idx != -1 {
+		s = s[idx+1:]
+	}
+	return strings.TrimSpace(s)
+}
+
+// ManageGroup handles full group lifecycle, admin settings, join requests & community actions.
 func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, error) {
 	cli, err := m.connectedClient()
 	if err != nil {
 		return "", err
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
-	if action == "group_create" {
+	switch action {
+	case "group_create":
 		name := strings.TrimSpace(req.Name)
 		if name == "" {
 			return "", fmt.Errorf("name is required for group_create")
@@ -928,6 +1027,37 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 		}
 		_ = m.db.UpsertChats(ctx, []db.Chat{{JID: gi.JID.ToNonAD().String(), Name: gi.Name, IsGroup: true, UnreadCount: -1}})
 		return fmt.Sprintf("Created group %q (%s) with %d participants", gi.Name, gi.JID.ToNonAD().String(), len(gi.Participants)), nil
+
+	case "group_preview_invite":
+		code := extractInviteCode(req.InviteLink)
+		if code == "" {
+			return "", fmt.Errorf("invite_link is required for group_preview_invite")
+		}
+		gi, err := cli.GetGroupInfoFromLink(ctx, code)
+		if err != nil {
+			return "", fmt.Errorf("group_preview_invite failed: %w", err)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Invite preview: %s (%s) | %d participants | announce_only=%v locked=%v",
+			gi.Name, gi.JID.ToNonAD().String(), len(gi.Participants), gi.IsAnnounce, gi.IsLocked)
+		if strings.TrimSpace(gi.Topic) != "" {
+			fmt.Fprintf(&b, "\nDescription: %s", strings.TrimSpace(gi.Topic))
+		}
+		return b.String(), nil
+
+	case "group_join":
+		code := extractInviteCode(req.InviteLink)
+		if code == "" {
+			return "", fmt.Errorf("invite_link is required for group_join")
+		}
+		gid, err := cli.JoinGroupWithLink(ctx, code)
+		if err != nil {
+			return "", fmt.Errorf("group_join failed: %w", err)
+		}
+		if m.db != nil && !gid.IsEmpty() {
+			_ = m.db.UpsertChats(ctx, []db.Chat{{JID: gid.ToNonAD().String(), IsGroup: true, UnreadCount: -1}})
+		}
+		return fmt.Sprintf("Joined group %s", gid.ToNonAD().String()), nil
 	}
 
 	target, err := parseTargetJID(m.db.ResolveLID(req.GroupJID))
@@ -1018,6 +1148,133 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 			return "", fmt.Errorf("group_leave failed: %w", err)
 		}
 		return fmt.Sprintf("Left group %s", target.ToNonAD().String()), nil
+
+	case "group_photo":
+		fp := strings.TrimSpace(req.FilePath)
+		var avatar []byte
+		if fp != "" {
+			info, sErr := os.Stat(fp)
+			if sErr != nil {
+				return "", fmt.Errorf("stat %q: %w", fp, sErr)
+			}
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("%q is not a regular file", fp)
+			}
+			if info.Size() > 10<<20 {
+				return "", fmt.Errorf("group photo exceeds 10 MiB limit")
+			}
+			avatar, err = os.ReadFile(fp)
+			if err != nil {
+				return "", fmt.Errorf("read %q: %w", fp, err)
+			}
+		}
+		picID, err := cli.SetGroupPhoto(ctx, target, avatar)
+		if err != nil {
+			return "", fmt.Errorf("group_photo failed: %w", err)
+		}
+		if len(avatar) == 0 {
+			return fmt.Sprintf("Removed group photo for %s", target.ToNonAD().String()), nil
+		}
+		return fmt.Sprintf("Updated group photo for %s (pic_id:%s)", target.ToNonAD().String(), picID), nil
+
+	case "group_announce":
+		if req.Enabled == nil {
+			return "", fmt.Errorf("enabled (true/false) is required for group_announce")
+		}
+		if err := cli.SetGroupAnnounce(ctx, target, *req.Enabled); err != nil {
+			return "", fmt.Errorf("group_announce failed: %w", err)
+		}
+		return fmt.Sprintf("Set announce_only=%v for %s", *req.Enabled, target.ToNonAD().String()), nil
+
+	case "group_locked":
+		if req.Enabled == nil {
+			return "", fmt.Errorf("enabled (true/false) is required for group_locked")
+		}
+		if err := cli.SetGroupLocked(ctx, target, *req.Enabled); err != nil {
+			return "", fmt.Errorf("group_locked failed: %w", err)
+		}
+		return fmt.Sprintf("Set locked=%v for %s", *req.Enabled, target.ToNonAD().String()), nil
+
+	case "group_approval":
+		if req.Enabled == nil {
+			return "", fmt.Errorf("enabled (true/false) is required for group_approval")
+		}
+		if err := cli.SetGroupJoinApprovalMode(ctx, target, *req.Enabled); err != nil {
+			return "", fmt.Errorf("group_approval failed: %w", err)
+		}
+		return fmt.Sprintf("Set join_approval=%v for %s", *req.Enabled, target.ToNonAD().String()), nil
+
+	case "group_requests":
+		reqs, err := cli.GetGroupRequestParticipants(ctx, target)
+		if err != nil {
+			return "", fmt.Errorf("group_requests failed: %w", err)
+		}
+		if len(reqs) == 0 {
+			return fmt.Sprintf("No pending join requests for %s", target.ToNonAD().String()), nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Pending join requests for %s (%d):", target.ToNonAD().String(), len(reqs))
+		for _, r := range reqs {
+			jidStr := m.normalizeJID(ctx, r.JID, nil)
+			fmt.Fprintf(&b, "\n- %s (requested %s)", jidStr, r.RequestedAt.UTC().Format(time.RFC3339))
+		}
+		return b.String(), nil
+
+	case "group_approve", "group_reject":
+		parts, err := m.parseParticipants(req.Participants)
+		if err != nil || len(parts) == 0 {
+			return "", fmt.Errorf("participants[] is required for %s", action)
+		}
+		mode := whatsmeow.ParticipantChangeApprove
+		if action == "group_reject" {
+			mode = whatsmeow.ParticipantChangeReject
+		}
+		res, err := cli.UpdateGroupRequestParticipants(ctx, target, parts, mode)
+		if err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		return fmt.Sprintf("%s applied to %d request(s) in %s", action, len(res), target.ToNonAD().String()), nil
+
+	case "community_subgroups":
+		subs, err := cli.GetSubGroups(ctx, target)
+		if err != nil {
+			return "", fmt.Errorf("community_subgroups failed: %w", err)
+		}
+		if len(subs) == 0 {
+			return fmt.Sprintf("No linked subgroups in community %s", target.ToNonAD().String()), nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Community subgroups in %s (%d):", target.ToNonAD().String(), len(subs))
+		for _, sg := range subs {
+			if sg == nil {
+				continue
+			}
+			tag := ""
+			if sg.IsDefaultSubGroup {
+				tag = " [announcements]"
+			}
+			fmt.Fprintf(&b, "\n- %s (%s)%s", firstNonEmpty(sg.Name, sg.JID.ToNonAD().String()), sg.JID.ToNonAD().String(), tag)
+		}
+		return b.String(), nil
+
+	case "community_link", "community_unlink":
+		subTarget, err := parseTargetJID(m.db.ResolveLID(req.SubgroupJID))
+		if err != nil {
+			return "", fmt.Errorf("valid subgroup group JID is required for %s: %w", action, err)
+		}
+		if subTarget.Server != types.GroupServer {
+			return "", fmt.Errorf("subgroup %q is not a WhatsApp group JID (@g.us)", subTarget.String())
+		}
+		if action == "community_link" {
+			if err := cli.LinkGroup(ctx, target, subTarget); err != nil {
+				return "", fmt.Errorf("community_link failed: %w", err)
+			}
+			return fmt.Sprintf("Linked subgroup %s to community %s", subTarget.ToNonAD().String(), target.ToNonAD().String()), nil
+		}
+		if err := cli.UnlinkGroup(ctx, target, subTarget); err != nil {
+			return "", fmt.Errorf("community_unlink failed: %w", err)
+		}
+		return fmt.Sprintf("Unlinked subgroup %s from community %s", subTarget.ToNonAD().String(), target.ToNonAD().String()), nil
 
 	default:
 		return "", fmt.Errorf("unknown group action %q", req.Action)

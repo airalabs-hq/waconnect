@@ -49,15 +49,30 @@ type ManageChatReq struct {
 	SenderJID string
 	Duration  string // for mute (e.g. "8h", "7d", "forever") or disappearing ("off", "24h", "7d", "90d")
 	Phones    []string
+	Text      string // for set_about
+	CallID    string // for call_reject
 }
 
 type ManageGroupReq struct {
 	Action       string
 	GroupJID     string
+	SubgroupJID  string
 	Name         string
 	Description  string
+	InviteLink   string
+	FilePath     string
+	Enabled      *bool
 	Participants []string
 	ResetInvite  bool
+}
+
+type activeCall struct {
+	CallID    string
+	From      types.JID
+	ChatJID   string
+	CallerJID string
+	Media     string
+	StartedAt time.Time
 }
 
 // Controller abstracts WhatsApp operations for the MCP server and tests.
@@ -100,6 +115,7 @@ type Manager struct {
 	updatedAt   int64
 	pairCancel  context.CancelFunc
 	closed      bool
+	activeCalls map[string]activeCall
 }
 
 func NewManager(sessionDBPath string, database *db.DB, logger *log.Logger) *Manager {
@@ -112,6 +128,7 @@ func NewManager(sessionDBPath string, database *db.DB, logger *log.Logger) *Mana
 		logger:        logger,
 		state:         "disconnected",
 		updatedAt:     time.Now().Unix(),
+		activeCalls:   make(map[string]activeCall),
 	}
 }
 
@@ -633,7 +650,240 @@ func (m *Manager) handleEvent(rawEvt any) {
 		cli := m.client
 		m.mu.RUnlock()
 		go m.syncContacts(cli)
+
+	case *events.CallOffer:
+		m.handleCallOffer(ctx, evt)
+
+	case *events.CallOfferNotice:
+		m.handleCallOfferNotice(ctx, evt)
+
+	case *events.CallTerminate:
+		m.handleCallTerminate(ctx, evt)
 	}
+}
+
+func (m *Manager) recordActiveCall(ac activeCall) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activeCalls == nil {
+		m.activeCalls = make(map[string]activeCall)
+	}
+	cutoff := time.Now().Add(-3 * time.Minute)
+	for id, existing := range m.activeCalls {
+		if existing.StartedAt.Before(cutoff) {
+			delete(m.activeCalls, id)
+		}
+	}
+	m.activeCalls[ac.CallID] = ac
+}
+
+func (m *Manager) popActiveCall(callID string) (activeCall, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.activeCalls == nil {
+		return activeCall{}, false
+	}
+	ac, ok := m.activeCalls[callID]
+	if ok {
+		delete(m.activeCalls, callID)
+	}
+	return ac, ok
+}
+
+func (m *Manager) lookupActiveCall(chatJID, callID string) (activeCall, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.activeCalls == nil {
+		return activeCall{}, false
+	}
+	if callID != "" {
+		ac, ok := m.activeCalls[callID]
+		return ac, ok
+	}
+	var latest activeCall
+	found := false
+	for _, ac := range m.activeCalls {
+		if chatJID != "" && ac.ChatJID != chatJID && ac.CallerJID != chatJID {
+			continue
+		}
+		if !found || ac.StartedAt.After(latest.StartedAt) {
+			latest = ac
+			found = true
+		}
+	}
+	return latest, found
+}
+
+func (m *Manager) handleCallOffer(ctx context.Context, evt *events.CallOffer) {
+	if evt == nil || strings.TrimSpace(evt.CallID) == "" {
+		return
+	}
+	rawCaller := evt.From
+	if !evt.CallCreatorAlt.IsEmpty() {
+		rawCaller = evt.CallCreatorAlt
+	} else if !evt.CallCreator.IsEmpty() {
+		rawCaller = evt.CallCreator
+	}
+	chatRaw := rawCaller
+	if !evt.GroupJID.IsEmpty() {
+		chatRaw = evt.GroupJID
+	}
+	chatJID := m.normalizeJID(ctx, chatRaw, nil)
+	callerJID := m.normalizeJID(ctx, rawCaller, nil)
+	if chatJID == "" {
+		return
+	}
+	media := "voice"
+	if evt.Data != nil {
+		for _, child := range evt.Data.GetChildren() {
+			if child.Tag == "video" {
+				media = "video"
+				break
+			}
+		}
+	}
+	ts := evt.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	fromForReject := evt.From
+	if fromForReject.IsEmpty() {
+		fromForReject = rawCaller
+	}
+	m.recordActiveCall(activeCall{
+		CallID:    evt.CallID,
+		From:      fromForReject,
+		ChatJID:   chatJID,
+		CallerJID: callerJID,
+		Media:     media,
+		StartedAt: time.Unix(ts, 0),
+	})
+	if m.db != nil {
+		_ = m.db.UpsertMessage(ctx, db.Message{
+			ChatJID:    chatJID,
+			ID:         "call_" + evt.CallID,
+			SenderJID:  callerJID,
+			SenderName: callerJID,
+			FromMe:     false,
+			Timestamp:  ts,
+			MsgType:    "call",
+			Body:       fmt.Sprintf("[Incoming %s call (call_id:%s)]", media, evt.CallID),
+		})
+	}
+}
+
+func (m *Manager) handleCallOfferNotice(ctx context.Context, evt *events.CallOfferNotice) {
+	if evt == nil || strings.TrimSpace(evt.CallID) == "" {
+		return
+	}
+	rawCaller := evt.From
+	if !evt.CallCreatorAlt.IsEmpty() {
+		rawCaller = evt.CallCreatorAlt
+	} else if !evt.CallCreator.IsEmpty() {
+		rawCaller = evt.CallCreator
+	}
+	chatRaw := rawCaller
+	if !evt.GroupJID.IsEmpty() {
+		chatRaw = evt.GroupJID
+	}
+	chatJID := m.normalizeJID(ctx, chatRaw, nil)
+	callerJID := m.normalizeJID(ctx, rawCaller, nil)
+	if chatJID == "" {
+		return
+	}
+	media := firstNonEmpty(strings.ToLower(evt.Media), "voice")
+	kind := media + " call"
+	if strings.EqualFold(evt.Type, "group") || !evt.GroupJID.IsEmpty() {
+		kind = "group " + media + " call"
+	}
+	ts := evt.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	fromForReject := evt.From
+	if fromForReject.IsEmpty() {
+		fromForReject = rawCaller
+	}
+	m.recordActiveCall(activeCall{
+		CallID:    evt.CallID,
+		From:      fromForReject,
+		ChatJID:   chatJID,
+		CallerJID: callerJID,
+		Media:     kind,
+		StartedAt: time.Unix(ts, 0),
+	})
+	if m.db != nil {
+		_ = m.db.UpsertMessage(ctx, db.Message{
+			ChatJID:    chatJID,
+			ID:         "call_" + evt.CallID,
+			SenderJID:  callerJID,
+			SenderName: callerJID,
+			FromMe:     false,
+			Timestamp:  ts,
+			MsgType:    "call",
+			Body:       fmt.Sprintf("[Incoming %s (call_id:%s)]", kind, evt.CallID),
+		})
+	}
+}
+
+func (m *Manager) handleCallTerminate(ctx context.Context, evt *events.CallTerminate) {
+	if evt == nil || strings.TrimSpace(evt.CallID) == "" {
+		return
+	}
+	ac, hadActive := m.popActiveCall(evt.CallID)
+	rawCaller := evt.From
+	if !evt.CallCreatorAlt.IsEmpty() {
+		rawCaller = evt.CallCreatorAlt
+	} else if !evt.CallCreator.IsEmpty() {
+		rawCaller = evt.CallCreator
+	}
+	chatJID := ac.ChatJID
+	if chatJID == "" {
+		chatRaw := rawCaller
+		if !evt.GroupJID.IsEmpty() {
+			chatRaw = evt.GroupJID
+		}
+		chatJID = m.normalizeJID(ctx, chatRaw, nil)
+	}
+	if chatJID == "" || m.db == nil {
+		return
+	}
+	callerJID := ac.CallerJID
+	if callerJID == "" {
+		callerJID = m.normalizeJID(ctx, rawCaller, nil)
+	}
+	ts := evt.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	mediaLabel := "call"
+	if hadActive && ac.Media != "" {
+		if strings.HasSuffix(ac.Media, "call") {
+			mediaLabel = ac.Media
+		} else {
+			mediaLabel = ac.Media + " call"
+		}
+	}
+	reason := strings.ToLower(strings.TrimSpace(evt.Reason))
+	var body string
+	switch reason {
+	case "", "timeout":
+		body = fmt.Sprintf("[Missed %s (call_id:%s)]", mediaLabel, evt.CallID)
+	case "rejected":
+		body = fmt.Sprintf("[Rejected %s (call_id:%s)]", mediaLabel, evt.CallID)
+	default:
+		body = fmt.Sprintf("[Ended %s (%s, call_id:%s)]", mediaLabel, reason, evt.CallID)
+	}
+	_ = m.db.UpsertMessage(ctx, db.Message{
+		ChatJID:    chatJID,
+		ID:         "call_" + evt.CallID,
+		SenderJID:  callerJID,
+		SenderName: callerJID,
+		FromMe:     false,
+		Timestamp:  ts,
+		MsgType:    "call",
+		Body:       body,
+	})
 }
 
 func (m *Manager) syncContacts(cli *whatsmeow.Client) {

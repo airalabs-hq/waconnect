@@ -428,8 +428,8 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	if len(lines) != 2 || !strings.Contains(lines[1], "wa_brief") || !strings.Contains(lines[1], "wa_chat") {
 		t.Fatalf("unexpected stdio output: %s", stdoutBuf.String())
 	}
-	if len(lines[1]) >= 5200 {
-		t.Fatalf("expected compact 8-tool tools/list < 5200B, got %dB:\n%s", len(lines[1]), lines[1])
+	if len(lines[1]) >= 6000 {
+		t.Fatalf("expected compact 8-tool tools/list < 6000B, got %dB:\n%s", len(lines[1]), lines[1])
 	}
 }
 
@@ -531,6 +531,75 @@ func TestRichMessageActionsAndPollTallies(t *testing.T) {
 	})
 	if err != nil || voteRes.IsError || len(mwa5.actions) != 1 || mwa5.actions[0] != "vote:919876543210@s.whatsapp.net:poll_42:Sushi" {
 		t.Fatalf("poll vote failed: err=%v body=%s actions=%+v", err, extractText(voteRes), mwa5.actions)
+	}
+}
+
+func TestExtendedGroupCommunityAccountAndCalls(t *testing.T) {
+	ctx := context.Background()
+	ts, d, mwa, tok := setupTestServer(t, true)
+	now := time.Now().Unix()
+
+	_ = d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{
+			{JID: "120363001@g.us", Name: "Engineering Community", IsGroup: true, LastMessageAt: now},
+			{JID: "120363002@g.us", Name: "Backend Team", IsGroup: true, LastMessageAt: now - 5},
+			{JID: "120363003@g.us", Name: "Secret Subgroup", IsGroup: true, LastMessageAt: now - 10},
+		},
+		Messages: []db.Message{{
+			ChatJID: "919876543210@s.whatsapp.net", ID: "call_C99",
+			SenderJID: "919876543210@s.whatsapp.net", SenderName: "Rahul Sharma",
+			Timestamp: now - 30, MsgType: "call", Body: "[Missed voice call (call_id:C99)]",
+		}},
+	})
+	_ = d.SetChatBlocked(ctx, "120363003@g.us", true)
+
+	// 1. Chat-less actions: group_preview_invite, group_join, blocklist, set_about, call_reject
+	for _, tc := range []map[string]any{
+		{"action": "group_preview_invite", "invite_link": "https://chat.whatsapp.com/ABC123"},
+		{"action": "group_join", "invite_link": "https://chat.whatsapp.com/ABC123"},
+		{"action": "blocklist"},
+		{"action": "set_about", "text": "Shipping waconnect"},
+		{"action": "call_reject", "call_id": "C99"},
+	} {
+		res, err := mcp.CallTool(ctx, ts.URL+"/mcp", tok.Full, "wa_manage", tc)
+		if err != nil || res.IsError {
+			t.Fatalf("action %v failed: err=%v body=%s", tc["action"], err, extractText(res))
+		}
+	}
+
+	// 2. Group admin settings + join requests + raw phone unblock_contact
+	for _, tc := range []map[string]any{
+		{"action": "group_announce", "chat": "Backend Team", "enabled": true},
+		{"action": "group_locked", "chat": "Backend Team", "enabled": true},
+		{"action": "group_approval", "chat": "Backend Team", "enabled": true},
+		{"action": "group_photo", "chat": "Backend Team", "file_path": "/tmp/avatar.jpg"},
+		{"action": "group_requests", "chat": "Backend Team"},
+		{"action": "group_approve", "chat": "Backend Team", "participants": []string{"Rahul Sharma"}},
+		{"action": "community_subgroups", "chat": "Engineering Community"},
+		{"action": "community_link", "chat": "Engineering Community", "subgroup": "Backend Team"},
+		{"action": "unblock_contact", "chat": "919000112233@s.whatsapp.net"},
+	} {
+		res, err := mcp.CallTool(ctx, ts.URL+"/mcp", tok.Full, "wa_manage", tc)
+		if err != nil || res.IsError {
+			t.Fatalf("action %v failed: err=%v body=%s", tc["action"], err, extractText(res))
+		}
+	}
+
+	// 3. Community link must refuse firewall-blocked subgroup
+	blkSub, err := mcp.CallTool(ctx, ts.URL+"/mcp", tok.Full, "wa_manage", map[string]any{
+		"action": "community_link", "chat": "Engineering Community", "subgroup": "120363003@g.us",
+	})
+	if err != nil || blkSub == nil || !blkSub.IsError || !strings.Contains(extractText(blkSub), "privacy firewall") {
+		t.Fatalf("expected firewall refusal for blocked subgroup, got err=%v body=%s", err, extractText(blkSub))
+	}
+
+	// 4. wa_search(msg_type="call") returns logged call history
+	callSearch, err := mcp.CallTool(ctx, ts.URL+"/mcp", tok.Full, "wa_search", map[string]any{"msg_type": "call"})
+	if err != nil || callSearch.IsError || !strings.Contains(extractText(callSearch), "Missed voice call") {
+		t.Fatalf("expected call search hit, got err=%v body=%s", err, extractText(callSearch))
+	}
+	if len(mwa.actions) < 14 {
+		t.Fatalf("expected at least 14 recorded mock actions, got %d: %+v", len(mwa.actions), mwa.actions)
 	}
 }
 
