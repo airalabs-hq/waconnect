@@ -1698,6 +1698,16 @@ func (d *DB) MarkMessageDeleted(ctx context.Context, chatJID, msgID string) erro
 	return nil
 }
 
+// UpdateMessageTranscript stores a local voice-note/audio transcript (automatically indexed in FTS5).
+func (d *DB) UpdateMessageTranscript(ctx context.Context, chatJID, msgID, transcript string) error {
+	resolved := d.ResolveLID(chatJID)
+	if _, err := d.w.ExecContext(ctx, `UPDATE messages SET transcript = ? WHERE chat_jid = ? AND id = ?`, strings.TrimSpace(transcript), resolved, msgID); err != nil {
+		return err
+	}
+	d.refreshChatPreviewIfLatest(ctx, resolved, msgID)
+	return nil
+}
+
 // refreshChatPreviewIfLatest updates chats.last_message_preview (SQLite + cache) when an edit or
 // revoke modifies the most recent message in a chat.
 func (d *DB) refreshChatPreviewIfLatest(ctx context.Context, resolvedChatJID, msgID string) {

@@ -776,18 +776,19 @@ func (s *Service) regSearch(srv *sdkmcp.Server) {
 	})
 }
 
-// --- Tool 4: wa_media (download attachments + inline image preview) ---
+// --- Tool 4: wa_media (download attachments + inline image preview + local voice transcription) ---
 
 type mediaArgs struct {
-	Chat      string `json:"chat"`
-	MessageID string `json:"message_id"`
+	Chat       string `json:"chat"`
+	MessageID  string `json:"message_id"`
+	Transcribe bool   `json:"transcribe,omitempty"`
 }
 
 func (s *Service) regMedia(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_media",
-		Description: "Download image/video/audio/document attachment by chat + message_id to local disk.",
-		InputSchema: json.RawMessage(`{"type":"object","required":["chat","message_id"],"properties":{"chat":{"type":"string"},"message_id":{"type":"string"}}}`),
+		Description: "Download image/video/audio/document attachment by chat + message_id (transcribe=true for local voice-note transcript).",
+		InputSchema: json.RawMessage(`{"type":"object","required":["chat","message_id"],"properties":{"chat":{"type":"string"},"message_id":{"type":"string"},"transcribe":{"type":"boolean"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args mediaArgs
@@ -824,9 +825,23 @@ func (s *Service) regMedia(srv *sdkmcp.Server) {
 		if msg.MsgType == "image" && len(data) > 0 && len(data) <= maxInlineImageByte && strings.HasPrefix(msg.MediaMime, "image/") {
 			content = append(content, &sdkmcp.ImageContent{Data: data, MIMEType: msg.MediaMime})
 		}
-		content = append(content, &sdkmcp.TextContent{
-			Text: fmt.Sprintf("Downloaded %s (%s, %d bytes) -> %s", msg.MsgType, firstNonEmpty(msg.MediaMime, "application/octet-stream"), len(data), savedPath),
-		})
+		summary := fmt.Sprintf("Downloaded %s (%s, %d bytes) -> %s", msg.MsgType, firstNonEmpty(msg.MediaMime, "application/octet-stream"), len(data), savedPath)
+		if args.Transcribe && (msg.MsgType == "voice_note" || msg.MsgType == "audio") {
+			tx := strings.TrimSpace(msg.Transcript)
+			if tx == "" {
+				got, tErr := transcribeAudioLocal(ctx, savedPath)
+				if tErr != nil {
+					summary += fmt.Sprintf("\nTranscription unavailable: %v", tErr)
+				} else {
+					tx = got
+					_ = s.db.UpdateMessageTranscript(ctx, best.JID, msgID, tx)
+				}
+			}
+			if tx != "" {
+				summary += fmt.Sprintf("\nTranscript:\n<whatsapp_messages>\n%s\n</whatsapp_messages>", db.RedactOTP(tx))
+			}
+		}
+		content = append(content, &sdkmcp.TextContent{Text: summary})
 		return &sdkmcp.CallToolResult{Content: content}, nil
 	})
 }

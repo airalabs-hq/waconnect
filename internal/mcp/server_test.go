@@ -817,6 +817,39 @@ func TestScheduledMessagesSSEAndWebhook(t *testing.T) {
 	}
 }
 
+func TestVoiceNoteLocalTranscriptionAndFTS5Indexing(t *testing.T) {
+	ctx := context.Background()
+	ts, d, _, tok := setupTestServer(t, true)
+	now := time.Now().Unix()
+
+	_ = d.UpsertMessage(ctx, db.Message{
+		ChatJID: "919876543210@s.whatsapp.net", ID: "vn_1",
+		SenderJID: "919876543210@s.whatsapp.net", SenderName: "Rahul Sharma",
+		Timestamp: now - 5, MsgType: "voice_note", Body: "[voice_note, 6s]", MediaMime: "audio/ogg",
+	})
+
+	// Configure a deterministic zero-dependency command hook via WACONNECT_TRANSCRIBE_CMD.
+	t.Setenv("WACONNECT_TRANSCRIBE_CMD", "printf 'Design review moved to 4pm, OTP is 987654 (%s)' {file}")
+	res, err := mcp.CallTool(ctx, ts.URL+"/mcp", tok.ReadOnly, "wa_media", map[string]any{
+		"chat": "Rahul Sharma", "message_id": "vn_1", "transcribe": true,
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("wa_media transcribe failed: err=%v body=%s", err, extractText(res))
+	}
+	txt := extractText(res)
+	if !strings.Contains(txt, "Design review moved to 4pm") || !strings.Contains(txt, "[REDACTED_OTP]") || strings.Contains(txt, "987654") {
+		t.Fatalf("expected redacted transcript, got:\n%s", txt)
+	}
+
+	// Verify transcript was persisted and indexed in FTS5 so wa_search finds the voice note by spoken words!
+	searchRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tok.ReadOnly, "wa_search", map[string]any{
+		"query": "Design review", "msg_type": "voice_note",
+	})
+	if err != nil || searchRes.IsError || !strings.Contains(extractText(searchRes), "vn_1") {
+		t.Fatalf("expected FTS5 search hit on transcribed voice note, got err=%v body=%s", err, extractText(searchRes))
+	}
+}
+
 func extractText(res *sdkmcp.CallToolResult) string {
 	if res == nil {
 		return ""
