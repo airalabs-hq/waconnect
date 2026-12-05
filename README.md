@@ -108,7 +108,7 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
 
 ## Tools
 
-8 consolidated tools (`~1,500` tokens total). Pass `--mode read_only` to expose only the 4 read tools.
+8 consolidated tools (`~1,400` tokens total). Pass `--mode read_only` to expose only the 4 read tools.
 
 <div align="center">
   <picture>
@@ -170,7 +170,7 @@ Measured on Apple M4 (`CGO_ENABLED=0`, 2,000 messages, 500 contacts).
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/benchmarks-light.svg" />
-    <img src=".github/assets/benchmarks-light.svg" alt="waconnect benchmarks on Apple M4, ResolveChat 82.9 ns, tools/list 0.25 ms, wa_brief 0.37 ms, wa_chat 0.51 ms, wa_search 2.34 ms" width="100%" />
+    <img src=".github/assets/benchmarks-light.svg" alt="waconnect benchmarks on Apple M4, ResolveChat 72.1 ns, tools/list 0.12 ms, wa_brief 0.33 ms, wa_chat 0.41 ms, wa_search 1.35 ms" width="100%" />
   </picture>
 </div>
 
