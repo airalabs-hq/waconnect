@@ -30,11 +30,14 @@
 <br />
 
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/walkthrough-dark.gif" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/walkthrough-light.gif" />
-    <img src=".github/assets/walkthrough-light.gif" alt="waconnect walkthrough" width="100%" />
-  </picture>
+  <a href="https://youtu.be/YLtHr7d6_ow">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/walkthrough-dark.gif" />
+      <source media="(prefers-color-scheme: light)" srcset=".github/assets/walkthrough-light.gif" />
+      <img src=".github/assets/walkthrough-light.gif" alt="waconnect walkthrough (watch in 1080p HD on YouTube)" width="100%" />
+    </picture>
+  </a>
+  <p><sub><a href="https://youtu.be/YLtHr7d6_ow">Watch in 1080p HD on YouTube</a></sub></p>
 </div>
 
 <br />
@@ -117,6 +120,43 @@ Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SK
 1. Run the platform installer above (or `./install.sh` from a local clone).
 2. Run `~/.local/bin/waconnect connect --agent auto --json` (or `waconnect connect --agent auto --json` on Windows).
 3. If status is `awaiting_qr_scan`, call `wa_pair` in chat (or `waconnect pair`), then confirm with `wa_brief`.
+
+</details>
+
+<details>
+<summary>Updating from an older version</summary>
+
+<br />
+
+Re-run the installer to overwrite the binary, then restart the local daemon. Your `~/.waconnect/` directory (WhatsApp link, synced SQLite messages, Bearer tokens, and firewall rules) is preserved and migrated in place, so no re-pairing is needed.
+
+**macOS & Linux**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
+waconnect stop && waconnect connect --agent auto
+```
+
+**Windows**
+
+```powershell
+irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
+waconnect stop; waconnect connect --agent auto
+```
+
+**Homebrew / Scoop**
+
+```bash
+brew reinstall https://github.com/airalabs-hq/waconnect/releases/latest/download/waconnect.rb
+waconnect stop && waconnect connect --agent auto
+```
+
+```powershell
+scoop update waconnect
+waconnect stop; waconnect connect --agent auto
+```
+
+After restarting the daemon, reload MCP in your AI client so updated tool definitions load (in Antigravity reload MCP servers or start a new session, in Claude Code run `/mcp`, in Cursor toggle `whatsapp` off and on in MCP settings, and in Claude Desktop, Zed, or Codex restart the app). Verify with `waconnect version` and `waconnect status`.
 
 </details>
 
