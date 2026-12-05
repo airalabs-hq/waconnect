@@ -1,9 +1,14 @@
 package mcp_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,6 +33,33 @@ type mockWA struct {
 	sent    []struct{ JID, Text string }
 	reacted []struct{ JID, MsgID, Emoji string }
 	actions []string
+	evSubs  map[chan wa.LiveEvent]struct{}
+}
+
+func (m *mockWA) SubscribeEvents() (<-chan wa.LiveEvent, func()) {
+	ch := make(chan wa.LiveEvent, 32)
+	m.mu.Lock()
+	if m.evSubs == nil {
+		m.evSubs = make(map[chan wa.LiveEvent]struct{})
+	}
+	m.evSubs[ch] = struct{}{}
+	m.mu.Unlock()
+	return ch, func() {
+		m.mu.Lock()
+		delete(m.evSubs, ch)
+		m.mu.Unlock()
+	}
+}
+
+func (m *mockWA) EmitEvent(ev wa.LiveEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for ch := range m.evSubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
 }
 
 func (m *mockWA) SendText(_ context.Context, chatJID, text, _ string) (string, error) {
@@ -678,6 +710,110 @@ func TestChannelsAndStatuses(t *testing.T) {
 	})
 	if err != nil || bfRes.IsError || !strings.Contains(extractText(bfRes), "+12 older messages") {
 		t.Fatalf("wa_chat fetch_older failed: err=%v body=%s", err, extractText(bfRes))
+	}
+}
+
+func TestScheduledMessagesSSEAndWebhook(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	d, err := db.Open(t.TempDir() + "/rt.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	_ = d.UpsertBatch(ctx, db.Batch{
+		Contacts: []db.Contact{
+			{JID: "919876543210@s.whatsapp.net", Phone: "919876543210", FullName: "Rahul Sharma"},
+			{JID: "919111222333@s.whatsapp.net", Phone: "919111222333", FullName: "Blocked User"},
+		},
+	})
+	_ = d.SetChatBlocked(ctx, "919111222333@s.whatsapp.net", true)
+
+	mwa := &mockWA{paired: true}
+	tokens := mcp.Tokens{Full: "wac_rt_full", ReadOnly: "wac_rt_ro"}
+	svc := mcp.New(d, mwa, tokens, t.TempDir())
+	ts := httptest.NewServer(svc.Handler())
+	defer ts.Close()
+
+	// 1. Schedule a message via wa_send(send_at), list it, cancel it, then test due dispatch.
+	schRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "body": "Standup starts now!", "send_at": "30m",
+	})
+	if err != nil || schRes.IsError || !strings.Contains(extractText(schRes), "Scheduled message sched_") {
+		t.Fatalf("wa_send schedule failed: err=%v body=%s", err, extractText(schRes))
+	}
+	listRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{"action": "schedule_list"})
+	if err != nil || listRes.IsError || !strings.Contains(extractText(listRes), "Standup starts now!") {
+		t.Fatalf("schedule_list failed: err=%v body=%s", err, extractText(listRes))
+	}
+	// Extract schedule ID and dispatch via ProcessDueSchedules at now+31m
+	dispatched := svc.ProcessDueSchedules(ctx, time.Now().Add(31*time.Minute))
+	if dispatched != 1 || len(mwa.sent) != 1 || mwa.sent[0].Text != "Standup starts now!" {
+		t.Fatalf("expected 1 dispatched scheduled message, got dispatched=%d sent=%+v", dispatched, mwa.sent)
+	}
+
+	// 2. SSE /events stream enforces auth, redacts OTP, and drops blocked chats
+	noAuthResp, err := http.Get(ts.URL + "/events")
+	if err != nil || noAuthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /events without auth, got err=%v status=%v", err, noAuthResp)
+	}
+	_ = noAuthResp.Body.Close()
+
+	sseCtx, sseCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/events", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+tokens.ReadOnly)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil || sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE /events failed: err=%v resp=%v", err, sseResp)
+	}
+	defer sseResp.Body.Close()
+	sc := bufio.NewScanner(sseResp.Body)
+	// Read initial ready event
+	for sc.Scan() {
+		if strings.HasPrefix(sc.Text(), "data: ") {
+			break
+		}
+	}
+
+	// 3. HMAC-signed webhook receives live event too
+	whGot := make(chan struct{ body, sig, ev string }, 2)
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		whGot <- struct{ body, sig, ev string }{string(raw), r.Header.Get("X-WAConnect-Signature"), r.Header.Get("X-WAConnect-Event")}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+	svc.StartBackgroundWorkers(ctx, whSrv.URL)
+	time.Sleep(40 * time.Millisecond)
+
+	// Emit blocked event (must be skipped) then allowed event with OTP (must be redacted)
+	mwa.EmitEvent(wa.LiveEvent{Type: "message", ChatJID: "919111222333@s.whatsapp.net", Body: "secret blocked", Timestamp: time.Now().Unix()})
+	mwa.EmitEvent(wa.LiveEvent{Type: "message", ChatJID: "919876543210@s.whatsapp.net", Body: "Your OTP is 774411", Timestamp: time.Now().Unix()})
+
+	var sseData string
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "data: ") {
+			sseData = strings.TrimPrefix(line, "data: ")
+			break
+		}
+	}
+	if !strings.Contains(sseData, "[REDACTED_OTP]") || strings.Contains(sseData, "774411") || strings.Contains(sseData, "secret blocked") {
+		t.Fatalf("unexpected SSE event payload: %s", sseData)
+	}
+
+	select {
+	case got := <-whGot:
+		mac := hmac.New(sha256.New, []byte(tokens.Full))
+		_, _ = mac.Write([]byte(got.body))
+		wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if got.sig != wantSig || got.ev != "message" {
+			t.Fatalf("webhook signature/event mismatch: got sig=%s ev=%s wantSig=%s", got.sig, got.ev, wantSig)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for webhook delivery")
 	}
 }
 

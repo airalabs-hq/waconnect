@@ -87,6 +87,7 @@ func (s *Service) Handler() http.Handler {
 			"state": snap.State, "paired": snap.Paired, "connected": snap.Connected,
 		})
 	})
+	mux.HandleFunc("/events", s.handleEvents)
 	mux.Handle("/mcp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok := extractBearer(r)
 		if tok == "" {
@@ -855,6 +856,7 @@ type sendArgs struct {
 	VoteOptions      []string `json:"vote_options,omitempty"`
 	ForwardFromChat  string   `json:"forward_from_chat,omitempty"`
 	ForwardMessageID string   `json:"forward_message_id,omitempty"`
+	SendAt           string   `json:"send_at,omitempty"`
 	EditMessageID    string   `json:"edit_message_id,omitempty"`
 	DeleteMessageID  string   `json:"delete_message_id,omitempty"`
 }
@@ -862,8 +864,8 @@ type sendArgs struct {
 func (s *Service) regSend(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_send",
-		Description: "Send text/media/sticker/view-once/location/contact/poll/vote/forward/react or edit/delete (confirm first).",
-		InputSchema: json.RawMessage(`{"type":"object","required":["chat"],"properties":{"chat":{"type":"string"},"body":{"type":"string"},"reply_to_id":{"type":"string"},"react_emoji":{"type":"string"},"file_path":{"type":"string"},"caption":{"type":"string"},"media_type":{"type":"string","enum":["image","video","audio","voice_note","sticker","document"]},"view_once":{"type":"boolean"},"latitude":{"type":"number"},"longitude":{"type":"number"},"location_name":{"type":"string"},"address":{"type":"string"},"contact_name":{"type":"string"},"contact_phone":{"type":"string"},"contact_org":{"type":"string"},"poll_question":{"type":"string"},"poll_options":{"type":"array","items":{"type":"string"}},"poll_max_choices":{"type":"integer"},"poll_message_id":{"type":"string"},"vote_options":{"type":"array","items":{"type":"string"}},"forward_from_chat":{"type":"string"},"forward_message_id":{"type":"string"},"edit_message_id":{"type":"string"},"delete_message_id":{"type":"string"}}}`),
+		Description: "Send or schedule (send_at) text/media/sticker/view-once/location/contact/poll/vote/forward/react or edit/delete (confirm first).",
+		InputSchema: json.RawMessage(`{"type":"object","required":["chat"],"properties":{"chat":{"type":"string"},"body":{"type":"string"},"reply_to_id":{"type":"string"},"react_emoji":{"type":"string"},"file_path":{"type":"string"},"caption":{"type":"string"},"media_type":{"type":"string","enum":["image","video","audio","voice_note","sticker","document"]},"view_once":{"type":"boolean"},"latitude":{"type":"number"},"longitude":{"type":"number"},"location_name":{"type":"string"},"address":{"type":"string"},"contact_name":{"type":"string"},"contact_phone":{"type":"string"},"contact_org":{"type":"string"},"poll_question":{"type":"string"},"poll_options":{"type":"array","items":{"type":"string"}},"poll_max_choices":{"type":"integer"},"poll_message_id":{"type":"string"},"vote_options":{"type":"array","items":{"type":"string"}},"forward_from_chat":{"type":"string"},"forward_message_id":{"type":"string"},"send_at":{"type":"string"},"edit_message_id":{"type":"string"},"delete_message_id":{"type":"string"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args sendArgs
@@ -912,6 +914,24 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 		}
 		if s.db.IsBlocked(exact.JID) {
 			return errResult(fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry sending unless the user unblocks it via CLI (`waconnect firewall unblock`).", exact.JID)), nil
+		}
+		if sa := strings.TrimSpace(args.SendAt); sa != "" {
+			if strings.TrimSpace(args.Body) == "" && strings.TrimSpace(args.FilePath) == "" {
+				return errResult("Scheduled messages require `body` or `file_path`."), nil
+			}
+			sendTS, pErr := db.ParseFutureTime(sa, time.Now())
+			if pErr != nil {
+				return errResult(pErr.Error()), nil
+			}
+			id := newScheduleID()
+			if err := s.db.CreateScheduledMessage(ctx, db.ScheduledMessage{
+				ID: id, ChatJID: exact.JID, ChatName: exact.Name,
+				Body: args.Body, FilePath: args.FilePath, Caption: args.Caption,
+				MediaType: args.MediaType, ReplyToID: args.ReplyToID, SendAt: sendTS,
+			}); err != nil {
+				return errResult(fmt.Sprintf("Failed to schedule message: %v", err)), nil
+			}
+			return textResult(fmt.Sprintf("Scheduled message %s to %s at %s", id, fmtChatLabel(exact.Name, exact.JID), time.Unix(sendTS, 0).Format(time.RFC3339))), nil
 		}
 		if err := s.canSend(); err != nil {
 			return errResult(err.Error() + " Do not retry in a tight loop; inform the user."), nil
@@ -1076,7 +1096,7 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_manage",
 		Description: "Manage chats, groups, communities, channels, statuses, blocklist, About text, or reject calls.",
-		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["mark_read","mark_unread","archive","unarchive","mute","unmute","pin","unpin","star","unstar","disappearing","typing","profile_pic","check_whatsapp","blocklist","block_contact","unblock_contact","set_about","call_reject","status_list","status_post","channel_list","channel_preview","channel_messages","channel_follow","channel_unfollow","channel_mute","channel_unmute","channel_react","channel_create","channel_post","group_info","group_create","group_preview_invite","group_join","group_rename","group_description","group_photo","group_announce","group_locked","group_approval","group_requests","group_approve","group_reject","group_add","group_remove","group_promote","group_demote","group_invite_link","group_leave","community_subgroups","community_link","community_unlink"]},"chat":{"type":"string"},"subgroup":{"type":"string"},"message_id":{"type":"string"},"from_me":{"type":"boolean"},"duration":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"invite_link":{"type":"string"},"file_path":{"type":"string"},"enabled":{"type":"boolean"},"text":{"type":"string"},"call_id":{"type":"string"},"server_id":{"type":"integer"},"emoji":{"type":"string"},"limit":{"type":"integer"},"participants":{"type":"array","items":{"type":"string"}},"phones":{"type":"array","items":{"type":"string"}},"reset_invite":{"type":"boolean"}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["mark_read","mark_unread","archive","unarchive","mute","unmute","pin","unpin","star","unstar","disappearing","typing","profile_pic","check_whatsapp","blocklist","block_contact","unblock_contact","set_about","call_reject","schedule_list","schedule_cancel","status_list","status_post","channel_list","channel_preview","channel_messages","channel_follow","channel_unfollow","channel_mute","channel_unmute","channel_react","channel_create","channel_post","group_info","group_create","group_preview_invite","group_join","group_rename","group_description","group_photo","group_announce","group_locked","group_approval","group_requests","group_approve","group_reject","group_add","group_remove","group_promote","group_demote","group_invite_link","group_leave","community_subgroups","community_link","community_unlink"]},"chat":{"type":"string"},"subgroup":{"type":"string"},"message_id":{"type":"string"},"from_me":{"type":"boolean"},"duration":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"invite_link":{"type":"string"},"file_path":{"type":"string"},"enabled":{"type":"boolean"},"text":{"type":"string"},"call_id":{"type":"string"},"server_id":{"type":"integer"},"emoji":{"type":"string"},"limit":{"type":"integer"},"participants":{"type":"array","items":{"type":"string"}},"phones":{"type":"array","items":{"type":"string"}},"reset_invite":{"type":"boolean"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args manageArgs
@@ -1086,6 +1106,42 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 		action := strings.ToLower(strings.TrimSpace(args.Action))
 		if action == "" {
 			return errResult("Parameter `action` is required."), nil
+		}
+
+		// Scheduled message actions.
+		if action == "schedule_list" {
+			items, err := s.db.ListScheduledMessages(ctx, firstNonEmpty(args.Text, "pending"), clamp(args.Limit, 25, 100))
+			if err != nil {
+				return errResult(fmt.Sprintf("Failed to list scheduled messages: %v", err)), nil
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "Scheduled messages (%d):\n", len(items))
+			if len(items) == 0 {
+				b.WriteString("(none)\n")
+			}
+			for _, sm := range items {
+				if s.db.IsBlocked(sm.ChatJID) {
+					continue
+				}
+				preview := db.RedactOTP(truncateRunes(firstNonEmpty(sm.Body, sm.Caption, sm.FilePath), 80))
+				fmt.Fprintf(&b, "- %s [%s] at %s -> %s: %s\n",
+					sm.ID, sm.Status, time.Unix(sm.SendAt, 0).Format(time.RFC3339), fmtChatLabel(sm.ChatName, sm.ChatJID), preview)
+			}
+			return textResult(strings.TrimRight(b.String(), "\n")), nil
+		}
+		if action == "schedule_cancel" {
+			id := firstNonEmpty(args.MessageID, args.Text)
+			if id == "" {
+				return errResult("Parameter `message_id` (schedule id, e.g. sched_...) is required for schedule_cancel."), nil
+			}
+			ok, err := s.db.CancelScheduledMessage(ctx, id)
+			if err != nil {
+				return errResult(fmt.Sprintf("Failed to cancel schedule: %v", err)), nil
+			}
+			if !ok {
+				return errResult(fmt.Sprintf("No pending scheduled message matched %q.", id)), nil
+			}
+			return textResult(fmt.Sprintf("Cancelled scheduled message %s", id)), nil
 		}
 
 		// Channel (Newsletter) actions route directly to ManageChannel.

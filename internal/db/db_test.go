@@ -454,3 +454,48 @@ func TestStatusesFirewallAndOTPRedaction(t *testing.T) {
 		t.Fatalf("expected oldest m_old, got %+v err=%v", oldest, err)
 	}
 }
+
+func TestScheduledMessagesAndParseFutureTime(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	ts1, err := db.ParseFutureTime("30m", now)
+	if err != nil || ts1 != now.Add(30*time.Minute).Unix() {
+		t.Fatalf("ParseFutureTime(30m) = %d err=%v", ts1, err)
+	}
+	ts2, err := db.ParseFutureTime("tomorrow 09:00", now)
+	if err != nil || ts2 != time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC).Unix() {
+		t.Fatalf("ParseFutureTime(tomorrow 09:00) = %d err=%v", ts2, err)
+	}
+	if _, err := db.ParseFutureTime("2020-01-01 09:00", now); err == nil {
+		t.Fatal("expected past timestamp to be rejected")
+	}
+
+	d, err := db.Open(t.TempDir() + "/sched.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ctx := context.Background()
+
+	if err := d.CreateScheduledMessage(ctx, db.ScheduledMessage{
+		ID: "sched_1", ChatJID: "919876543210@s.whatsapp.net", ChatName: "Rahul",
+		Body: "Reminder!", SendAt: now.Add(5 * time.Minute).Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dueEarly, _ := d.DueScheduledMessages(ctx, now.Unix())
+	if len(dueEarly) != 0 {
+		t.Fatalf("expected 0 due before send_at, got %d", len(dueEarly))
+	}
+	dueNow, _ := d.DueScheduledMessages(ctx, now.Add(6*time.Minute).Unix())
+	if len(dueNow) != 1 || dueNow[0].ID != "sched_1" {
+		t.Fatalf("expected 1 due job, got %+v", dueNow)
+	}
+	ok, err := d.CancelScheduledMessage(ctx, "sched_1")
+	if err != nil || !ok {
+		t.Fatalf("cancel failed: ok=%v err=%v", ok, err)
+	}
+	dueAfterCancel, _ := d.DueScheduledMessages(ctx, now.Add(6*time.Minute).Unix())
+	if len(dueAfterCancel) != 0 {
+		t.Fatalf("expected 0 due after cancel, got %d", len(dueAfterCancel))
+	}
+}

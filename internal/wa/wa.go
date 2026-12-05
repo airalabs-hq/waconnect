@@ -80,6 +80,26 @@ type ManageChannelReq struct {
 	Limit       int
 }
 
+// LiveEvent represents a real-time WhatsApp event emitted on /events SSE and optional webhooks.
+type LiveEvent struct {
+	Type       string `json:"type"`
+	ChatJID    string `json:"chat_jid,omitempty"`
+	ChatName   string `json:"chat_name,omitempty"`
+	SenderJID  string `json:"sender_jid,omitempty"`
+	SenderName string `json:"sender_name,omitempty"`
+	FromMe     bool   `json:"from_me,omitempty"`
+	MessageID  string `json:"message_id,omitempty"`
+	MsgType    string `json:"msg_type,omitempty"`
+	Body       string `json:"body,omitempty"`
+	Timestamp  int64  `json:"timestamp"`
+}
+
+// EventSource is optionally implemented by wa.Controller to stream live events to SSE/webhooks.
+type EventSource interface {
+	SubscribeEvents() (<-chan LiveEvent, func())
+	EmitEvent(ev LiveEvent)
+}
+
 type activeCall struct {
 	CallID    string
 	From      types.JID
@@ -134,6 +154,7 @@ type Manager struct {
 	closed      bool
 	activeCalls map[string]activeCall
 	histWaiters map[chan struct{}]struct{}
+	evSubs      map[chan LiveEvent]struct{}
 }
 
 func NewManager(sessionDBPath string, database *db.DB, logger *log.Logger) *Manager {
@@ -624,6 +645,17 @@ func (m *Manager) handleEvent(rawEvt any) {
 			if msg.FromMe {
 				_ = m.db.SetChatUnread(ctx, msg.ChatJID, 0)
 			}
+			m.EmitEvent(LiveEvent{
+				Type:       "message",
+				ChatJID:    msg.ChatJID,
+				SenderJID:  msg.SenderJID,
+				SenderName: msg.SenderName,
+				FromMe:     msg.FromMe,
+				MessageID:  msg.ID,
+				MsgType:    msg.MsgType,
+				Body:       firstNonEmpty(msg.Body, msg.MediaCaption, msg.MediaFilename),
+				Timestamp:  msg.Timestamp,
+			})
 		}
 
 	case *events.HistorySync:
@@ -791,6 +823,10 @@ func (m *Manager) handleCallOffer(ctx context.Context, evt *events.CallOffer) {
 			Body:       fmt.Sprintf("[Incoming %s call (call_id:%s)]", media, evt.CallID),
 		})
 	}
+	m.EmitEvent(LiveEvent{
+		Type: "call", ChatJID: chatJID, SenderJID: callerJID, MessageID: "call_" + evt.CallID,
+		MsgType: "call", Body: fmt.Sprintf("[Incoming %s call (call_id:%s)]", media, evt.CallID), Timestamp: ts,
+	})
 }
 
 func (m *Manager) handleCallOfferNotice(ctx context.Context, evt *events.CallOfferNotice) {
@@ -905,6 +941,53 @@ func (m *Manager) handleCallTerminate(ctx context.Context, evt *events.CallTermi
 		MsgType:    "call",
 		Body:       body,
 	})
+	m.EmitEvent(LiveEvent{
+		Type: "call", ChatJID: chatJID, SenderJID: callerJID, MessageID: "call_" + evt.CallID,
+		MsgType: "call", Body: body, Timestamp: ts,
+	})
+}
+
+// SubscribeEvents registers a non-blocking live event subscriber for SSE/webhooks.
+func (m *Manager) SubscribeEvents() (<-chan LiveEvent, func()) {
+	ch := make(chan LiveEvent, 64)
+	m.mu.Lock()
+	if m.evSubs == nil {
+		m.evSubs = make(map[chan LiveEvent]struct{})
+	}
+	m.evSubs[ch] = struct{}{}
+	m.mu.Unlock()
+	unsub := func() {
+		m.mu.Lock()
+		delete(m.evSubs, ch)
+		m.mu.Unlock()
+	}
+	return ch, unsub
+}
+
+// EmitEvent fans out a privacy-filtered, OTP-redacted live event to all active subscribers.
+func (m *Manager) EmitEvent(ev LiveEvent) {
+	if m.db != nil {
+		if (ev.ChatJID != "" && m.db.IsBlocked(ev.ChatJID)) || (ev.SenderJID != "" && m.db.IsBlocked(ev.SenderJID)) {
+			return
+		}
+		if ev.ChatName == "" && ev.ChatJID != "" {
+			if ch, _ := m.db.ResolveChat(ev.ChatJID); ch != nil && ch.Name != "" {
+				ev.ChatName = ch.Name
+			}
+		}
+	}
+	ev.Body = db.RedactOTP(ev.Body)
+	if ev.Timestamp <= 0 {
+		ev.Timestamp = time.Now().Unix()
+	}
+	m.mu.RLock()
+	for ch := range m.evSubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	m.mu.RUnlock()
 }
 
 func (m *Manager) syncContacts(cli *whatsmeow.Client) {
@@ -1133,6 +1216,10 @@ func (m *Manager) handleStatusEvent(ctx context.Context, evt *events.Message) bo
 		MediaDirectPath: media.directPath, MediaKey: media.mediaKey,
 		MediaEncSHA256: media.encSHA256, MediaSHA256: media.fileSHA256,
 		MediaFileLength: media.fileLength,
+	})
+	m.EmitEvent(LiveEvent{
+		Type: "status", SenderJID: senderJID, SenderName: senderName, FromMe: evt.Info.IsFromMe,
+		MessageID: evt.Info.ID, MsgType: msgType, Body: firstNonEmpty(body, caption), Timestamp: ts,
 	})
 	return true
 }
@@ -1425,6 +1512,13 @@ func (m *Manager) applyPollVoteEvent(ctx context.Context, evt *events.Message, l
 		Selected:  selected,
 		UpdatedAt: ts,
 	})
+	if localLIDs == nil {
+		m.EmitEvent(LiveEvent{
+			Type: "poll_vote", ChatJID: chatJID, SenderJID: voterJID, SenderName: voterName,
+			FromMe: evt.Info.IsFromMe, MessageID: pollMsgID, MsgType: "poll_vote",
+			Body: strings.Join(selected, ", "), Timestamp: ts,
+		})
+	}
 	return true
 }
 

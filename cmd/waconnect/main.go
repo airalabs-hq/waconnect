@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -44,6 +45,10 @@ func main() {
 		err = cmdExport(args)
 	case "firewall":
 		err = cmdFirewall(args)
+	case "schedule":
+		err = cmdSchedule(args)
+	case "events":
+		err = cmdEvents(args)
 	case "stdio":
 		err = cmdStdio(args)
 	case "serve":
@@ -74,6 +79,8 @@ Usage:
   waconnect status [flags]    Check WhatsApp & sync status via whatsapp://status (--wait 120s)
   waconnect export [flags]    Export a chat or full archive to md, json, jsonl, csv, or txt
   waconnect firewall <cmd>    Manage privacy firewall (list, block <chat>, unblock <chat>)
+  waconnect schedule <cmd>    Manage scheduled messages (list, cancel <id>)
+  waconnect events [flags]    Stream live WhatsApp events over local SSE (/events)
   waconnect stdio [flags]     Self-healing stdio-to-HTTP MCP proxy shim
   waconnect serve [flags]     Run the background MCP + WhatsApp daemon in foreground
   waconnect stop              Stop the background daemon
@@ -85,6 +92,7 @@ func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
 	addr := fs.String("addr", "", "Loopback bind address (default 127.0.0.1:18742)")
+	webhook := fs.String("webhook-url", "", "Optional webhook URL for HMAC-signed live WhatsApp event push (or WACONNECT_WEBHOOK_URL)")
 	_ = fs.Parse(args)
 
 	cfg, err := setup.LoadConfig(*dir, *addr)
@@ -134,6 +142,11 @@ func cmdServe(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	whURL := strings.TrimSpace(*webhook)
+	if whURL == "" {
+		whURL = strings.TrimSpace(os.Getenv("WACONNECT_WEBHOOK_URL"))
+	}
+	svc.StartBackgroundWorkers(ctx, whURL)
 	go func() {
 		<-ctx.Done()
 		sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -141,7 +154,7 @@ func cmdServe(args []string) error {
 		_ = srv.Shutdown(sCtx)
 	}()
 
-	logger.Printf("listening on %s (MCP: %s)", cfg.BindAddr, cfg.MCPURL())
+	logger.Printf("listening on %s (MCP: %s, SSE: http://%s/events)", cfg.BindAddr, cfg.MCPURL(), cfg.BindAddr)
 	err = srv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -597,6 +610,117 @@ func cmdFirewall(args []string) error {
 		}
 	}
 	return nil
+}
+
+func cmdSchedule(args []string) error {
+	fs := flag.NewFlagSet("schedule", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory")
+	statusFilter := fs.String("status", "pending", "Filter status: pending, sent, failed, cancelled, or all")
+	_ = fs.Parse(args)
+
+	rest := fs.Args()
+	action := "list"
+	if len(rest) > 0 {
+		action = strings.ToLower(strings.TrimSpace(rest[0]))
+	}
+	cfg, err := setup.LoadConfig(*dir, "")
+	if err != nil {
+		return err
+	}
+	database, err := db.Open(cfg.AppDBPath())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = database.Close() }()
+
+	ctx := context.Background()
+	switch action {
+	case "list":
+		items, err := database.ListScheduledMessages(ctx, *statusFilter, 50)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Scheduled messages (%d):\n", len(items))
+		for _, sm := range items {
+			lbl := sm.ChatJID
+			if sm.ChatName != "" && sm.ChatName != sm.ChatJID {
+				lbl = sm.ChatName + " (" + sm.ChatJID + ")"
+			}
+			preview := sm.Body
+			if preview == "" {
+				preview = sm.Caption
+			}
+			if preview == "" {
+				preview = sm.FilePath
+			}
+			fmt.Printf("  - %s [%s] %s -> %s: %s\n", sm.ID, sm.Status, time.Unix(sm.SendAt, 0).Format(time.RFC3339), lbl, preview)
+		}
+		return nil
+	case "cancel":
+		if len(rest) < 2 || strings.TrimSpace(rest[1]) == "" {
+			return fmt.Errorf("usage: waconnect schedule cancel <id>")
+		}
+		id := strings.TrimSpace(rest[1])
+		ok, err := database.CancelScheduledMessage(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("no pending scheduled message matched %q", id)
+		}
+		fmt.Printf("Cancelled %s\n", id)
+		return nil
+	default:
+		return fmt.Errorf("unknown schedule action %q (expected list or cancel)", action)
+	}
+}
+
+func cmdEvents(args []string) error {
+	fs := flag.NewFlagSet("events", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory")
+	addr := fs.String("addr", "", "Daemon address")
+	_ = fs.Parse(args)
+
+	cfg, err := setup.LoadConfig(*dir, *addr)
+	if err != nil {
+		return err
+	}
+	tokens, err := setup.LoadOrCreateTokens(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	url := "http://" + cfg.BindAddr + "/events"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+tokens.ReadOnly)
+	req.Header.Set("Accept", "text/event-stream")
+
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		return fmt.Errorf("connect %s: %w", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("SSE %s returned HTTP %d", url, resp.StatusCode)
+	}
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "data: ") {
+			fmt.Println(strings.TrimPrefix(line, "data: "))
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return sc.Err()
 }
 
 func stripDigits(s string) string {

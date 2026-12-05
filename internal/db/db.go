@@ -144,6 +144,23 @@ type StatusUpdate struct {
 	MediaFileLength uint64 `json:"media_file_length,omitempty"`
 }
 
+type ScheduledMessage struct {
+	ID        string `json:"id"`
+	ChatJID   string `json:"chat_jid"`
+	ChatName  string `json:"chat_name,omitempty"`
+	Body      string `json:"body,omitempty"`
+	FilePath  string `json:"file_path,omitempty"`
+	Caption   string `json:"caption,omitempty"`
+	MediaType string `json:"media_type,omitempty"`
+	ReplyToID string `json:"reply_to_id,omitempty"`
+	SendAt    int64  `json:"send_at"`
+	Status    string `json:"status"`
+	SentMsgID string `json:"sent_msg_id,omitempty"`
+	ErrorText string `json:"error_text,omitempty"`
+	CreatedAt int64  `json:"created_at"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
 type Batch struct {
 	LIDs      [][2]string
 	Contacts  []Contact
@@ -342,7 +359,7 @@ func (d *DB) Close() error {
 func (d *DB) migrate(ctx context.Context) error {
 	var userVer int
 	_ = d.w.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVer)
-	if userVer >= 5 {
+	if userVer >= 6 {
 		return nil
 	}
 
@@ -393,10 +410,30 @@ func (d *DB) migrate(ctx context.Context) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_statuses_ts ON statuses(timestamp DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_statuses_sender ON statuses(sender_jid, timestamp DESC);`,
-		`PRAGMA user_version = 5;`,
 	}
 
-	if userVer >= 2 && userVer <= 4 {
+	v6Scheduled := []string{
+		`CREATE TABLE IF NOT EXISTS scheduled_messages (
+			id TEXT PRIMARY KEY,
+			chat_jid TEXT NOT NULL,
+			chat_name TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '',
+			file_path TEXT NOT NULL DEFAULT '',
+			caption TEXT NOT NULL DEFAULT '',
+			media_type TEXT NOT NULL DEFAULT '',
+			reply_to_id TEXT NOT NULL DEFAULT '',
+			send_at INTEGER NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			sent_msg_id TEXT NOT NULL DEFAULT '',
+			error_text TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_sched_due ON scheduled_messages(status, send_at ASC);`,
+		`PRAGMA user_version = 6;`,
+	}
+
+	if userVer >= 2 && userVer <= 5 {
 		var alters []string
 		if userVer == 2 {
 			alters = append(alters,
@@ -410,16 +447,19 @@ func (d *DB) migrate(ctx context.Context) error {
 		if userVer <= 3 {
 			alters = append(alters, v4Polls...)
 		}
-		alters = append(alters, v5Statuses...)
+		if userVer <= 4 {
+			alters = append(alters, v5Statuses...)
+		}
+		alters = append(alters, v6Scheduled...)
 		for _, s := range alters {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
 				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-					return fmt.Errorf("migrate v5: %w\nSQL: %s", err, s)
+					return fmt.Errorf("migrate v6: %w\nSQL: %s", err, s)
 				}
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("migrate v5 commit: %w", err)
+			return fmt.Errorf("migrate v6 commit: %w", err)
 		}
 		return nil
 	}
@@ -553,7 +593,24 @@ func (d *DB) migrate(ctx context.Context) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_statuses_ts ON statuses(timestamp DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_statuses_sender ON statuses(sender_jid, timestamp DESC);`,
-		`PRAGMA user_version = 5;`,
+		`CREATE TABLE IF NOT EXISTS scheduled_messages (
+			id TEXT PRIMARY KEY,
+			chat_jid TEXT NOT NULL,
+			chat_name TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '',
+			file_path TEXT NOT NULL DEFAULT '',
+			caption TEXT NOT NULL DEFAULT '',
+			media_type TEXT NOT NULL DEFAULT '',
+			reply_to_id TEXT NOT NULL DEFAULT '',
+			send_at INTEGER NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			sent_msg_id TEXT NOT NULL DEFAULT '',
+			error_text TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_sched_due ON scheduled_messages(status, send_at ASC);`,
+		`PRAGMA user_version = 6;`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
@@ -2143,6 +2200,157 @@ func (d *DB) ListStatuses(ctx context.Context, senderJID string, afterTS int64, 
 		}
 	}
 	return out, nil
+}
+
+// ParseFutureTime parses relative ("30m", "2h", "1d", "in 15m"), short clock ("18:30", "tomorrow 09:00"),
+// local datetime ("2026-12-05 18:30"), RFC3339, or unix seconds into a future Unix timestamp.
+func ParseFutureTime(spec string, now time.Time) (int64, error) {
+	s := strings.TrimSpace(spec)
+	if s == "" {
+		return 0, fmt.Errorf("send_at is required")
+	}
+	low := strings.ToLower(s)
+	low = strings.TrimPrefix(low, "in ")
+	low = strings.TrimSpace(low)
+
+	if strings.HasSuffix(low, "d") {
+		if n, err := strconv.Atoi(strings.TrimSuffix(low, "d")); err == nil && n > 0 {
+			return now.Add(time.Duration(n) * 24 * time.Hour).Unix(), nil
+		}
+	}
+	if d, err := time.ParseDuration(low); err == nil && d > 0 {
+		return now.Add(d).Unix(), nil
+	}
+	if strings.HasPrefix(low, "tomorrow ") {
+		clock := strings.TrimSpace(strings.TrimPrefix(low, "tomorrow "))
+		if t, err := time.Parse("15:04", clock); err == nil {
+			tmr := now.AddDate(0, 0, 1)
+			target := time.Date(tmr.Year(), tmr.Month(), tmr.Day(), t.Hour(), t.Minute(), 0, 0, now.Location())
+			return target.Unix(), nil
+		}
+	}
+	if t, err := time.Parse("15:04", low); err == nil {
+		target := time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), 0, 0, now.Location())
+		if !target.After(now) {
+			target = target.AddDate(0, 0, 1)
+		}
+		return target.Unix(), nil
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 1_000_000_000 {
+		if n <= now.Unix() {
+			return 0, fmt.Errorf("send_at %q must be in the future", spec)
+		}
+		return n, nil
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02T15:04"} {
+		var parsed time.Time
+		var err error
+		if layout == time.RFC3339 {
+			parsed, err = time.Parse(layout, s)
+		} else {
+			parsed, err = time.ParseInLocation(layout, s, now.Location())
+		}
+		if err == nil {
+			if !parsed.After(now) {
+				return 0, fmt.Errorf("send_at %q must be in the future", spec)
+			}
+			return parsed.Unix(), nil
+		}
+	}
+	return 0, fmt.Errorf("invalid send_at %q (use e.g. '30m', '2h', '18:30', 'tomorrow 09:00', '2026-12-06 09:00', or RFC3339)", spec)
+}
+
+func (d *DB) CreateScheduledMessage(ctx context.Context, sm ScheduledMessage) error {
+	now := time.Now().Unix()
+	if sm.CreatedAt <= 0 {
+		sm.CreatedAt = now
+	}
+	if sm.UpdatedAt <= 0 {
+		sm.UpdatedAt = now
+	}
+	if sm.Status == "" {
+		sm.Status = "pending"
+	}
+	_, err := d.w.ExecContext(ctx, `
+		INSERT INTO scheduled_messages(id, chat_jid, chat_name, body, file_path, caption, media_type, reply_to_id, send_at, status, sent_msg_id, error_text, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, sm.ID, d.ResolveLID(sm.ChatJID), sm.ChatName, sm.Body, sm.FilePath, sm.Caption, sm.MediaType, sm.ReplyToID,
+		sm.SendAt, sm.Status, sm.SentMsgID, sm.ErrorText, sm.CreatedAt, sm.UpdatedAt)
+	return err
+}
+
+func (d *DB) ListScheduledMessages(ctx context.Context, status string, limit int) ([]ScheduledMessage, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	var rows *sql.Rows
+	var err error
+	if st := strings.TrimSpace(status); st != "" && st != "all" {
+		rows, err = d.r.QueryContext(ctx, `
+			SELECT id, chat_jid, chat_name, body, file_path, caption, media_type, reply_to_id, send_at, status, sent_msg_id, error_text, created_at, updated_at
+			FROM scheduled_messages WHERE status = ? ORDER BY send_at ASC LIMIT ?
+		`, st, limit)
+	} else {
+		rows, err = d.r.QueryContext(ctx, `
+			SELECT id, chat_jid, chat_name, body, file_path, caption, media_type, reply_to_id, send_at, status, sent_msg_id, error_text, created_at, updated_at
+			FROM scheduled_messages ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, send_at ASC LIMIT ?
+		`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ScheduledMessage
+	for rows.Next() {
+		var sm ScheduledMessage
+		if rows.Scan(&sm.ID, &sm.ChatJID, &sm.ChatName, &sm.Body, &sm.FilePath, &sm.Caption, &sm.MediaType, &sm.ReplyToID,
+			&sm.SendAt, &sm.Status, &sm.SentMsgID, &sm.ErrorText, &sm.CreatedAt, &sm.UpdatedAt) == nil {
+			out = append(out, sm)
+		}
+	}
+	return out, nil
+}
+
+func (d *DB) DueScheduledMessages(ctx context.Context, nowTS int64) ([]ScheduledMessage, error) {
+	rows, err := d.r.QueryContext(ctx, `
+		SELECT id, chat_jid, chat_name, body, file_path, caption, media_type, reply_to_id, send_at, status, sent_msg_id, error_text, created_at, updated_at
+		FROM scheduled_messages
+		WHERE status = 'pending' AND send_at <= ?
+		ORDER BY send_at ASC LIMIT 10
+	`, nowTS)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ScheduledMessage
+	for rows.Next() {
+		var sm ScheduledMessage
+		if rows.Scan(&sm.ID, &sm.ChatJID, &sm.ChatName, &sm.Body, &sm.FilePath, &sm.Caption, &sm.MediaType, &sm.ReplyToID,
+			&sm.SendAt, &sm.Status, &sm.SentMsgID, &sm.ErrorText, &sm.CreatedAt, &sm.UpdatedAt) == nil {
+			out = append(out, sm)
+		}
+	}
+	return out, nil
+}
+
+func (d *DB) UpdateScheduledMessageStatus(ctx context.Context, id, status, sentMsgID, errText string) error {
+	_, err := d.w.ExecContext(ctx, `
+		UPDATE scheduled_messages SET status = ?, sent_msg_id = ?, error_text = ?, updated_at = ?
+		WHERE id = ?
+	`, status, sentMsgID, errText, time.Now().Unix(), strings.TrimSpace(id))
+	return err
+}
+
+func (d *DB) CancelScheduledMessage(ctx context.Context, id string) (bool, error) {
+	res, err := d.w.ExecContext(ctx, `
+		UPDATE scheduled_messages SET status = 'cancelled', updated_at = ?
+		WHERE id = ? AND status = 'pending'
+	`, time.Now().Unix(), strings.TrimSpace(id))
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // Brief aggregates WhatsApp stats, unreplied direct chats, active groups, and recent media
