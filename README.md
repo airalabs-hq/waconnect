@@ -94,9 +94,23 @@ waconnect connect --agent auto
 Open your agent and say **"Pair my WhatsApp"**, then scan the QR code from **WhatsApp → Linked Devices** (or give it your phone number for an 8-digit code). Add `--mode read_only` to restrict agents to reading only.
 
 <details>
-<summary>Automated agent setup protocol (<code>llms.txt</code> &amp; <code>SKILL.md</code>)</summary>
+<summary>Homebrew, Scoop, &amp; automated agent setup (<code>llms.txt</code> / <code>SKILL.md</code>)</summary>
 
 <br />
+
+**Homebrew (macOS & Linux)**
+
+```bash
+brew install https://github.com/airalabs-hq/waconnect/releases/latest/download/waconnect.rb
+waconnect connect --agent auto
+```
+
+**Scoop (Windows)**
+
+```powershell
+scoop install https://github.com/airalabs-hq/waconnect/releases/latest/download/waconnect.json
+waconnect connect --agent auto
+```
 
 Machine-readable setup guides live in [`llms.txt`](llms.txt) and [`SKILL.md`](SKILL.md).
 
@@ -225,11 +239,13 @@ waconnect firewall block "Family Group"      # Hide a chat from all AI tools
 waconnect firewall unblock "Family Group"    # Unhide a chat (terminal only)
 ```
 
-**Schedules, live events & profiles**
+**Schedules, auto-replies, live events & profiles**
 
 ```bash
 waconnect schedule list                      # List pending scheduled sends
 waconnect schedule cancel sched_abc123       # Cancel a pending scheduled send
+waconnect autoreply list                     # List local auto-reply rules
+waconnect autoreply add --match "urgent" --reply "In a meeting, back soon"
 waconnect events                             # Stream live WhatsApp events over local SSE
 waconnect serve --webhook-url http://127.0.0.1:9000/hook  # HMAC-signed webhook push
 waconnect connect --profile work --agent auto             # Add a second WhatsApp account

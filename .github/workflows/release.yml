@@ -44,6 +44,7 @@ jobs:
           if [ -z "$TAG" ] || [ "${GITHUB_REF_TYPE}" != "tag" ]; then
             TAG=$(git describe --tags --abbrev=0)
           fi
+          sh ./packaging/render-manifests.sh "${TAG#v}" dist/checksums.txt dist
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else

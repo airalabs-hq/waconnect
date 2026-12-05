@@ -47,6 +47,8 @@ func main() {
 		err = cmdFirewall(args)
 	case "schedule":
 		err = cmdSchedule(args)
+	case "autoreply":
+		err = cmdAutoReply(args)
 	case "events":
 		err = cmdEvents(args)
 	case "profiles":
@@ -82,6 +84,7 @@ Usage:
   waconnect export [flags]    Export a chat or full archive to md, json, jsonl, csv, or txt
   waconnect firewall <cmd>    Manage privacy firewall (list, block <chat>, unblock <chat>)
   waconnect schedule <cmd>    Manage scheduled messages (list, cancel <id>)
+  waconnect autoreply <cmd>   Manage local auto-reply rules (list, add, enable, disable, delete)
   waconnect events [flags]    Stream live WhatsApp events over local SSE (/events)
   waconnect profiles [flags]  List configured WhatsApp account profiles (--profile <name>)
   waconnect stdio [flags]     Self-healing stdio-to-HTTP MCP proxy shim
@@ -716,6 +719,142 @@ func cmdSchedule(args []string) error {
 		return nil
 	default:
 		return fmt.Errorf("unknown schedule action %q (expected list or cancel)", action)
+	}
+}
+
+func cmdAutoReply(args []string) error {
+	action := "list"
+	parseArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		parseArgs = args[1:]
+	}
+	fs := flag.NewFlagSet("autoreply", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory")
+	profile := fs.String("profile", "", "Account profile name")
+	name := fs.String("name", "", "Rule label")
+	chat := fs.String("chat", "", "Optional chat name/phone/JID scope (default: all non-blocked DMs)")
+	match := fs.String("match", "", "Optional case-insensitive keyword to match (empty matches any message in scope)")
+	reply := fs.String("reply", "", "Reply text to send when triggered")
+	cooldown := fs.Duration("cooldown", 5*time.Minute, "Per-chat cooldown duration (min 30s)")
+	allowGroups := fs.Bool("allow-groups", false, "Allow global rules to trigger in group chats (default: false)")
+	_ = fs.Parse(parseArgs)
+
+	rest := fs.Args()
+	if action == "list" && len(rest) > 0 {
+		action = strings.ToLower(strings.TrimSpace(rest[0]))
+		rest = rest[1:]
+	}
+	idArg := ""
+	if len(rest) > 0 {
+		idArg = strings.TrimSpace(rest[0])
+	}
+	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, "")
+	if err != nil {
+		return err
+	}
+	database, err := db.Open(cfg.AppDBPath())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = database.Close() }()
+
+	ctx := context.Background()
+	switch action {
+	case "list":
+		rules, err := database.ListAutoReplyRules(ctx, false)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Auto-reply rules (%d):\n", len(rules))
+		for _, r := range rules {
+			state := "disabled"
+			if r.Enabled {
+				state = "enabled"
+			}
+			scope := "all DMs"
+			if r.ChatJID != "" {
+				scope = r.ChatJID
+				if r.ChatName != "" && r.ChatName != r.ChatJID {
+					scope = r.ChatName + " (" + r.ChatJID + ")"
+				}
+			} else if !r.DMOnly {
+				scope = "all chats"
+			}
+			mt := "*"
+			if r.MatchText != "" {
+				mt = fmt.Sprintf("%q", r.MatchText)
+			}
+			fmt.Printf("  - %s [%s] %s | scope=%s | match=%s | cooldown=%ds -> %s\n", r.ID, state, r.Name, scope, mt, r.CooldownSec, r.ReplyBody)
+		}
+		return nil
+	case "add":
+		if strings.TrimSpace(*reply) == "" {
+			return fmt.Errorf("usage: waconnect autoreply add --reply <text> [--match <keyword>] [--chat <name>] [--cooldown 5m]")
+		}
+		var scopeJID, scopeName string
+		dmOnly := !*allowGroups
+		if c := strings.TrimSpace(*chat); c != "" {
+			exact, cands := database.ResolveChat(c)
+			if exact == nil {
+				if len(cands) > 0 {
+					return fmt.Errorf("ambiguous chat %q — pass a fuller name or JID", c)
+				}
+				return fmt.Errorf("no chat matched %q", c)
+			}
+			if database.IsBlocked(exact.JID) {
+				return fmt.Errorf("chat %q is blocked by the privacy firewall", exact.JID)
+			}
+			scopeJID = exact.JID
+			scopeName = exact.Name
+			dmOnly = !exact.IsGroup
+		}
+		cdSec := int(cooldown.Seconds())
+		if cdSec < 30 {
+			cdSec = 30
+		}
+		id := fmt.Sprintf("ar_%x", time.Now().UnixNano()&0xffffffffff)
+		if err := database.CreateAutoReplyRule(ctx, db.AutoReplyRule{
+			ID: id, Name: strings.TrimSpace(*name), ChatJID: scopeJID, ChatName: scopeName,
+			MatchText: strings.TrimSpace(*match), ReplyBody: strings.TrimSpace(*reply),
+			DMOnly: dmOnly, CooldownSec: cdSec, Enabled: true,
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("Created auto-reply rule %s (cooldown=%ds)\n", id, cdSec)
+		return nil
+	case "enable", "disable":
+		if idArg == "" {
+			return fmt.Errorf("usage: waconnect autoreply %s <id>", action)
+		}
+		ok, err := database.SetAutoReplyEnabled(ctx, idArg, action == "enable")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("no auto-reply rule matched %q", idArg)
+		}
+		fmt.Printf("Updated %s enabled=%v\n", idArg, action == "enable")
+		return nil
+	case "delete", "rm":
+		if idArg == "" {
+			return fmt.Errorf("usage: waconnect autoreply delete <id>")
+		}
+		ok, err := database.DeleteAutoReplyRule(ctx, idArg)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("no auto-reply rule matched %q", idArg)
+		}
+		fmt.Printf("Deleted %s\n", idArg)
+		return nil
+	default:
+		return fmt.Errorf("unknown autoreply action %q (expected list, add, enable, disable, or delete)", action)
 	}
 }
 

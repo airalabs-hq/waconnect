@@ -499,3 +499,39 @@ func TestScheduledMessagesAndParseFutureTime(t *testing.T) {
 		t.Fatalf("expected 0 due after cancel, got %d", len(dueAfterCancel))
 	}
 }
+
+func TestAutoReplyRulesCRUD(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/ar.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ctx := context.Background()
+
+	if err := d.CreateAutoReplyRule(ctx, db.AutoReplyRule{
+		ID: "ar_1", Name: "Away", MatchText: "urgent", ReplyBody: "In a meeting, back soon",
+		DMOnly: true, CooldownSec: 10, Enabled: true, // min clamped to 30s
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rules, err := d.ListAutoReplyRules(ctx, true)
+	if err != nil || len(rules) != 1 || rules[0].CooldownSec != 30 {
+		t.Fatalf("unexpected rules: %+v err=%v", rules, err)
+	}
+	ok, err := d.SetAutoReplyEnabled(ctx, "ar_1", false)
+	if err != nil || !ok {
+		t.Fatalf("disable failed: ok=%v err=%v", ok, err)
+	}
+	enabledOnly, _ := d.ListAutoReplyRules(ctx, true)
+	if len(enabledOnly) != 0 {
+		t.Fatalf("expected 0 enabled rules, got %d", len(enabledOnly))
+	}
+	ok, err = d.DeleteAutoReplyRule(ctx, "ar_1")
+	if err != nil || !ok {
+		t.Fatalf("delete failed: ok=%v err=%v", ok, err)
+	}
+	all, _ := d.ListAutoReplyRules(ctx, false)
+	if len(all) != 0 {
+		t.Fatalf("expected 0 rules after delete, got %d", len(all))
+	}
+}

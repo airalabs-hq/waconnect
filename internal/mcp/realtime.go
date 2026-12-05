@@ -24,12 +24,107 @@ func newScheduleID() string {
 	return "sched_" + hex.EncodeToString(buf[:])
 }
 
-// StartBackgroundWorkers launches the scheduled-message dispatcher and optional
-// HMAC-signed webhook push worker. Cancel ctx to stop cleanly.
+func newAutoReplyID() string {
+	var buf [5]byte
+	_, _ = rand.Read(buf[:])
+	return "ar_" + hex.EncodeToString(buf[:])
+}
+
+// StartBackgroundWorkers launches the scheduled-message dispatcher, local auto-reply
+// worker, and optional HMAC-signed webhook push worker. Cancel ctx to stop cleanly.
 func (s *Service) StartBackgroundWorkers(ctx context.Context, webhookURL string) {
 	go s.runSchedulerLoop(ctx)
+	go s.runAutoReplyLoop(ctx)
 	if wh := strings.TrimSpace(webhookURL); wh != "" {
 		go s.runWebhookLoop(ctx, wh)
+	}
+}
+
+// ProcessAutoReplyEvent evaluates enabled local auto-reply rules against one live incoming event.
+// Enforces loop prevention (never replies to self, statuses, channels, or blocked chats),
+// per-rule/per-chat cooldowns, and global send rate limits. Exported for deterministic tests.
+func (s *Service) ProcessAutoReplyEvent(ctx context.Context, ev wa.LiveEvent, now time.Time) bool {
+	if s.db == nil || s.ctrl == nil {
+		return false
+	}
+	if ev.Type != "message" || ev.FromMe || strings.TrimSpace(ev.ChatJID) == "" {
+		return false
+	}
+	if ev.ChatJID == "status@broadcast" || strings.HasSuffix(ev.ChatJID, "@newsletter") {
+		return false
+	}
+	if s.db.IsBlocked(ev.ChatJID) || (ev.SenderJID != "" && s.db.IsBlocked(ev.SenderJID)) {
+		return false
+	}
+	rules, err := s.db.ListAutoReplyRules(ctx, true)
+	if err != nil || len(rules) == 0 {
+		return false
+	}
+	isGroup := strings.HasSuffix(ev.ChatJID, "@g.us")
+	bodyLow := strings.ToLower(ev.Body)
+	es, _ := s.ctrl.(wa.EventSource)
+
+	for _, rule := range rules {
+		if rule.ChatJID != "" {
+			if rule.ChatJID != ev.ChatJID {
+				continue
+			}
+		} else if rule.DMOnly && isGroup {
+			continue
+		}
+		if mt := strings.ToLower(strings.TrimSpace(rule.MatchText)); mt != "" && !strings.Contains(bodyLow, mt) {
+			continue
+		}
+		cd := time.Duration(rule.CooldownSec) * time.Second
+		if cd < 30*time.Second {
+			cd = 30 * time.Second
+		}
+		key := rule.ID + "|" + ev.ChatJID
+		s.arMu.Lock()
+		if s.autoReplyLast == nil {
+			s.autoReplyLast = make(map[string]time.Time)
+		}
+		lastAt, seen := s.autoReplyLast[key]
+		s.arMu.Unlock()
+		if seen && now.Sub(lastAt) < cd {
+			continue
+		}
+		if err := s.canSend(); err != nil {
+			return false
+		}
+		sentID, sendErr := s.ctrl.SendText(ctx, ev.ChatJID, rule.ReplyBody, ev.MessageID)
+		if sendErr != nil {
+			return false
+		}
+		s.recordSend()
+		s.arMu.Lock()
+		s.autoReplyLast[key] = now
+		s.arMu.Unlock()
+		if es != nil {
+			es.EmitEvent(wa.LiveEvent{
+				Type: "auto_reply_sent", ChatJID: ev.ChatJID, ChatName: ev.ChatName, FromMe: true,
+				MessageID: sentID, Body: rule.ReplyBody, Timestamp: now.Unix(),
+			})
+		}
+		return true
+	}
+	return false
+}
+
+func (s *Service) runAutoReplyLoop(ctx context.Context) {
+	es, ok := s.ctrl.(wa.EventSource)
+	if !ok {
+		return
+	}
+	ch, unsub := es.SubscribeEvents()
+	defer unsub()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-ch:
+			s.ProcessAutoReplyEvent(ctx, ev, time.Now())
+		}
 	}
 }
 

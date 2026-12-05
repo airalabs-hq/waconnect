@@ -1,0 +1,26 @@
+{
+  "version": "0.8.0",
+  "description": "Local WhatsApp MCP server for AI agents",
+  "homepage": "https://github.com/airalabs-hq/waconnect",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/airalabs-hq/waconnect/releases/download/v0.8.0/waconnect_windows_amd64.zip",
+      "hash": "SHA256_WINDOWS_AMD64"
+    }
+  },
+  "bin": "waconnect.exe",
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/airalabs-hq/waconnect/releases/download/v$version/waconnect_windows_amd64.zip"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/checksums.txt"
+    }
+  },
+  "notes": [
+    "Run `waconnect connect --agent auto` to start the local daemon and configure installed AI agents."
+  ]
+}

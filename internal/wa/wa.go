@@ -49,7 +49,9 @@ type ManageChatReq struct {
 	SenderJID string
 	Duration  string // for mute (e.g. "8h", "7d", "forever") or disappearing ("off", "24h", "7d", "90d")
 	Phones    []string
-	Text      string // for set_about
+	Name      string // for privacy_set setting name
+	Text      string // for set_about or privacy_set value
+	FilePath  string // for set_profile_photo
 	CallID    string // for call_reject
 }
 

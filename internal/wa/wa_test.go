@@ -1,8 +1,12 @@
 package wa
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -356,5 +360,53 @@ func TestInviteCodeAndCallEventLifecycle(t *testing.T) {
 	statuses, err := database.ListStatuses(ctx, "", 1700000000, 10)
 	if err != nil || len(statuses) != 1 || statuses[0].Body != "Coffee at Blue Tokai" {
 		t.Fatalf("unexpected statuses: %+v err=%v", statuses, err)
+	}
+}
+
+func TestPrivacySettingsAndPhotoConversion(t *testing.T) {
+	// 1. Privacy setting normalization & validation
+	st, sv, err := ParsePrivacySetting("last_seen", "contacts")
+	if err != nil || st != types.PrivacySettingTypeLastSeen || sv != types.PrivacySettingContacts {
+		t.Fatalf("ParsePrivacySetting(last_seen, contacts) = (%q,%q,%v)", st, sv, err)
+	}
+	st, sv, err = ParsePrivacySetting("read_receipts", "nobody")
+	if err != nil || st != types.PrivacySettingTypeReadReceipts || sv != types.PrivacySettingNone {
+		t.Fatalf("ParsePrivacySetting(read_receipts, nobody) = (%q,%q,%v)", st, sv, err)
+	}
+	st, sv, err = ParsePrivacySetting("online", "match_last_seen")
+	if err != nil || st != types.PrivacySettingTypeOnline || sv != types.PrivacySettingMatchLastSeen {
+		t.Fatalf("ParsePrivacySetting(online, match_last_seen) = (%q,%q,%v)", st, sv, err)
+	}
+	if _, _, err := ParsePrivacySetting("read_receipts", "contacts"); err == nil {
+		t.Fatal("expected invalid value error for read_receipts=contacts")
+	}
+	if _, _, err := ParsePrivacySetting("unknown_field", "all"); err == nil {
+		t.Fatal("expected unknown privacy setting error")
+	}
+	formatted := FormatPrivacySettings(types.PrivacySettings{
+		LastSeen: types.PrivacySettingContacts, Online: types.PrivacySettingMatchLastSeen,
+		ReadReceipts: types.PrivacySettingNone, CallAdd: types.PrivacySettingKnown,
+	})
+	if !strings.Contains(formatted, "last_seen: contacts") || !strings.Contains(formatted, "call_add: known") {
+		t.Fatalf("unexpected formatted privacy settings: %s", formatted)
+	}
+
+	// 2. PNG -> JPEG transparent avatar conversion via stdlib
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	img.Set(4, 4, color.RGBA{R: 20, G: 22, B: 26, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	pngPath := filepath.Join(t.TempDir(), "avatar.png")
+	if err := os.WriteFile(pngPath, pngBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jpgBytes, err := loadPhotoAsJPEG(pngPath)
+	if err != nil {
+		t.Fatalf("loadPhotoAsJPEG(png) failed: %v", err)
+	}
+	if len(jpgBytes) < 3 || jpgBytes[0] != 0xff || jpgBytes[1] != 0xd8 || jpgBytes[2] != 0xff {
+		t.Fatalf("expected JPEG magic bytes, got %x", jpgBytes[:min(6, len(jpgBytes))])
 	}
 }

@@ -850,6 +850,126 @@ func TestVoiceNoteLocalTranscriptionAndFTS5Indexing(t *testing.T) {
 	}
 }
 
+func TestPrivacyPhotoMarkPlayedViewOnceAndAutoReply(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	now := time.Now().Unix()
+	_ = d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{
+			{JID: "919876543210@s.whatsapp.net", Name: "Rahul Sharma", Phone: "919876543210", LastMessageAt: now},
+			{JID: "919111222333@s.whatsapp.net", Name: "Blocked Contact", Phone: "919111222333", LastMessageAt: now},
+			{JID: "120363000001@g.us", Name: "Product Team", IsGroup: true, LastMessageAt: now},
+		},
+		Messages: []db.Message{
+			{
+				ChatJID: "919876543210@s.whatsapp.net", ID: "vo_1",
+				SenderJID: "919876543210@s.whatsapp.net", SenderName: "Rahul Sharma",
+				Timestamp: now - 5, MsgType: "image", Body: "[view-once image]", MediaMime: "image/jpeg",
+			},
+		},
+	})
+	_ = d.SetChatBlocked(ctx, "919111222333@s.whatsapp.net", true)
+
+	mwa := &mockWA{paired: true}
+	tokens := mcp.Tokens{Full: "full-ar-tok", ReadOnly: "ro-ar-tok"}
+	svc := mcp.New(d, mwa, tokens, t.TempDir())
+	ts := httptest.NewServer(svc.Handler())
+	t.Cleanup(ts.Close)
+
+	// 1. privacy_get, privacy_set, set_profile_photo, mark_played
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"privacy_get", map[string]any{"action": "privacy_get"}},
+		{"privacy_set", map[string]any{"action": "privacy_set", "name": "last_seen", "text": "contacts"}},
+		{"set_profile_photo", map[string]any{"action": "set_profile_photo", "file_path": "/tmp/avatar.png"}},
+		{"mark_played", map[string]any{"action": "mark_played", "chat": "Rahul Sharma", "message_id": "vo_1"}},
+	} {
+		res, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", tc.args)
+		if err != nil || res.IsError {
+			t.Fatalf("%s failed: err=%v body=%s", tc.name, err, extractText(res))
+		}
+	}
+
+	// 2. Incoming view-once image download reports [view-once] tag clearly
+	dlRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_media", map[string]any{
+		"chat": "Rahul Sharma", "message_id": "vo_1",
+	})
+	if err != nil || dlRes.IsError || !strings.Contains(extractText(dlRes), "[view-once]") {
+		t.Fatalf("expected [view-once] tag on view-once download, got err=%v body=%s", err, extractText(dlRes))
+	}
+
+	// 3. Auto-reply rules CRUD + safe firing (loop guard, DM-only guard, firewall guard, cooldown guard)
+	addRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "autoreply_add", "name": "OOO", "description": "urgent", "text": "In a meeting, back soon", "duration": "60s",
+	})
+	if err != nil || addRes.IsError {
+		t.Fatalf("autoreply_add failed: err=%v body=%s", err, extractText(addRes))
+	}
+	listRes, _ := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{"action": "autoreply_list"})
+	if !strings.Contains(extractText(listRes), "OOO") || !strings.Contains(extractText(listRes), "urgent") {
+		t.Fatalf("expected rule in autoreply_list, got:\n%s", extractText(listRes))
+	}
+
+	t0 := time.Now()
+	// Self-message -> MUST NOT fire
+	if svc.ProcessAutoReplyEvent(ctx, wa.LiveEvent{Type: "message", ChatJID: "919876543210@s.whatsapp.net", FromMe: true, Body: "urgent"}, t0) {
+		t.Fatal("auto-reply must never fire on FromMe=true")
+	}
+	// Group chat on DM-only rule -> MUST NOT fire
+	if svc.ProcessAutoReplyEvent(ctx, wa.LiveEvent{Type: "message", ChatJID: "120363000001@g.us", Body: "urgent"}, t0) {
+		t.Fatal("DM-only auto-reply must not fire in group chat")
+	}
+	// Blocked chat -> MUST NOT fire
+	if svc.ProcessAutoReplyEvent(ctx, wa.LiveEvent{Type: "message", ChatJID: "919111222333@s.whatsapp.net", Body: "urgent"}, t0) {
+		t.Fatal("auto-reply must not fire for firewall-blocked chat")
+	}
+	// Non-matching DM -> MUST NOT fire
+	if svc.ProcessAutoReplyEvent(ctx, wa.LiveEvent{Type: "message", ChatJID: "919876543210@s.whatsapp.net", Body: "hello"}, t0) {
+		t.Fatal("auto-reply must not fire when keyword does not match")
+	}
+	// Matching DM -> FIRES once
+	if !svc.ProcessAutoReplyEvent(ctx, wa.LiveEvent{Type: "message", ChatJID: "919876543210@s.whatsapp.net", MessageID: "in_1", Body: "URGENT help"}, t0) {
+		t.Fatal("expected auto-reply to fire on matching DM")
+	}
+	// Immediate second message within 60s cooldown -> MUST NOT fire
+	if svc.ProcessAutoReplyEvent(ctx, wa.LiveEvent{Type: "message", ChatJID: "919876543210@s.whatsapp.net", MessageID: "in_2", Body: "urgent again"}, t0.Add(10*time.Second)) {
+		t.Fatal("auto-reply must respect per-chat cooldown")
+	}
+	// After cooldown & rate-limit -> FIRES again
+	time.Sleep(2100 * time.Millisecond)
+	if !svc.ProcessAutoReplyEvent(ctx, wa.LiveEvent{Type: "message", ChatJID: "919876543210@s.whatsapp.net", MessageID: "in_3", Body: "still urgent"}, t0.Add(65*time.Second)) {
+		t.Fatal("expected auto-reply to fire again after cooldown")
+	}
+
+	// Toggle disable + delete via wa_manage
+	rules, _ := d.ListAutoReplyRules(ctx, false)
+	if len(rules) != 1 {
+		t.Fatalf("expected 1 rule, got %d", len(rules))
+	}
+	ruleID := rules[0].ID
+	togRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "autoreply_toggle", "message_id": ruleID, "enabled": false,
+	})
+	if err != nil || togRes.IsError {
+		t.Fatalf("autoreply_toggle failed: err=%v body=%s", err, extractText(togRes))
+	}
+	if svc.ProcessAutoReplyEvent(ctx, wa.LiveEvent{Type: "message", ChatJID: "919876543210@s.whatsapp.net", MessageID: "in_4", Body: "urgent"}, t0.Add(180*time.Second)) {
+		t.Fatal("disabled auto-reply rule must not fire")
+	}
+	delRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "autoreply_delete", "message_id": ruleID,
+	})
+	if err != nil || delRes.IsError {
+		t.Fatalf("autoreply_delete failed: err=%v body=%s", err, extractText(delRes))
+	}
+}
+
 func extractText(res *sdkmcp.CallToolResult) string {
 	if res == nil {
 		return ""

@@ -1,8 +1,13 @@
 package wa
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"mime"
 	"net/http"
 	"os"
@@ -808,6 +813,45 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		}
 		return fmt.Sprintf("Updated WhatsApp About text to %q", about), nil
 
+	case "privacy_get":
+		ps, err := cli.TryFetchPrivacySettings(ctx, true)
+		if err != nil {
+			return "", fmt.Errorf("privacy_get failed: %w", err)
+		}
+		if ps == nil {
+			return "WhatsApp privacy settings unavailable.", nil
+		}
+		return FormatPrivacySettings(*ps), nil
+
+	case "privacy_set":
+		st, sv, pErr := ParsePrivacySetting(req.Name, req.Text)
+		if pErr != nil {
+			return "", pErr
+		}
+		updated, err := cli.SetPrivacySetting(ctx, st, sv)
+		if err != nil {
+			return "", fmt.Errorf("privacy_set failed: %w", err)
+		}
+		return fmt.Sprintf("Updated privacy %s=%s\n%s", st, sv, FormatPrivacySettings(updated)), nil
+
+	case "set_profile_photo":
+		fp := strings.TrimSpace(req.FilePath)
+		var avatar []byte
+		if fp != "" {
+			avatar, err = loadPhotoAsJPEG(fp)
+			if err != nil {
+				return "", err
+			}
+		}
+		picID, err := cli.SetGroupPhoto(ctx, types.EmptyJID, avatar)
+		if err != nil {
+			return "", fmt.Errorf("set_profile_photo failed: %w", err)
+		}
+		if len(avatar) == 0 {
+			return "Removed your WhatsApp profile photo", nil
+		}
+		return fmt.Sprintf("Updated your WhatsApp profile photo (pic_id:%s)", picID), nil
+
 	case "call_reject":
 		chatFilter := ""
 		if strings.TrimSpace(req.ChatJID) != "" {
@@ -872,6 +916,28 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		}
 		_ = m.db.SetChatUnread(ctx, canonical, 1)
 		return fmt.Sprintf("Marked %s as unread", canonical), nil
+
+	case "mark_played":
+		msgID := strings.TrimSpace(req.MessageID)
+		if msgID == "" {
+			return "", fmt.Errorf("message_id is required for mark_played")
+		}
+		sender := target
+		if s := strings.TrimSpace(req.SenderJID); s != "" {
+			if sj, sErr := parseTargetJID(m.db.ResolveLID(s)); sErr == nil {
+				sender = sj
+			}
+		} else if m.db != nil {
+			if orig, _ := m.db.GetMessage(ctx, canonical, msgID); orig != nil && orig.SenderJID != "" {
+				if sj, sErr := parseTargetJID(m.db.ResolveLID(orig.SenderJID)); sErr == nil {
+					sender = sj
+				}
+			}
+		}
+		if err := cli.MarkRead(ctx, []types.MessageID{msgID}, time.Now(), target, sender, types.ReceiptTypePlayed); err != nil {
+			return "", fmt.Errorf("mark_played failed: %w", err)
+		}
+		return fmt.Sprintf("Sent played receipt for %s in %s", msgID, canonical), nil
 
 	case "archive", "unarchive":
 		arch := action == "archive"
@@ -1153,19 +1219,9 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 		fp := strings.TrimSpace(req.FilePath)
 		var avatar []byte
 		if fp != "" {
-			info, sErr := os.Stat(fp)
-			if sErr != nil {
-				return "", fmt.Errorf("stat %q: %w", fp, sErr)
-			}
-			if !info.Mode().IsRegular() {
-				return "", fmt.Errorf("%q is not a regular file", fp)
-			}
-			if info.Size() > 10<<20 {
-				return "", fmt.Errorf("group photo exceeds 10 MiB limit")
-			}
-			avatar, err = os.ReadFile(fp)
+			avatar, err = loadPhotoAsJPEG(fp)
 			if err != nil {
-				return "", fmt.Errorf("read %q: %w", fp, err)
+				return "", err
 			}
 		}
 		picID, err := cli.SetGroupPhoto(ctx, target, avatar)
@@ -1782,4 +1838,107 @@ func safeDownloadName(filename, msgID, mimeType, msgType string) string {
 		clean = "media_" + safePathToken(msgID, "msg")
 	}
 	return clean
+}
+
+// loadPhotoAsJPEG loads a local image (up to 10 MiB) and returns JPEG bytes,
+// transparently converting PNG/GIF via Go stdlib when needed for WhatsApp avatars.
+func loadPhotoAsJPEG(fp string) ([]byte, error) {
+	info, err := os.Stat(fp)
+	if err != nil {
+		return nil, fmt.Errorf("stat %q: %w", fp, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", fp)
+	}
+	if info.Size() > 10<<20 {
+		return nil, fmt.Errorf("photo exceeds 10 MiB limit")
+	}
+	raw, err := os.ReadFile(fp)
+	if err != nil {
+		return nil, fmt.Errorf("read %q: %w", fp, err)
+	}
+	if len(raw) >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff {
+		return raw, nil
+	}
+	img, _, decErr := image.Decode(bytes.NewReader(raw))
+	if decErr != nil {
+		return nil, fmt.Errorf("decode photo %q (expected JPEG, PNG, or GIF): %w", fp, decErr)
+	}
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 90}); err != nil {
+		return nil, fmt.Errorf("encode JPEG: %w", err)
+	}
+	return out.Bytes(), nil
+}
+
+// ParsePrivacySetting normalizes human-friendly setting names and values against WhatsApp's rules.
+func ParsePrivacySetting(name, value string) (types.PrivacySettingType, types.PrivacySetting, error) {
+	k := strings.ToLower(strings.TrimSpace(name))
+	v := strings.ToLower(strings.TrimSpace(value))
+	var st types.PrivacySettingType
+	var allowed []types.PrivacySetting
+	switch k {
+	case "last_seen", "last", "lastseen":
+		st = types.PrivacySettingTypeLastSeen
+		allowed = []types.PrivacySetting{types.PrivacySettingAll, types.PrivacySettingContacts, types.PrivacySettingContactBlacklist, types.PrivacySettingNone}
+	case "online":
+		st = types.PrivacySettingTypeOnline
+		allowed = []types.PrivacySetting{types.PrivacySettingAll, types.PrivacySettingMatchLastSeen}
+	case "profile", "profile_pic", "profile_photo", "photo":
+		st = types.PrivacySettingTypeProfile
+		allowed = []types.PrivacySetting{types.PrivacySettingAll, types.PrivacySettingContacts, types.PrivacySettingContactBlacklist, types.PrivacySettingNone}
+	case "status":
+		st = types.PrivacySettingTypeStatus
+		allowed = []types.PrivacySetting{types.PrivacySettingAll, types.PrivacySettingContacts, types.PrivacySettingContactBlacklist, types.PrivacySettingNone}
+	case "read_receipts", "readreceipts":
+		st = types.PrivacySettingTypeReadReceipts
+		allowed = []types.PrivacySetting{types.PrivacySettingAll, types.PrivacySettingNone}
+	case "group_add", "groupadd", "groups":
+		st = types.PrivacySettingTypeGroupAdd
+		allowed = []types.PrivacySetting{types.PrivacySettingAll, types.PrivacySettingContacts, types.PrivacySettingContactBlacklist, types.PrivacySettingNone}
+	case "call_add", "calladd", "calls":
+		st = types.PrivacySettingTypeCallAdd
+		allowed = []types.PrivacySetting{types.PrivacySettingAll, types.PrivacySettingKnown}
+	case "messages":
+		st = types.PrivacySettingTypeMessages
+		allowed = []types.PrivacySetting{types.PrivacySettingAll, types.PrivacySettingContacts}
+	case "defense":
+		st = types.PrivacySettingTypeDefense
+		allowed = []types.PrivacySetting{types.PrivacySettingOnStandard, types.PrivacySettingOff}
+	case "stickers":
+		st = types.PrivacySettingTypeStickers
+		allowed = []types.PrivacySetting{types.PrivacySettingContacts, types.PrivacySettingContactAllowlist, types.PrivacySettingNone}
+	default:
+		return "", "", fmt.Errorf("unknown privacy setting %q (valid: last_seen, online, profile, status, read_receipts, group_add, call_add, messages, defense, stickers)", name)
+	}
+	if v == "everyone" {
+		v = "all"
+	} else if v == "nobody" {
+		v = "none"
+	}
+	sv := types.PrivacySetting(v)
+	for _, okVal := range allowed {
+		if sv == okVal {
+			return st, sv, nil
+		}
+	}
+	names := make([]string, len(allowed))
+	for i, a := range allowed {
+		names[i] = string(a)
+	}
+	return "", "", fmt.Errorf("invalid value %q for %s (allowed: %s)", value, k, strings.Join(names, ", "))
+}
+
+// FormatPrivacySettings renders WhatsApp privacy settings in compact human-readable form.
+func FormatPrivacySettings(ps types.PrivacySettings) string {
+	val := func(s types.PrivacySetting) string {
+		if s == "" {
+			return "(unset)"
+		}
+		return string(s)
+	}
+	return fmt.Sprintf("WhatsApp privacy settings:\n- last_seen: %s\n- online: %s\n- profile: %s\n- status: %s\n- read_receipts: %s\n- group_add: %s\n- call_add: %s\n- messages: %s\n- defense: %s\n- stickers: %s",
+		val(ps.LastSeen), val(ps.Online), val(ps.Profile), val(ps.Status),
+		val(ps.ReadReceipts), val(ps.GroupAdd), val(ps.CallAdd),
+		val(ps.Messages), val(ps.Defense), val(ps.Stickers))
 }

@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	Version            = "0.7.0"
+	Version            = "0.8.0"
 	maxPayloadRunes    = 12000
 	maxBatchChatsRead  = 5
 	maxInlineImageByte = 512 * 1024
@@ -46,9 +46,11 @@ type Service struct {
 	fullSrv *sdkmcp.Server
 	roSrv   *sdkmcp.Server
 
-	mu       sync.Mutex
-	sends    []time.Time
-	lastSend time.Time
+	mu            sync.Mutex
+	sends         []time.Time
+	lastSend      time.Time
+	arMu          sync.Mutex
+	autoReplyLast map[string]time.Time
 }
 
 func New(database *db.DB, ctrl wa.Controller, tokens Tokens, dataDir string) *Service {
@@ -825,7 +827,11 @@ func (s *Service) regMedia(srv *sdkmcp.Server) {
 		if msg.MsgType == "image" && len(data) > 0 && len(data) <= maxInlineImageByte && strings.HasPrefix(msg.MediaMime, "image/") {
 			content = append(content, &sdkmcp.ImageContent{Data: data, MIMEType: msg.MediaMime})
 		}
-		summary := fmt.Sprintf("Downloaded %s (%s, %d bytes) -> %s", msg.MsgType, firstNonEmpty(msg.MediaMime, "application/octet-stream"), len(data), savedPath)
+		voTag := ""
+		if strings.HasPrefix(msg.Body, "[view-once ") {
+			voTag = " [view-once]"
+		}
+		summary := fmt.Sprintf("Downloaded %s%s (%s, %d bytes) -> %s", msg.MsgType, voTag, firstNonEmpty(msg.MediaMime, "application/octet-stream"), len(data), savedPath)
 		if args.Transcribe && (msg.MsgType == "voice_note" || msg.MsgType == "audio") {
 			tx := strings.TrimSpace(msg.Transcript)
 			if tx == "" {
@@ -1110,8 +1116,8 @@ type manageArgs struct {
 func (s *Service) regManage(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_manage",
-		Description: "Manage chats, groups, communities, channels, statuses, blocklist, About text, or reject calls.",
-		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["mark_read","mark_unread","archive","unarchive","mute","unmute","pin","unpin","star","unstar","disappearing","typing","profile_pic","check_whatsapp","blocklist","block_contact","unblock_contact","set_about","call_reject","schedule_list","schedule_cancel","status_list","status_post","channel_list","channel_preview","channel_messages","channel_follow","channel_unfollow","channel_mute","channel_unmute","channel_react","channel_create","channel_post","group_info","group_create","group_preview_invite","group_join","group_rename","group_description","group_photo","group_announce","group_locked","group_approval","group_requests","group_approve","group_reject","group_add","group_remove","group_promote","group_demote","group_invite_link","group_leave","community_subgroups","community_link","community_unlink"]},"chat":{"type":"string"},"subgroup":{"type":"string"},"message_id":{"type":"string"},"from_me":{"type":"boolean"},"duration":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"invite_link":{"type":"string"},"file_path":{"type":"string"},"enabled":{"type":"boolean"},"text":{"type":"string"},"call_id":{"type":"string"},"server_id":{"type":"integer"},"emoji":{"type":"string"},"limit":{"type":"integer"},"participants":{"type":"array","items":{"type":"string"}},"phones":{"type":"array","items":{"type":"string"}},"reset_invite":{"type":"boolean"}}}`),
+		Description: "Manage chats, groups, communities, channels, statuses, privacy, profile photo, auto-replies, schedules, or reject calls.",
+		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["mark_read","mark_unread","mark_played","archive","unarchive","mute","unmute","pin","unpin","star","unstar","disappearing","typing","profile_pic","check_whatsapp","blocklist","block_contact","unblock_contact","set_about","set_profile_photo","privacy_get","privacy_set","call_reject","schedule_list","schedule_cancel","autoreply_list","autoreply_add","autoreply_toggle","autoreply_delete","status_list","status_post","channel_list","channel_preview","channel_messages","channel_follow","channel_unfollow","channel_mute","channel_unmute","channel_react","channel_create","channel_post","group_info","group_create","group_preview_invite","group_join","group_rename","group_description","group_photo","group_announce","group_locked","group_approval","group_requests","group_approve","group_reject","group_add","group_remove","group_promote","group_demote","group_invite_link","group_leave","community_subgroups","community_link","community_unlink"]},"chat":{"type":"string"},"subgroup":{"type":"string"},"message_id":{"type":"string"},"from_me":{"type":"boolean"},"duration":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"invite_link":{"type":"string"},"file_path":{"type":"string"},"enabled":{"type":"boolean"},"text":{"type":"string"},"call_id":{"type":"string"},"server_id":{"type":"integer"},"emoji":{"type":"string"},"limit":{"type":"integer"},"participants":{"type":"array","items":{"type":"string"}},"phones":{"type":"array","items":{"type":"string"}},"reset_invite":{"type":"boolean"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args manageArgs
@@ -1157,6 +1163,121 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 				return errResult(fmt.Sprintf("No pending scheduled message matched %q.", id)), nil
 			}
 			return textResult(fmt.Sprintf("Cancelled scheduled message %s", id)), nil
+		}
+
+		// Local auto-reply rule actions.
+		if action == "autoreply_list" {
+			rules, err := s.db.ListAutoReplyRules(ctx, false)
+			if err != nil {
+				return errResult(fmt.Sprintf("Failed to list auto-reply rules: %v", err)), nil
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "Auto-reply rules (%d):\n", len(rules))
+			if len(rules) == 0 {
+				b.WriteString("(none)\n")
+			}
+			for _, r := range rules {
+				if r.ChatJID != "" && s.db.IsBlocked(r.ChatJID) {
+					continue
+				}
+				state := "disabled"
+				if r.Enabled {
+					state = "enabled"
+				}
+				scope := "all DMs"
+				if r.ChatJID != "" {
+					scope = fmtChatLabel(r.ChatName, r.ChatJID)
+				} else if !r.DMOnly {
+					scope = "all chats"
+				}
+				match := "*"
+				if r.MatchText != "" {
+					match = fmt.Sprintf("%q", r.MatchText)
+				}
+				fmt.Fprintf(&b, "- %s [%s] %s | scope=%s | match=%s | cooldown=%ds -> %s\n",
+					r.ID, state, firstNonEmpty(r.Name, "(unnamed)"), scope, match, r.CooldownSec, db.RedactOTP(truncateRunes(r.ReplyBody, 80)))
+			}
+			return textResult(strings.TrimRight(b.String(), "\n")), nil
+		}
+		if action == "autoreply_add" {
+			reply := strings.TrimSpace(args.Text)
+			if reply == "" {
+				return errResult("Parameter `text` (auto-reply message body) is required for autoreply_add."), nil
+			}
+			var scopeJID, scopeName string
+			dmOnly := true
+			if rawChat := strings.TrimSpace(args.Chat); rawChat != "" {
+				if s.db.IsBlocked(rawChat) {
+					return errResult(fmt.Sprintf("Chat %q is blocked by the privacy firewall.", rawChat)), nil
+				}
+				exact, cands := s.db.ResolveChat(rawChat)
+				if exact == nil && len(cands) > 0 {
+					return textResult(formatAmbiguous("chat", rawChat, cands, time.Now())), nil
+				}
+				if exact == nil {
+					return errResult(fmt.Sprintf("No chat matched %q.", rawChat)), nil
+				}
+				if s.db.IsBlocked(exact.JID) {
+					return errResult(fmt.Sprintf("Chat %q is blocked by the privacy firewall.", exact.JID)), nil
+				}
+				scopeJID = exact.JID
+				scopeName = exact.Name
+				dmOnly = !exact.IsGroup
+			}
+			cdSec := 300
+			if rawCD := strings.TrimSpace(args.Duration); rawCD != "" {
+				dur, dErr := time.ParseDuration(rawCD)
+				if dErr != nil {
+					return errResult(fmt.Sprintf("Invalid cooldown duration %q (use e.g. 5m, 1h, 60s).", rawCD)), nil
+				}
+				cdSec = int(dur.Seconds())
+				if cdSec < 30 {
+					cdSec = 30
+				}
+			}
+			enabled := true
+			if args.Enabled != nil {
+				enabled = *args.Enabled
+			}
+			id := newAutoReplyID()
+			rule := db.AutoReplyRule{
+				ID: id, Name: strings.TrimSpace(args.Name),
+				ChatJID: scopeJID, ChatName: scopeName,
+				MatchText: strings.TrimSpace(args.Description),
+				ReplyBody: reply, DMOnly: dmOnly, CooldownSec: cdSec, Enabled: enabled,
+			}
+			if err := s.db.CreateAutoReplyRule(ctx, rule); err != nil {
+				return errResult(fmt.Sprintf("Failed to create auto-reply rule: %v", err)), nil
+			}
+			return textResult(fmt.Sprintf("Created auto-reply rule %s (enabled=%v, cooldown=%ds)", id, enabled, cdSec)), nil
+		}
+		if action == "autoreply_toggle" {
+			id := firstNonEmpty(args.MessageID, args.Text)
+			if id == "" || args.Enabled == nil {
+				return errResult("Parameters `message_id` (rule id ar_...) and `enabled` (true/false) are required for autoreply_toggle."), nil
+			}
+			ok, err := s.db.SetAutoReplyEnabled(ctx, id, *args.Enabled)
+			if err != nil {
+				return errResult(fmt.Sprintf("Failed to update auto-reply rule: %v", err)), nil
+			}
+			if !ok {
+				return errResult(fmt.Sprintf("No auto-reply rule matched %q.", id)), nil
+			}
+			return textResult(fmt.Sprintf("Updated auto-reply rule %s enabled=%v", id, *args.Enabled)), nil
+		}
+		if action == "autoreply_delete" {
+			id := firstNonEmpty(args.MessageID, args.Text)
+			if id == "" {
+				return errResult("Parameter `message_id` (rule id ar_...) is required for autoreply_delete."), nil
+			}
+			ok, err := s.db.DeleteAutoReplyRule(ctx, id)
+			if err != nil {
+				return errResult(fmt.Sprintf("Failed to delete auto-reply rule: %v", err)), nil
+			}
+			if !ok {
+				return errResult(fmt.Sprintf("No auto-reply rule matched %q.", id)), nil
+			}
+			return textResult(fmt.Sprintf("Deleted auto-reply rule %s", id)), nil
 		}
 
 		// Channel (Newsletter) actions route directly to ManageChannel.
@@ -1229,8 +1350,10 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 
 		// Actions that don't require an existing `chat` target.
 		switch action {
-		case "check_whatsapp", "blocklist", "set_about":
-			out, err := s.ctrl.ManageChat(ctx, wa.ManageChatReq{Action: action, Phones: args.Phones, Text: args.Text})
+		case "check_whatsapp", "blocklist", "set_about", "privacy_get", "privacy_set", "set_profile_photo":
+			out, err := s.ctrl.ManageChat(ctx, wa.ManageChatReq{
+				Action: action, Phones: args.Phones, Name: args.Name, Text: args.Text, FilePath: args.FilePath,
+			})
 			if err != nil {
 				return errResult(err.Error()), nil
 			}

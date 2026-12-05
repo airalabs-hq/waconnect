@@ -359,7 +359,7 @@ func (d *DB) Close() error {
 func (d *DB) migrate(ctx context.Context) error {
 	var userVer int
 	_ = d.w.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVer)
-	if userVer >= 6 {
+	if userVer >= 7 {
 		return nil
 	}
 
@@ -430,10 +430,27 @@ func (d *DB) migrate(ctx context.Context) error {
 			updated_at INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_sched_due ON scheduled_messages(status, send_at ASC);`,
-		`PRAGMA user_version = 6;`,
 	}
 
-	if userVer >= 2 && userVer <= 5 {
+	v7AutoReply := []string{
+		`CREATE TABLE IF NOT EXISTS auto_reply_rules (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL DEFAULT '',
+			chat_jid TEXT NOT NULL DEFAULT '',
+			chat_name TEXT NOT NULL DEFAULT '',
+			match_text TEXT NOT NULL DEFAULT '',
+			reply_body TEXT NOT NULL,
+			dm_only INTEGER NOT NULL DEFAULT 1,
+			cooldown_sec INTEGER NOT NULL DEFAULT 300,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			created_at INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_autoreply_enabled ON auto_reply_rules(enabled, created_at ASC);`,
+		`PRAGMA user_version = 7;`,
+	}
+
+	if userVer >= 2 && userVer <= 6 {
 		var alters []string
 		if userVer == 2 {
 			alters = append(alters,
@@ -450,16 +467,19 @@ func (d *DB) migrate(ctx context.Context) error {
 		if userVer <= 4 {
 			alters = append(alters, v5Statuses...)
 		}
-		alters = append(alters, v6Scheduled...)
+		if userVer <= 5 {
+			alters = append(alters, v6Scheduled...)
+		}
+		alters = append(alters, v7AutoReply...)
 		for _, s := range alters {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
 				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-					return fmt.Errorf("migrate v6: %w\nSQL: %s", err, s)
+					return fmt.Errorf("migrate v7: %w\nSQL: %s", err, s)
 				}
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("migrate v6 commit: %w", err)
+			return fmt.Errorf("migrate v7 commit: %w", err)
 		}
 		return nil
 	}
@@ -610,7 +630,21 @@ func (d *DB) migrate(ctx context.Context) error {
 			updated_at INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_sched_due ON scheduled_messages(status, send_at ASC);`,
-		`PRAGMA user_version = 6;`,
+		`CREATE TABLE IF NOT EXISTS auto_reply_rules (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL DEFAULT '',
+			chat_jid TEXT NOT NULL DEFAULT '',
+			chat_name TEXT NOT NULL DEFAULT '',
+			match_text TEXT NOT NULL DEFAULT '',
+			reply_body TEXT NOT NULL,
+			dm_only INTEGER NOT NULL DEFAULT 1,
+			cooldown_sec INTEGER NOT NULL DEFAULT 300,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			created_at INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_autoreply_enabled ON auto_reply_rules(enabled, created_at ASC);`,
+		`PRAGMA user_version = 7;`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
@@ -2925,4 +2959,81 @@ func RedactOTP(s string) string {
 		return s
 	}
 	return otpDigitsRe.ReplaceAllString(s, "[REDACTED_OTP]")
+}
+
+// AutoReplyRule represents a local keyword or chat-scoped auto-reply trigger.
+type AutoReplyRule struct {
+	ID          string `json:"id"`
+	Name        string `json:"name,omitempty"`
+	ChatJID     string `json:"chat_jid,omitempty"`
+	ChatName    string `json:"chat_name,omitempty"`
+	MatchText   string `json:"match_text,omitempty"`
+	ReplyBody   string `json:"reply_body"`
+	DMOnly      bool   `json:"dm_only"`
+	CooldownSec int    `json:"cooldown_sec"`
+	Enabled     bool   `json:"enabled"`
+	CreatedAt   int64  `json:"created_at"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
+func (d *DB) CreateAutoReplyRule(ctx context.Context, r AutoReplyRule) error {
+	now := time.Now().Unix()
+	if r.CreatedAt == 0 {
+		r.CreatedAt = now
+	}
+	r.UpdatedAt = now
+	if r.CooldownSec <= 0 {
+		r.CooldownSec = 300
+	}
+	if r.CooldownSec < 30 {
+		r.CooldownSec = 30
+	}
+	_, err := d.w.ExecContext(ctx, `
+		INSERT INTO auto_reply_rules(id, name, chat_jid, chat_name, match_text, reply_body, dm_only, cooldown_sec, enabled, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, r.ID, r.Name, r.ChatJID, r.ChatName, r.MatchText, r.ReplyBody, boolInt(r.DMOnly), r.CooldownSec, boolInt(r.Enabled), r.CreatedAt, r.UpdatedAt)
+	return err
+}
+
+func (d *DB) ListAutoReplyRules(ctx context.Context, onlyEnabled bool) ([]AutoReplyRule, error) {
+	q := `SELECT id, name, chat_jid, chat_name, match_text, reply_body, dm_only, cooldown_sec, enabled, created_at, updated_at FROM auto_reply_rules`
+	if onlyEnabled {
+		q += ` WHERE enabled = 1`
+	}
+	q += ` ORDER BY created_at ASC`
+	rows, err := d.r.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AutoReplyRule
+	for rows.Next() {
+		var r AutoReplyRule
+		var dmOnly, enabled int
+		if err := rows.Scan(&r.ID, &r.Name, &r.ChatJID, &r.ChatName, &r.MatchText, &r.ReplyBody, &dmOnly, &r.CooldownSec, &enabled, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		r.DMOnly = dmOnly != 0
+		r.Enabled = enabled != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) SetAutoReplyEnabled(ctx context.Context, id string, enabled bool) (bool, error) {
+	res, err := d.w.ExecContext(ctx, `UPDATE auto_reply_rules SET enabled = ?, updated_at = ? WHERE id = ?`, boolInt(enabled), time.Now().Unix(), strings.TrimSpace(id))
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+func (d *DB) DeleteAutoReplyRule(ctx context.Context, id string) (bool, error) {
+	res, err := d.w.ExecContext(ctx, `DELETE FROM auto_reply_rules WHERE id = ?`, strings.TrimSpace(id))
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
