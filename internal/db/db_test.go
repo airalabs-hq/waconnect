@@ -1345,4 +1345,77 @@ func TestExportWhatsAppNativeTxtAndZip(t *testing.T) {
 	if _, err := d.Export(ctx, db.ExportOptions{ChatJIDs: []string{blkLID}, Format: "whatsapp", OutputDir: expDir}); err == nil {
 		t.Fatal("expected blocked LID export to fail")
 	}
+
+	// 6. Media-header Business template preserves BOTH caption and body; "[Sticker]" (capital S) is stripped;
+	//    trailing-dot document filename infers extension; cancelled context never commits archive.
+	tplJID := "919800002222@s.whatsapp.net"
+	_ = d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{{JID: tplJID, Name: "Acme Biz", Phone: "919800002222", LastMessageAt: tsBase + 500}},
+		Messages: []db.Message{
+			{ChatJID: tplJID, ID: "t1", SenderJID: tplJID, Timestamp: tsBase + 480, MsgType: "template", MediaMime: "image/jpeg", MediaCaption: "Flash Sale", Body: "50% off today [Buttons: Stop promotions]"},
+			{ChatJID: tplJID, ID: "t2", SenderJID: tplJID, Timestamp: tsBase + 540, MsgType: "sticker", Body: "[Sticker]"},
+			{ChatJID: tplJID, ID: "t3", SenderJID: tplJID, Timestamp: tsBase + 600, MsgType: "document", MediaFilename: "report.", MediaMime: "application/pdf"},
+		},
+	})
+	tplRes, err := d.Export(ctx, db.ExportOptions{
+		ChatJIDs:  []string{tplJID},
+		Format:    "zip",
+		OutputDir: expDir,
+		MediaResolver: func(_ context.Context, m db.Message) (string, error) {
+			if m.ID == "t3" {
+				return pdfPath, nil
+			}
+			return "", os.ErrNotExist
+		},
+	})
+	if err != nil {
+		t.Fatalf("template/sticker zip export failed: %v", err)
+	}
+	tzr, err := zip.OpenReader(tplRes.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tplChat string
+	var gotReportPDF bool
+	for _, zf := range tzr.File {
+		if zf.Name == "00000001-report.pdf" {
+			gotReportPDF = true
+		}
+		if zf.Name == "_chat.txt" {
+			rc, _ := zf.Open()
+			b, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			tplChat = string(b)
+		}
+	}
+	_ = tzr.Close()
+	if !gotReportPDF {
+		t.Fatalf("expected trailing-dot 'report.' to infer 00000001-report.pdf in zip")
+	}
+	if !strings.Contains(tplChat, "<Media omitted>\nFlash Sale\n50% off today [Buttons: Stop promotions]\n") {
+		t.Fatalf("expected media-header template to preserve BOTH caption and body, got:\n%s", tplChat)
+	}
+	if strings.Contains(tplChat, "[Sticker]") {
+		t.Fatalf("expected capital [Sticker] placeholder stripped, got:\n%s", tplChat)
+	}
+
+	// Cancelled parent context during final MediaResolver call must NOT commit a truncated zip.
+	cCtx, cancel := context.WithCancel(ctx)
+	cancelOut := filepath.Join(expDir, "cancelled.zip")
+	if _, err := d.Export(cCtx, db.ExportOptions{
+		ChatJIDs:   []string{tplJID},
+		Format:     "zip",
+		OutputPath: cancelOut,
+		MediaResolver: func(_ context.Context, m db.Message) (string, error) {
+			if m.ID == "t3" {
+				cancel()
+			}
+			return "", context.Canceled
+		},
+	}); err == nil {
+		t.Fatal("expected cancelled export to return context error")
+	}
+	if _, err := os.Stat(cancelOut); !os.IsNotExist(err) {
+		t.Fatalf("cancelled export must not leave committed file %q", cancelOut)
+	}
 }

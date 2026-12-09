@@ -557,7 +557,7 @@ func cmdExport(args []string) error {
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
 	profile := fs.String("profile", "", "Account profile name")
 	chat := fs.String("chat", "", "Chat name, phone, or JID (omit to export all non-blocked chats)")
-	format := fs.String("format", "md", "Export format: md, json, jsonl, csv, txt, whatsapp (native phone .txt), or zip (_chat.txt + media)")
+	format := fs.String("format", "md", "Export format: md, json, jsonl, csv, txt, whatsapp (native phone .txt), or zip (_chat.txt + cached media)")
 	after := fs.String("after", "", "Start time filter (e.g. 24h, 7d, 30d, today, 2026-11-01)")
 	before := fs.String("before", "", "End time filter")
 	msgType := fs.String("type", "", "Optional message type filter (e.g. text, image, document, voice_note, template, event)")
@@ -633,6 +633,9 @@ func cmdExport(args []string) error {
 		extra = fmt.Sprintf(", %d media attached, %d omitted", res.MediaCount, res.MediaOmitted)
 	}
 	fmt.Printf("Exported %d messages (%d chats, %d bytes%s) as %s -> %s\n", res.MessageCount, res.ChatCount, res.Bytes, extra, res.Format, res.Path)
+	if res.Format == "zip" && res.MediaCount == 0 && res.MediaOmitted > 0 {
+		fmt.Println("Note: CLI zip export bundles already-cached downloads; use MCP wa_chat(export_format=\"zip\") to download uncached media live.")
+	}
 	return nil
 }
 

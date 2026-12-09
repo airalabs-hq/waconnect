@@ -372,6 +372,9 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 	if err := rows.Err(); err != nil {
 		return ExportResult{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return ExportResult{}, err
+	}
 
 	if format == "zip" {
 		if err := chatBW.Flush(); err != nil {
@@ -511,13 +514,14 @@ func isExportMediaMessage(m Message) bool {
 }
 
 func isPlaceholderBody(body, msgType string) bool {
-	if body == "" {
+	low := strings.ToLower(strings.TrimSpace(body))
+	if low == "" {
 		return true
 	}
-	if body == "["+msgType+"]" {
+	if msgType != "" && low == "["+strings.ToLower(msgType)+"]" {
 		return true
 	}
-	switch body {
+	switch low {
 	case "[image]", "[video]", "[audio]", "[voice_note]", "[document]", "[sticker]", "[media]":
 		return true
 	}
@@ -541,10 +545,12 @@ func formatWhatsAppBody(m Message, attachedName string) string {
 		caption := normalizeExportMultiline(m.MediaCaption)
 		if caption != "" {
 			lines = append(lines, caption)
-		} else if body := normalizeExportMultiline(m.Body); body != "" && !isPlaceholderBody(body, m.MsgType) {
+		}
+		body := normalizeExportMultiline(m.Body)
+		if body != "" && !isPlaceholderBody(body, m.MsgType) && body != caption {
 			lines = append(lines, body)
 		}
-		if tr := normalizeExportMultiline(m.Transcript); tr != "" && tr != caption {
+		if tr := normalizeExportMultiline(m.Transcript); tr != "" && tr != caption && tr != body {
 			lines = append(lines, tr)
 		}
 		return strings.Join(lines, "\n")
@@ -596,7 +602,7 @@ func addMediaToZip(zw *zip.Writer, localPath string, m Message, seq int, remaini
 	if err != nil {
 		return "", 0, nil
 	}
-	if !fi.Mode().IsRegular() || fi.Size() <= 0 {
+	if !os.SameFile(lfi, fi) || !fi.Mode().IsRegular() || fi.Size() <= 0 {
 		return "", 0, nil
 	}
 	if fi.Size() > maxZipSingleMediaBytes || fi.Size() > remainingBytes {
@@ -637,7 +643,7 @@ func safeZipAttachmentName(m Message, localPath string) string {
 	}
 	ext := strings.ToLower(filepath.Ext(raw))
 	stem := strings.TrimSuffix(raw, filepath.Ext(raw))
-	if ext == "" || len(ext) > 10 {
+	if ext == "" || ext == "." || len(ext) > 10 {
 		ext = inferMediaExt(m.MediaMime, m.MsgType, localPath)
 	}
 	cleanExt := sanitizeZipToken(strings.TrimPrefix(ext, "."))
