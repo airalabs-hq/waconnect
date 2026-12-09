@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -229,15 +230,18 @@ func (s *Service) runWebhookLoop(ctx context.Context, webhookURL string) {
 				req.Header.Set("X-WAConnect-Signature", sig)
 				resp, err := client.Do(req)
 				if err == nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 					_ = resp.Body.Close()
 					if resp.StatusCode < 500 {
 						break
 					}
 				}
+				retryTimer := time.NewTimer(500 * time.Millisecond)
 				select {
 				case <-ctx.Done():
+					retryTimer.Stop()
 					return
-				case <-time.After(500 * time.Millisecond):
+				case <-retryTimer.C:
 				}
 			}
 		}

@@ -117,11 +117,12 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 	}
 	defer rows.Close()
 
-	tmpPath := outPath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(outPath), ".wac-export-*.tmp")
 	if err != nil {
 		return ExportResult{}, err
 	}
+	tmpPath := f.Name()
+	_ = f.Chmod(0o600)
 	committed := false
 	defer func() {
 		if !committed {

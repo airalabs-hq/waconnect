@@ -64,6 +64,7 @@ type Service struct {
 	maxSendsPerHour int
 	arMu            sync.Mutex
 	autoReplyLast   map[string]time.Time
+	shutdownFn      func()
 }
 
 func New(database *db.DB, ctrl wa.Controller, tokens Tokens, dataDir string) *Service {
@@ -103,6 +104,13 @@ func (s *Service) SetRateLimit(delay time.Duration, maxPerHour int) {
 	}
 }
 
+// SetShutdownFunc registers a graceful shutdown callback triggered by authenticated POST /shutdown.
+func (s *Service) SetShutdownFunc(fn func()) {
+	s.mu.Lock()
+	s.shutdownFn = fn
+	s.mu.Unlock()
+}
+
 func boolPtr(v bool) *bool { return &v }
 
 // Handler returns the hardened Streamable HTTP handler exposing ONLY `/mcp` and `/healthz`.
@@ -131,6 +139,25 @@ func (s *Service) Handler() http.Handler {
 		})
 	})
 	mux.HandleFunc("/events", s.handleEvents)
+	mux.HandleFunc("/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeHTTPErr(w, http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		tok := extractBearer(r)
+		if tok == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(s.tokens.Full)) != 1 {
+			writeHTTPErr(w, http.StatusUnauthorized, "full token required")
+			return
+		}
+		s.mu.Lock()
+		fn := s.shutdownFn
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"shutting_down":true}`))
+		if fn != nil {
+			go fn()
+		}
+	})
 	mux.Handle("/mcp", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok := extractBearer(r)
 		if tok == "" {

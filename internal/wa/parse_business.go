@@ -263,7 +263,11 @@ func formatHydratedButtons(buttons []*waE2E.HydratedTemplateButton) string {
 }
 
 func extractInteractiveContent(im *waE2E.InteractiveMessage) (msgType, body, caption, mime, filename, replyTo string, media mediaMeta, ok bool) {
-	if im == nil {
+	return extractInteractiveContentDepth(im, 0)
+}
+
+func extractInteractiveContentDepth(im *waE2E.InteractiveMessage, depth int) (msgType, body, caption, mime, filename, replyTo string, media mediaMeta, ok bool) {
+	if im == nil || depth > 4 {
 		return "", "", "", "", "", "", mediaMeta{}, false
 	}
 	replyTo = im.GetContextInfo().GetStanzaID()
@@ -320,7 +324,7 @@ func extractInteractiveContent(im *waE2E.InteractiveMessage) (msgType, body, cap
 				cards = append(cards, fmt.Sprintf("(+%d more cards)", len(car.GetCards())-6))
 				break
 			}
-			_, cb, _, cmime, cfn, _, cmedia, cok := extractInteractiveContent(card)
+			_, cb, _, cmime, cfn, _, cmedia, cok := extractInteractiveContentDepth(card, depth+1)
 			if cok && cb != "" {
 				cards = append(cards, fmt.Sprintf("Card %d: %s", i+1, cb))
 			}

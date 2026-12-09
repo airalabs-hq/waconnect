@@ -65,6 +65,7 @@ type Chat struct {
 	IsBusiness        bool   `json:"is_business,omitempty"`
 	UnreadCount       int    `json:"unread_count"`
 	Archived          bool   `json:"archived"`
+	ArchivedSet       bool   `json:"-"`
 	Pinned            bool   `json:"pinned,omitempty"`
 	MutedUntil        int64  `json:"muted_until,omitempty"`
 	Blocked           bool   `json:"blocked"`
@@ -195,12 +196,13 @@ type ScheduledMessage struct {
 }
 
 type Batch struct {
-	LIDs      [][2]string
-	Contacts  []Contact
-	Chats     []Chat
-	Messages  []Message
-	Polls     []Poll
-	PollVotes []PollVote
+	LIDs            [][2]string
+	Contacts        []Contact
+	Chats           []Chat
+	Messages        []Message
+	Polls           []Poll
+	PollVotes       []PollVote
+	IncrementUnread bool
 }
 
 type ListFilter struct {
@@ -794,6 +796,10 @@ func (d *DB) loadCaches(ctx context.Context) error {
 			}
 		}
 	}
+	if err := cRows.Err(); err != nil {
+		_ = cRows.Close()
+		return err
+	}
 	_ = cRows.Close()
 
 	ctRows, err := d.r.QueryContext(ctx, `SELECT jid, phone, lid, full_name, push_name, business_name FROM contacts`)
@@ -806,6 +812,10 @@ func (d *DB) loadCaches(ctx context.Context) error {
 			d.contactsByJID[ct.JID] = ct
 		}
 	}
+	if err := ctRows.Err(); err != nil {
+		_ = ctRows.Close()
+		return err
+	}
 	_ = ctRows.Close()
 
 	lRows, err := d.r.QueryContext(ctx, `SELECT lid, phone_jid FROM lid_map`)
@@ -817,6 +827,10 @@ func (d *DB) loadCaches(ctx context.Context) error {
 		if err := lRows.Scan(&lid, &pn); err == nil && lid != "" && pn != "" {
 			d.lids[lid] = pn
 		}
+	}
+	if err := lRows.Err(); err != nil {
+		_ = lRows.Close()
+		return err
 	}
 	if err := lRows.Close(); err != nil {
 		return err
@@ -1483,7 +1497,7 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 				is_group = CASE WHEN excluded.is_group != 0 THEN excluded.is_group ELSE chats.is_group END,
 				is_business = CASE WHEN excluded.is_business != 0 THEN 1 ELSE chats.is_business END,
 				unread_count = CASE WHEN excluded.unread_count >= 0 THEN excluded.unread_count ELSE chats.unread_count END,
-				archived = excluded.archived,
+				archived = CASE WHEN excluded.archived >= 0 THEN excluded.archived ELSE chats.archived END,
 				pinned = CASE WHEN excluded.pinned != 0 THEN 1 ELSE chats.pinned END,
 				muted_until = CASE WHEN excluded.muted_until != 0 THEN excluded.muted_until ELSE chats.muted_until END,
 				last_message_at = CASE WHEN excluded.last_message_at > chats.last_message_at THEN excluded.last_message_at ELSE chats.last_message_at END,
@@ -1498,16 +1512,26 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 			if strings.TrimSpace(c.JID) == "" {
 				continue
 			}
-			if _, err := stmt.ExecContext(ctx, c.JID, c.Name, c.Phone, c.LID, boolInt(c.IsGroup), boolInt(c.IsBusiness), c.UnreadCount, boolInt(c.Archived), boolInt(c.Pinned), c.MutedUntil, c.LastMessageAt, c.LastMessageText, boolInt(c.LastMessageFromMe), now); err != nil {
+			archVal := -1
+			if c.Archived {
+				archVal = 1
+			} else if c.ArchivedSet {
+				archVal = 0
+			}
+			if _, err := stmt.ExecContext(ctx, c.JID, c.Name, c.Phone, c.LID, boolInt(c.IsGroup), boolInt(c.IsBusiness), c.UnreadCount, archVal, boolInt(c.Pinned), c.MutedUntil, c.LastMessageAt, c.LastMessageText, boolInt(c.LastMessageFromMe), now); err != nil {
 				_ = stmt.Close()
 				return err
 			}
 		}
 		_ = stmt.Close()
+		// Normalize any newly inserted row that got archVal == -1 to 0 (not archived).
+		_, _ = tx.ExecContext(ctx, `UPDATE chats SET archived = 0 WHERE archived < 0`)
 	}
 
 	latestByChat := make(map[string]Message, 32)
 	bizChats := make(map[string]bool)
+	unreadDeltaByChat := make(map[string]int)
+	unreadResetByChat := make(map[string]bool)
 	if len(b.Messages) > 0 {
 		mStmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO messages(chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, media_direct_path, media_key, media_enc_sha256, media_sha256, media_file_length, transcript, reply_to_id, starred, receipt_status)
@@ -1529,11 +1553,12 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 			return err
 		}
 		cStmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO chats(jid, name, phone, is_group, is_business, last_message_at, last_message_preview, last_message_from_me, updated_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO chats(jid, name, phone, is_group, is_business, unread_count, last_message_at, last_message_preview, last_message_from_me, updated_at)
+			VALUES(?, ?, ?, ?, ?, CASE WHEN ? > 0 THEN ? ELSE 0 END, ?, ?, ?, ?)
 			ON CONFLICT(jid) DO UPDATE SET
 				name = CASE WHEN chats.name = '' AND excluded.name != '' THEN excluded.name ELSE chats.name END,
 				is_business = CASE WHEN excluded.is_business != 0 THEN 1 ELSE chats.is_business END,
+				unread_count = CASE WHEN ? < 0 THEN 0 WHEN ? > 0 THEN chats.unread_count + ? ELSE chats.unread_count END,
 				last_message_at = CASE WHEN excluded.last_message_at > chats.last_message_at THEN excluded.last_message_at ELSE chats.last_message_at END,
 				last_message_preview = CASE WHEN excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_preview ELSE chats.last_message_preview END,
 				last_message_from_me = CASE WHEN excluded.last_message_at >= chats.last_message_at THEN excluded.last_message_from_me ELSE chats.last_message_from_me END,
@@ -1562,6 +1587,14 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 			if m.MsgType == "template" && !m.FromMe && !strings.HasSuffix(m.ChatJID, "@g.us") {
 				bizChats[m.ChatJID] = true
 			}
+			if b.IncrementUnread {
+				if m.FromMe {
+					unreadResetByChat[m.ChatJID] = true
+					delete(unreadDeltaByChat, m.ChatJID)
+				} else if !unreadResetByChat[m.ChatJID] {
+					unreadDeltaByChat[m.ChatJID]++
+				}
+			}
 			if cur, ok := latestByChat[m.ChatJID]; !ok || m.Timestamp >= cur.Timestamp {
 				latestByChat[m.ChatJID] = m
 			}
@@ -1573,7 +1606,11 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 			if chatName == "" && !isGroup && !m.FromMe && m.SenderName != "" && !strings.Contains(m.SenderName, "@") {
 				chatName = m.SenderName
 			}
-			if _, err := cStmt.ExecContext(ctx, chatJID, chatName, phone, boolInt(isGroup), boolInt(bizChats[chatJID]), m.Timestamp, messagePreview(m), boolInt(m.FromMe), now); err != nil {
+			delta := unreadDeltaByChat[chatJID]
+			if unreadResetByChat[chatJID] {
+				delta = -1
+			}
+			if _, err := cStmt.ExecContext(ctx, chatJID, chatName, phone, boolInt(isGroup), boolInt(bizChats[chatJID]), delta, delta, m.Timestamp, messagePreview(m), boolInt(m.FromMe), now, delta, delta, delta); err != nil {
 				_ = mStmt.Close()
 				_ = cStmt.Close()
 				return err
@@ -1736,15 +1773,21 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 		if c.UnreadCount >= 0 {
 			cur.UnreadCount = c.UnreadCount
 		}
-		cur.Archived = c.Archived
+		if c.Archived {
+			cur.Archived = true
+		} else if c.ArchivedSet {
+			cur.Archived = false
+		}
 		if c.Pinned {
 			cur.Pinned = true
 		}
 		if c.MutedUntil != 0 {
 			cur.MutedUntil = c.MutedUntil
 		}
-		if c.LastMessageAt > cur.LastMessageAt {
-			cur.LastMessageAt = c.LastMessageAt
+		if c.LastMessageAt >= cur.LastMessageAt {
+			if c.LastMessageAt > cur.LastMessageAt {
+				cur.LastMessageAt = c.LastMessageAt
+			}
 			if c.LastMessageText != "" {
 				cur.LastMessageText = c.LastMessageText
 			}
@@ -1759,6 +1802,11 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 		cur.IsGroup = strings.HasSuffix(chatJID, "@g.us")
 		if bizChats[chatJID] {
 			cur.IsBusiness = true
+		}
+		if unreadResetByChat[chatJID] {
+			cur.UnreadCount = 0
+		} else if delta := unreadDeltaByChat[chatJID]; delta > 0 {
+			cur.UnreadCount += delta
 		}
 		if cur.Phone == "" {
 			cur.Phone = phoneFromJID(chatJID)
@@ -3006,10 +3054,13 @@ func (d *DB) ListStatuses(ctx context.Context, senderJID string, afterTS int64, 
 			break
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
 	return out, nil
 }
 
-// ParseFutureTime parses relative ("30m", "2h", "1d", "in 15m"), short clock ("18:30", "tomorrow 09:00"),
+// ParseFutureTime parses relative ("30m", "2h", "1d", "1w", "in 15m"), short clock ("18:30", "tomorrow 09:00"),
 // local datetime ("2026-12-05 18:30"), RFC3339, or unix seconds into a future Unix timestamp.
 func ParseFutureTime(spec string, now time.Time) (int64, error) {
 	s := strings.TrimSpace(spec)
@@ -3020,6 +3071,11 @@ func ParseFutureTime(spec string, now time.Time) (int64, error) {
 	low = strings.TrimPrefix(low, "in ")
 	low = strings.TrimSpace(low)
 
+	if strings.HasSuffix(low, "w") {
+		if n, err := strconv.Atoi(strings.TrimSuffix(low, "w")); err == nil && n > 0 {
+			return now.Add(time.Duration(n) * 7 * 24 * time.Hour).Unix(), nil
+		}
+	}
 	if strings.HasSuffix(low, "d") {
 		if n, err := strconv.Atoi(strings.TrimSuffix(low, "d")); err == nil && n > 0 {
 			return now.Add(time.Duration(n) * 24 * time.Hour).Unix(), nil
@@ -3115,6 +3171,9 @@ func (d *DB) ListScheduledMessages(ctx context.Context, status string, limit int
 			out = append(out, sm)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
 	return out, nil
 }
 
@@ -3136,6 +3195,9 @@ func (d *DB) DueScheduledMessages(ctx context.Context, nowTS int64) ([]Scheduled
 			&sm.SendAt, &sm.Status, &sm.SentMsgID, &sm.ErrorText, &sm.CreatedAt, &sm.UpdatedAt) == nil {
 			out = append(out, sm)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return out, err
 	}
 	return out, nil
 }

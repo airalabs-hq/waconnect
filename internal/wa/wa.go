@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -162,6 +163,7 @@ type Manager struct {
 	sessionDB   *sql.DB
 	client      *whatsmeow.Client
 	state       string
+	pushName    string
 	qrCode      string
 	qrPNG       []byte
 	qrASCII     string
@@ -225,10 +227,14 @@ func (m *Manager) connectAsync(cli *whatsmeow.Client, startQR bool) {
 		return
 	}
 	if startQR {
-		if err := m.startQRLocked(); err != nil {
-			m.state, m.lastError, m.updatedAt = "error", err.Error(), time.Now().Unix()
-		}
 		m.mu.Unlock()
+		if err := m.startQR(cli); err != nil {
+			m.mu.Lock()
+			if !m.closed && m.client == cli {
+				m.state, m.lastError, m.updatedAt = "error", err.Error(), time.Now().Unix()
+			}
+			m.mu.Unlock()
+		}
 		return
 	}
 	m.mu.Unlock()
@@ -271,28 +277,40 @@ func (m *Manager) openClientLocked(ctx context.Context) error {
 	cli := whatsmeow.NewClient(dev, waLog.Noop)
 	cli.AddEventHandler(m.handleEvent)
 	m.sessionDB, m.client = sDB, cli
+	if dev != nil {
+		m.pushName = dev.PushName
+	}
 	return nil
 }
 
-func (m *Manager) startQRLocked() error {
-	if m.pairCancel != nil {
-		m.pairCancel()
-		m.pairCancel = nil
-	}
-	if m.client == nil {
+// startQR detaches any prior pairing channel, subscribes a fresh QR channel, and dials
+// WhatsApp WITHOUT holding m.mu across blocking network I/O.
+func (m *Manager) startQR(cli *whatsmeow.Client) error {
+	if cli == nil {
 		return fmt.Errorf("whatsapp client not initialized")
 	}
-	if m.client.IsConnected() {
-		m.client.Disconnect()
+	if cli.IsConnected() {
+		cli.Disconnect()
 	}
 	pCtx, cancel := context.WithCancel(context.Background())
+	m.mu.Lock()
+	if m.closed || m.client != cli {
+		m.mu.Unlock()
+		cancel()
+		return fmt.Errorf("whatsapp client changed")
+	}
+	if m.pairCancel != nil {
+		m.pairCancel()
+	}
 	m.pairCancel = cancel
-	qrChan, err := m.client.GetQRChannel(pCtx)
+	m.mu.Unlock()
+
+	qrChan, err := cli.GetQRChannel(pCtx)
 	if err != nil {
 		cancel()
 		return fmt.Errorf("get QR channel: %w", err)
 	}
-	if err := m.client.Connect(); err != nil {
+	if err := cli.Connect(); err != nil {
 		cancel()
 		return fmt.Errorf("connect for pairing: %w", err)
 	}
@@ -325,20 +343,36 @@ func (m *Manager) startQRLocked() error {
 
 func (m *Manager) RestartPairing(ctx context.Context) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.client != nil && m.client.Store.ID != nil {
-		return fmt.Errorf("already paired as %s", m.client.Store.ID.User)
+		uid := m.client.Store.ID.User
+		m.mu.Unlock()
+		return fmt.Errorf("already paired as %s", uid)
 	}
 	if m.state == "pairing" && m.pairCancel != nil {
+		m.mu.Unlock()
 		return nil
 	}
 	if m.client == nil {
 		if err := m.openClientLocked(ctx); err != nil {
+			m.mu.Unlock()
 			return err
 		}
 	}
 	m.pairingCode, m.lastError = "", ""
-	return m.startQRLocked()
+	cli := m.client
+	m.mu.Unlock()
+	return m.startQR(cli)
+}
+
+func pairClientDisplayName() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "Chrome (macOS)"
+	case "windows":
+		return "Chrome (Windows)"
+	default:
+		return "Chrome (Linux)"
+	}
 }
 
 func (m *Manager) PairWithPhone(ctx context.Context, phone string) (string, error) {
@@ -358,30 +392,37 @@ func (m *Manager) PairWithPhone(ctx context.Context, phone string) (string, erro
 		m.mu.Unlock()
 		return "", fmt.Errorf("already paired as %s", jid)
 	}
-	if !m.client.IsConnected() {
-		if err := m.startQRLocked(); err != nil {
-			m.mu.Unlock()
-			return "", err
-		}
-	}
 	cli := m.client
 	m.mu.Unlock()
 
-	// Wait for WebSocket readiness (50ms polling up to 2s) instead of a blind sleep.
-	readyDeadline := time.Now().Add(2 * time.Second)
-	for !cli.IsConnected() && time.Now().Before(readyDeadline) {
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(50 * time.Millisecond):
+	if !cli.IsConnected() {
+		if err := m.startQR(cli); err != nil {
+			return "", err
 		}
 	}
+
+	// Wait for WebSocket readiness (50ms polling up to 2s) using a single Ticker.
+	readyDeadline := time.Now().Add(2 * time.Second)
+	if !cli.IsConnected() {
+		tick := time.NewTicker(50 * time.Millisecond)
+		for !cli.IsConnected() && time.Now().Before(readyDeadline) {
+			select {
+			case <-ctx.Done():
+				tick.Stop()
+				return "", ctx.Err()
+			case <-tick.C:
+			}
+		}
+		tick.Stop()
+	}
+	settle := time.NewTimer(150 * time.Millisecond)
 	select {
 	case <-ctx.Done():
+		settle.Stop()
 		return "", ctx.Err()
-	case <-time.After(150 * time.Millisecond):
+	case <-settle.C:
 	}
-	code, err := cli.PairPhone(ctx, digits, true, whatsmeow.PairClientChrome, "Chrome (macOS)")
+	code, err := cli.PairPhone(ctx, digits, true, whatsmeow.PairClientChrome, pairClientDisplayName())
 	if err != nil {
 		m.mu.Lock()
 		m.lastError, m.updatedAt = err.Error(), time.Now().Unix()
@@ -396,27 +437,36 @@ func (m *Manager) PairWithPhone(ctx context.Context, phone string) (string, erro
 
 func (m *Manager) ResetSession(ctx context.Context, restartQR bool) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.pairCancel != nil {
 		m.pairCancel()
 		m.pairCancel = nil
 	}
-	if m.client != nil {
-		if m.client.IsConnected() && m.client.Store.ID != nil {
-			_ = m.client.Logout(ctx)
+	oldCli := m.client
+	oldDB := m.sessionDB
+	m.client = nil
+	m.sessionDB = nil
+	m.qrCode, m.qrPNG, m.qrASCII, m.pairingCode, m.lastError, m.pushName = "", nil, "", "", "", ""
+	m.state, m.updatedAt = "disconnected", time.Now().Unix()
+	m.mu.Unlock()
+
+	// Perform blocking Logout/Disconnect/Close OUTSIDE m.mu so readers never stall.
+	if oldCli != nil {
+		if oldCli.IsConnected() && oldCli.Store != nil && oldCli.Store.ID != nil {
+			lCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = oldCli.Logout(lCtx)
+			cancel()
 		}
-		m.client.Disconnect()
-		m.client = nil
+		oldCli.Disconnect()
 	}
-	if m.sessionDB != nil {
-		_ = m.sessionDB.Close()
-		m.sessionDB = nil
+	if oldDB != nil {
+		_ = oldDB.Close()
 	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, s := range []string{"", "-wal", "-shm"} {
 		_ = os.Remove(m.sessionDBPath + s)
 	}
-	m.qrCode, m.qrPNG, m.qrASCII, m.pairingCode, m.lastError = "", nil, "", "", ""
-	m.state, m.updatedAt = "disconnected", time.Now().Unix()
 	return m.initLocked(ctx, restartQR)
 }
 
@@ -437,7 +487,7 @@ func (m *Manager) Status() StatusSnapshot {
 			snap.Paired = true
 			snap.JID = m.client.Store.ID.ToNonAD().String()
 			snap.Phone = m.client.Store.ID.User
-			snap.PushName = m.client.Store.PushName
+			snap.PushName = firstNonEmpty(m.pushName, m.client.Store.PushName)
 			if snap.Connected {
 				snap.State, snap.QRCode, snap.QRPNG, snap.QRASCII = "connected", "", nil, ""
 			}
@@ -448,6 +498,8 @@ func (m *Manager) Status() StatusSnapshot {
 
 func (m *Manager) WaitForQR(ctx context.Context, timeout time.Duration) StatusSnapshot {
 	deadline := time.Now().Add(timeout)
+	tick := time.NewTicker(150 * time.Millisecond)
+	defer tick.Stop()
 	for {
 		snap := m.Status()
 		if snap.Paired || len(snap.QRPNG) > 0 || snap.QRASCII != "" || snap.LastError != "" || time.Now().After(deadline) {
@@ -456,7 +508,7 @@ func (m *Manager) WaitForQR(ctx context.Context, timeout time.Duration) StatusSn
 		select {
 		case <-ctx.Done():
 			return snap
-		case <-time.After(150 * time.Millisecond):
+		case <-tick.C:
 		}
 	}
 }
@@ -691,7 +743,7 @@ func (m *Manager) handleEvent(rawEvt any) {
 			return
 		}
 		if msg, contact := m.parseEventMsg(ctx, evt); msg != nil {
-			var b db.Batch
+			b := db.Batch{IncrementUnread: true}
 			if contact != nil {
 				b.Contacts = append(b.Contacts, *contact)
 			}
@@ -700,9 +752,6 @@ func (m *Manager) handleEvent(rawEvt any) {
 				b.Polls = append(b.Polls, *poll)
 			}
 			_ = m.db.UpsertBatch(ctx, b)
-			if msg.FromMe {
-				_ = m.db.SetChatUnread(ctx, msg.ChatJID, 0)
-			}
 			m.EmitEvent(LiveEvent{
 				Type:       "message",
 				ChatJID:    msg.ChatJID,

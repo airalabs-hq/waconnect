@@ -851,10 +851,21 @@ func (m *Manager) DownloadMedia(ctx context.Context, msg db.Message, destDir str
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		return "", nil, err
 	}
-	tmpPath := outPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+	tf, err := os.CreateTemp(filepath.Dir(outPath), ".wac-dl-*.tmp")
+	if err != nil {
 		return "", nil, err
 	}
+	tmpPath := tf.Name()
+	if _, err := tf.Write(data); err != nil {
+		_ = tf.Close()
+		_ = os.Remove(tmpPath)
+		return "", nil, err
+	}
+	if err := tf.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", nil, err
+	}
+	_ = os.Chmod(tmpPath, 0o600)
 	if err := os.Rename(tmpPath, outPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return "", nil, err
@@ -937,9 +948,12 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		if err := cli.SendAppState(ctx, appstate.BuildSettingPushName(pushName)); err != nil {
 			return "", fmt.Errorf("set_push_name failed: %w", err)
 		}
+		m.mu.Lock()
+		m.pushName = pushName
 		if cli.Store != nil {
 			cli.Store.PushName = pushName
 		}
+		m.mu.Unlock()
 		return fmt.Sprintf("Updated your WhatsApp display name to %q", pushName), nil
 
 	case "default_disappearing":

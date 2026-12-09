@@ -318,3 +318,44 @@ func TestMultiProfileDaemonOwnershipAndPreferredPorts(t *testing.T) {
 		t.Fatalf("expected explicit addr collision error for work on default's port, got err=%v", err)
 	}
 }
+
+func TestMultiProfileMarkerNonCollisionGooseAndCodex(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	_ = os.MkdirAll(filepath.Join(home, ".codex"), 0o755)
+	_ = os.MkdirAll(filepath.Join(home, ".config", "goose"), 0o755)
+
+	// Configure "work" profile FIRST, then "default" profile SECOND.
+	// Previously `# BEGIN waconnect` prefix-matched `# BEGIN waconnect-work` and corrupted work!
+	if r := setup.ConfigureTargetForProfile("codex", home, "/usr/local/bin/waconnect", "http://127.0.0.1:18750/mcp", "tok_work", "work", false); r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	if r := setup.ConfigureTargetForProfile("codex", home, "/usr/local/bin/waconnect", "http://127.0.0.1:18742/mcp", "tok_def", "", false); r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	codexRaw, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := string(codexRaw)
+	if !strings.Contains(cs, "# BEGIN waconnect-work\n") || !strings.Contains(cs, "# BEGIN waconnect\n") ||
+		!strings.Contains(cs, "tok_work") || !strings.Contains(cs, "tok_def") {
+		t.Fatalf("Codex multi-profile config corrupted:\n%s", cs)
+	}
+
+	if r := setup.ConfigureTargetForProfile("goose", home, "/usr/local/bin/waconnect", "http://127.0.0.1:18750/mcp", "tok_work", "work", false); r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	if r := setup.ConfigureTargetForProfile("goose", home, "/usr/local/bin/waconnect", "http://127.0.0.1:18742/mcp", "tok_def", "", false); r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	gooseRaw, err := os.ReadFile(filepath.Join(home, ".config", "goose", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gs := string(gooseRaw)
+	if !strings.Contains(gs, "  # BEGIN waconnect-work\n") || !strings.Contains(gs, "  # BEGIN waconnect\n") ||
+		!strings.Contains(gs, "tok_work") || !strings.Contains(gs, "tok_def") {
+		t.Fatalf("Goose multi-profile config corrupted:\n%s", gs)
+	}
+}

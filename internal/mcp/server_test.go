@@ -1388,6 +1388,33 @@ func TestV20SecurityFirewallHardeningAndAtomicRateLimit(t *testing.T) {
 	if err != nil || p2 == nil || !p2.IsError || !strings.Contains(extractText(p2), "rate limited") {
 		t.Fatalf("expected second immediate channel_post to be rate limited, got err=%v body=%s", err, extractText(p2))
 	}
+
+	// 5. Authenticated POST /shutdown requires Full token (rejects ReadOnly and GET)
+	d2, _ := db.Open(":memory:")
+	t.Cleanup(func() { _ = d2.Close() })
+	svc := mcp.New(d2, &mockWA{paired: true}, tokens, t.TempDir())
+	shutCh := make(chan struct{}, 1)
+	svc.SetShutdownFunc(func() { shutCh <- struct{}{} })
+	ts2 := httptest.NewServer(svc.Handler())
+	t.Cleanup(ts2.Close)
+
+	reqRO, _ := http.NewRequest(http.MethodPost, ts2.URL+"/shutdown", nil)
+	reqRO.Header.Set("Authorization", "Bearer "+tokens.ReadOnly)
+	if resp, err := http.DefaultClient.Do(reqRO); err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /shutdown with ReadOnly token, got err=%v resp=%v", err, resp)
+	}
+	reqFull, _ := http.NewRequest(http.MethodPost, ts2.URL+"/shutdown", nil)
+	reqFull.Header.Set("Authorization", "Bearer "+tokens.Full)
+	resp, err := http.DefaultClient.Do(reqFull)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /shutdown with Full token, got err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+	select {
+	case <-shutCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected shutdownFn to be invoked")
+	}
 }
 
 func extractText(res *sdkmcp.CallToolResult) string {

@@ -801,3 +801,54 @@ func TestFirewallCanonicalizationAndCanceledSyncSafety(t *testing.T) {
 		t.Fatal("SyncExternalFirewall with canceled request context failed to preserve blocked chat")
 	}
 }
+
+func TestArchivedPreservationAndLiveUnreadIncrement(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	grp := "120363999001@g.us"
+	now := time.Now().Unix()
+	// Archive the group.
+	if err := d.UpsertChats(ctx, []db.Chat{{JID: grp, Name: "Archived Squad", IsGroup: true, Archived: true, UnreadCount: 0}}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate syncGroups on reconnect (zero-value Archived=false, ArchivedSet=false) -> MUST preserve Archived=true!
+	if err := d.UpsertChats(ctx, []db.Chat{{JID: grp, Name: "Archived Squad", IsGroup: true, UnreadCount: -1}}); err != nil {
+		t.Fatal(err)
+	}
+	if ch, _ := d.GetChat(ctx, grp); ch == nil || !ch.Archived {
+		t.Fatalf("expected Archived=true preserved across syncGroups, got %+v", ch)
+	}
+	// Explicitly unarchiving with ArchivedSet=true clears Archived.
+	if err := d.UpsertChats(ctx, []db.Chat{{JID: grp, Archived: false, ArchivedSet: true, UnreadCount: -1}}); err != nil {
+		t.Fatal(err)
+	}
+	if ch, _ := d.GetChat(ctx, grp); ch == nil || ch.Archived {
+		t.Fatalf("expected Archived=false when ArchivedSet=true, got %+v", ch)
+	}
+
+	// Live incoming messages increment unread_count; outgoing resets to 0.
+	dm := "919800001122@s.whatsapp.net"
+	_ = d.UpsertBatch(ctx, db.Batch{
+		IncrementUnread: true,
+		Messages:        []db.Message{{ChatJID: dm, ID: "in1", SenderJID: dm, SenderName: "Sam", Timestamp: now - 10, MsgType: "text", Body: "Hey"}},
+	})
+	_ = d.UpsertBatch(ctx, db.Batch{
+		IncrementUnread: true,
+		Messages:        []db.Message{{ChatJID: dm, ID: "in2", SenderJID: dm, SenderName: "Sam", Timestamp: now - 5, MsgType: "text", Body: "You there?"}},
+	})
+	if ch, _ := d.GetChat(ctx, dm); ch == nil || ch.UnreadCount != 2 {
+		t.Fatalf("expected UnreadCount=2 after 2 live incoming messages, got %+v", ch)
+	}
+	_ = d.UpsertBatch(ctx, db.Batch{
+		IncrementUnread: true,
+		Messages:        []db.Message{{ChatJID: dm, ID: "out1", SenderJID: "me", FromMe: true, Timestamp: now, MsgType: "text", Body: "Yep!"}},
+	})
+	if ch, _ := d.GetChat(ctx, dm); ch == nil || ch.UnreadCount != 0 {
+		t.Fatalf("expected UnreadCount=0 after outgoing reply, got %+v", ch)
+	}
+}

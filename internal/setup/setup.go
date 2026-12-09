@@ -300,11 +300,24 @@ func WriteDaemonMeta(dataDir string, m DaemonMeta) error {
 	return atomicWriteFile(filepath.Join(dataDir, "daemon.json"), append(b, '\n'), 0o600)
 }
 
+var healthHTTPClient = &http.Client{Timeout: 2 * time.Second}
+
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	tmp := fmt.Sprintf("%s.wac.%d.tmp", path, os.Getpid())
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), ".wac-*.tmp")
+	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = os.Chmod(tmp, perm)
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
@@ -338,7 +351,7 @@ func CheckHealth(ctx context.Context, baseURL string) (*Health, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	resp, err := healthHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -354,6 +367,25 @@ func CheckHealth(ctx context.Context, baseURL string) (*Health, error) {
 		return nil, fmt.Errorf("non-waconnect service at %s", baseURL)
 	}
 	return &h, nil
+}
+
+// RequestShutdown asks a running local daemon to exit cleanly via authenticated POST /shutdown
+// (works identically across macOS, Linux, and Windows without relying on POSIX SIGTERM).
+func RequestShutdown(ctx context.Context, baseURL, fullToken string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/shutdown", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(fullToken))
+	resp, err := healthHTTPClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("shutdown HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func PickAvailableLoopbackAddr(addr string) (string, error) {
@@ -409,16 +441,29 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 			if h.Version == "" || h.Version == mcp.Version {
 				return h, false, nil
 			}
-			if hasMeta && meta.PID > 0 {
+			stopped := false
+			if toks, tErr := LoadOrCreateTokens(cfg.DataDir); tErr == nil && toks.Full != "" {
+				if RequestShutdown(ctx, cfg.BaseURL(), toks.Full) == nil {
+					stopped = true
+				}
+			}
+			if !stopped && hasMeta && meta.PID > 0 {
 				if proc, pErr := os.FindProcess(meta.PID); pErr == nil {
-					_ = proc.Signal(syscall.SIGTERM)
-					stopDeadline := time.Now().Add(2500 * time.Millisecond)
-					for time.Now().Before(stopDeadline) {
-						if nh, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil || !HealthMatchesDataDir(nh, cfg.DataDir, true) {
-							break
-						}
-						time.Sleep(40 * time.Millisecond)
+					if runtime.GOOS == "windows" {
+						_ = proc.Kill()
+					} else {
+						_ = proc.Signal(syscall.SIGTERM)
 					}
+					stopped = true
+				}
+			}
+			if stopped {
+				stopDeadline := time.Now().Add(2500 * time.Millisecond)
+				for time.Now().Before(stopDeadline) {
+					if nh, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil || !HealthMatchesDataDir(nh, cfg.DataDir, true) {
+						break
+					}
+					time.Sleep(40 * time.Millisecond)
 				}
 			}
 		} else if cfg.ExplicitAddr {
@@ -979,14 +1024,8 @@ func upsertGooseYAML(path, serverName, profile, exePath, token string) error {
 	if raw, err := os.ReadFile(path); err == nil {
 		existing = string(raw)
 	}
-	if start := strings.Index(existing, beginMarker); start != -1 {
-		if end := strings.Index(existing[start:], endMarker); end != -1 {
-			endIdx := start + end + len(endMarker)
-			if endIdx < len(existing) && existing[endIdx] == '\n' {
-				endIdx++
-			}
-			return atomicWriteFile(path, []byte(existing[:start]+block+existing[endIdx:]), 0o600)
-		}
+	if start, endIdx, ok := findMarkerBlock(existing, beginMarker, endMarker); ok {
+		return atomicWriteFile(path, []byte(existing[:start]+block+existing[endIdx:]), 0o600)
 	}
 	if idx := findYAMLTopKey(existing, "extensions:"); idx != -1 {
 		lineEnd := strings.IndexByte(existing[idx:], '\n')
@@ -1036,11 +1075,46 @@ func upsertJSON(path, rootKey, name string, entry map[string]any) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".waconnect.tmp"
-	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
-		return err
+	return atomicWriteFile(path, append(out, '\n'), 0o600)
+}
+
+func findMarkerBlock(doc, beginMarker, endMarker string) (int, int, bool) {
+	start := findExactLine(doc, beginMarker)
+	if start == -1 {
+		return 0, 0, false
 	}
-	return os.Rename(tmp, path)
+	afterBegin := start + len(beginMarker)
+	relEnd := findExactLine(doc[afterBegin:], endMarker)
+	if relEnd == -1 {
+		return 0, 0, false
+	}
+	endIdx := afterBegin + relEnd + len(endMarker)
+	if endIdx < len(doc) && doc[endIdx] == '\r' {
+		endIdx++
+	}
+	if endIdx < len(doc) && doc[endIdx] == '\n' {
+		endIdx++
+	}
+	return start, endIdx, true
+}
+
+func findExactLine(doc, line string) int {
+	pos := 0
+	for pos < len(doc) {
+		idx := strings.Index(doc[pos:], line)
+		if idx == -1 {
+			return -1
+		}
+		abs := pos + idx
+		atLineStart := abs == 0 || doc[abs-1] == '\n'
+		after := abs + len(line)
+		atLineEnd := after == len(doc) || doc[after] == '\n' || doc[after] == '\r'
+		if atLineStart && atLineEnd {
+			return abs
+		}
+		pos = abs + 1
+	}
+	return -1
 }
 
 func upsertCodexTOML(path, serverName, profile, exePath, token string) error {
@@ -1065,14 +1139,8 @@ func upsertCodexTOML(path, serverName, profile, exePath, token string) error {
 	if raw, err := os.ReadFile(path); err == nil {
 		existing = string(raw)
 	}
-	if start := strings.Index(existing, beginMarker); start != -1 {
-		if end := strings.Index(existing[start:], endMarker); end != -1 {
-			endIdx := start + end + len(endMarker)
-			if endIdx < len(existing) && existing[endIdx] == '\n' {
-				endIdx++
-			}
-			return atomicWriteFile(path, []byte(existing[:start]+block+existing[endIdx:]), 0o600)
-		}
+	if start, endIdx, ok := findMarkerBlock(existing, beginMarker, endMarker); ok {
+		return atomicWriteFile(path, []byte(existing[:start]+block+existing[endIdx:]), 0o600)
 	}
 	if existing != "" && !strings.HasSuffix(existing, "\n") {
 		existing += "\n"

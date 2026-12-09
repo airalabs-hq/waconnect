@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -161,6 +162,7 @@ func cmdServe(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	svc.SetShutdownFunc(stop)
 	whURL := strings.TrimSpace(*webhook)
 	if whURL == "" {
 		whURL = strings.TrimSpace(os.Getenv("WACONNECT_WEBHOOK_URL"))
@@ -502,21 +504,41 @@ func cmdStop(args []string) error {
 			return nil
 		}
 	}
-	proc, err := os.FindProcess(m.PID)
-	if err != nil {
-		return err
-	}
-	if err := proc.Signal(syscall.SIGTERM); err != nil {
-		if errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH) {
-			setup.RemoveDaemonMetaIfSelf(cfg.DataDir, m.PID)
-			fmt.Printf("Cleaned up stale daemon metadata (pid %d was not running)\n", m.PID)
-			return nil
+	stopped := false
+	if strings.TrimSpace(m.BindAddr) != "" {
+		if toks, tErr := setup.LoadOrCreateTokens(cfg.DataDir); tErr == nil && toks.Full != "" {
+			if setup.RequestShutdown(context.Background(), "http://"+strings.TrimSpace(m.BindAddr), toks.Full) == nil {
+				stopped = true
+			}
 		}
-		return fmt.Errorf("signal pid %d: %w", m.PID, err)
+	}
+	if !stopped {
+		proc, err := os.FindProcess(m.PID)
+		if err != nil {
+			return err
+		}
+		var sigErr error
+		if runtime.GOOS == "windows" {
+			sigErr = proc.Kill()
+		} else {
+			sigErr = proc.Signal(syscall.SIGTERM)
+		}
+		if sigErr != nil {
+			if errors.Is(sigErr, os.ErrProcessDone) || errors.Is(sigErr, syscall.ESRCH) {
+				setup.RemoveDaemonMetaIfSelf(cfg.DataDir, m.PID)
+				fmt.Printf("Cleaned up stale daemon metadata (pid %d was not running)\n", m.PID)
+				return nil
+			}
+			return fmt.Errorf("stop pid %d: %w", m.PID, sigErr)
+		}
+	}
+	stopURL := cfg.BaseURL()
+	if strings.TrimSpace(m.BindAddr) != "" {
+		stopURL = "http://" + strings.TrimSpace(m.BindAddr)
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if h, hErr := setup.CheckHealth(context.Background(), cfg.BaseURL()); hErr != nil || !setup.HealthMatchesDataDir(h, cfg.DataDir, true) {
+		if h, hErr := setup.CheckHealth(context.Background(), stopURL); hErr != nil || !setup.HealthMatchesDataDir(h, cfg.DataDir, true) {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
