@@ -765,6 +765,7 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 
 	hasReply := false
 	var pollIDs []string
+	var eventIDs []string
 	msgIDs := make([]string, 0, len(msgs))
 	for _, m := range msgs {
 		if m.ReplyToID != "" {
@@ -772,8 +773,11 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 		}
 		if m.ID != "" {
 			msgIDs = append(msgIDs, m.ID)
-			if m.MsgType == "poll" {
+			switch m.MsgType {
+			case "poll":
 				pollIDs = append(pollIDs, m.ID)
+			case "event":
+				eventIDs = append(eventIDs, m.ID)
 			}
 		}
 	}
@@ -808,6 +812,10 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 	var pollTallies map[string][]db.PollTally
 	if len(pollIDs) > 0 {
 		pollTallies = s.db.PollTallies(ctx, best.JID, pollIDs)
+	}
+	var eventTallies map[string][]db.EventTally
+	if len(eventIDs) > 0 {
+		eventTallies = s.db.EventTallies(ctx, best.JID, eventIDs)
 	}
 	var rxMap map[string][]db.ReactionTally
 	if len(msgIDs) > 0 {
@@ -857,9 +865,14 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 		b.WriteString("(no messages in this range)\n")
 	} else {
 		for _, m := range msgs {
-			if m.MsgType == "poll" {
+			switch m.MsgType {
+			case "poll":
 				if tallies := pollTallies[m.ID]; len(tallies) > 0 {
 					m.Body = formatPollWithTallies(m.Body, tallies)
+				}
+			case "event":
+				if tallies := eventTallies[m.ID]; len(tallies) > 0 {
+					m.Body = formatEventWithTallies(m.Body, tallies)
 				}
 			}
 			appendCompactMsg(&b, m, now, false, 0, quoteMap, rxMap[m.ID], false)
@@ -1413,8 +1426,8 @@ type manageArgs struct {
 func (s *Service) regManage(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_manage",
-		Description: "Manage chat(s)/labels/groups/communities/channels/statuses/profiles/links/presence/privacy/auto-replies/schedules/calls.",
-		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["mark_read","mark_unread","mark_played","archive","unarchive","mute","unmute","pin","unpin","star","unstar","delete_chat","clear_chat","delete_for_me","disappearing","default_disappearing","typing","profile_pic","user_info","business_profile","presence","check_whatsapp","blocklist","block_contact","unblock_contact","set_about","set_push_name","set_profile_photo","contact_qr_link","resolve_link","privacy_get","privacy_set","label_list","label_edit","label_chat","label_message","call_reject","schedule_list","schedule_cancel","autoreply_list","autoreply_add","autoreply_toggle","autoreply_delete","status_list","status_post","status_delete","status_privacy","channel_list","channel_info","channel_preview","channel_messages","channel_mark_viewed","channel_follow","channel_unfollow","channel_mute","channel_unmute","channel_react","channel_create","channel_post","group_info","group_create","group_preview_invite","group_join","group_rename","group_description","group_photo","group_announce","group_locked","group_approval","group_member_add_mode","group_requests","group_approve","group_reject","group_add","group_remove","group_promote","group_demote","group_invite_link","group_leave","community_subgroups","community_participants","community_link","community_unlink"]},"chat":{"type":"string"},"chats":{"type":"array","items":{"type":"string"}},"subgroup":{"type":"string"},"message_id":{"type":"string"},"from_me":{"type":"boolean"},"delete_media":{"type":"boolean"},"duration":{"type":"string"},"label":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"invite_link":{"type":"string"},"file_path":{"type":"string"},"enabled":{"type":"boolean"},"text":{"type":"string"},"call_id":{"type":"string"},"server_id":{"type":"integer"},"emoji":{"type":"string"},"limit":{"type":"integer"},"participants":{"type":"array","items":{"type":"string"}},"phones":{"type":"array","items":{"type":"string"}},"reset_invite":{"type":"boolean"}}}`),
+		Description: "Manage chat(s)/messages/contacts/labels/groups/communities/channels/statuses/profiles/links/presence/privacy/orders/schedules/calls.",
+		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["mark_read","mark_unread","mark_played","archive","unarchive","mute","unmute","pin","unpin","pin_message","unpin_message","keep_message","unkeep_message","lock_chat","unlock_chat","star","unstar","delete_chat","clear_chat","delete_for_me","disappearing","default_disappearing","typing","profile_pic","user_info","business_profile","presence","set_presence","check_whatsapp","contacts_list","contact_save","contact_delete","blocklist","block_contact","unblock_contact","set_about","set_push_name","set_profile_photo","contact_qr_link","resolve_link","order_details","privacy_get","privacy_set","label_list","label_edit","label_chat","label_message","call_reject","schedule_list","schedule_cancel","autoreply_list","autoreply_add","autoreply_toggle","autoreply_delete","status_list","status_post","status_delete","status_privacy","status_mute","status_unmute","status_reply","channel_list","channel_info","channel_preview","channel_messages","channel_mark_viewed","channel_follow","channel_unfollow","channel_mute","channel_unmute","channel_react","channel_create","channel_post","channel_delete_post","channel_live_updates","group_list","group_info","group_create","group_preview_invite","group_join","group_rename","group_description","group_photo","group_announce","group_locked","group_approval","group_member_add_mode","group_requests","group_approve","group_reject","group_add","group_remove","group_promote","group_demote","group_invite_link","group_leave","community_create","community_subgroups","community_participants","community_link","community_unlink"]},"chat":{"type":"string"},"chats":{"type":"array","items":{"type":"string"}},"subgroup":{"type":"string"},"message_id":{"type":"string"},"from_me":{"type":"boolean"},"delete_media":{"type":"boolean"},"duration":{"type":"string"},"label":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"invite_link":{"type":"string"},"file_path":{"type":"string"},"enabled":{"type":"boolean"},"text":{"type":"string"},"call_id":{"type":"string"},"server_id":{"type":"integer"},"emoji":{"type":"string"},"limit":{"type":"integer"},"participants":{"type":"array","items":{"type":"string"}},"phones":{"type":"array","items":{"type":"string"}},"reset_invite":{"type":"boolean"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args manageArgs
@@ -1529,9 +1542,9 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			}
 			cdSec := 300
 			if rawCD := strings.TrimSpace(args.Duration); rawCD != "" {
-				dur, dErr := time.ParseDuration(rawCD)
+				dur, dErr := parseCooldownDuration(rawCD)
 				if dErr != nil {
-					return errResult(fmt.Sprintf("Invalid cooldown duration %q (use e.g. 5m, 1h, 60s).", rawCD)), nil
+					return errResult(fmt.Sprintf("Invalid cooldown duration %q (use e.g. 60s, 5m, 1h, 1d, 1w).", rawCD)), nil
 				}
 				cdSec = int(dur.Seconds())
 				if cdSec < 30 {
@@ -1586,7 +1599,7 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 		// Channel (Newsletter) actions route directly to ManageChannel.
 		if strings.HasPrefix(action, "channel_") {
 			var rollback func()
-			if action == "channel_post" {
+			if action == "channel_post" || action == "channel_delete_post" {
 				var rErr error
 				rollback, rErr = s.reserveSendSlot()
 				if rErr != nil {
@@ -1596,7 +1609,8 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			out, err := s.ctrl.ManageChannel(ctx, wa.ManageChannelReq{
 				Action: action, ChannelJID: args.Chat, InviteLink: args.InviteLink,
 				Name: args.Name, Description: args.Description, Text: args.Text,
-				FilePath: args.FilePath, ServerID: args.ServerID, Emoji: args.Emoji, Limit: args.Limit,
+				FilePath: args.FilePath, ServerID: args.ServerID, MessageID: args.MessageID,
+				Emoji: args.Emoji, Limit: args.Limit,
 			})
 			if err != nil {
 				if rollback != nil {
@@ -1612,9 +1626,11 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			now := time.Now()
 			afterTS := now.Add(-24 * time.Hour).Unix()
 			if d := strings.TrimSpace(args.Duration); d != "" {
-				if parsed, pErr := db.ParseTimeSpec(d, now); pErr == nil && parsed > 0 {
-					afterTS = parsed
+				parsed, pErr := db.ParseTimeSpec(d, now)
+				if pErr != nil || parsed <= 0 {
+					return errResult(fmt.Sprintf("Invalid status_list duration %q (use e.g. '24h', '7d', 'today', or RFC3339).", d)), nil
 				}
+				afterTS = parsed
 			}
 			var senderFilter string
 			if raw := strings.TrimSpace(args.Chat); raw != "" {
@@ -1687,14 +1703,32 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 		switch action {
 		case "check_whatsapp", "blocklist", "set_about", "set_push_name", "default_disappearing",
 			"contact_qr_link", "resolve_link", "label_list", "label_edit",
-			"privacy_get", "privacy_set", "set_profile_photo":
+			"privacy_get", "privacy_set", "set_profile_photo",
+			"contacts_list", "set_presence", "order_details":
 			txtArg := args.Text
 			if action == "resolve_link" {
 				txtArg = firstNonEmpty(args.Text, args.InviteLink)
 			}
 			out, err := s.ctrl.ManageChat(ctx, wa.ManageChatReq{
 				Action: action, Phones: args.Phones, Name: args.Name, Text: txtArg, FilePath: args.FilePath,
-				Duration: args.Duration, Label: args.Label, Enabled: args.Enabled, ResetInvite: args.ResetInvite,
+				MessageID: args.MessageID, Duration: args.Duration, Label: args.Label,
+				Enabled: args.Enabled, ResetInvite: args.ResetInvite, Limit: args.Limit,
+			})
+			if err != nil {
+				return errResult(err.Error()), nil
+			}
+			return textResult(out), nil
+
+		case "group_list":
+			out, err := s.ctrl.ManageGroup(ctx, wa.ManageGroupReq{Action: action})
+			if err != nil {
+				return errResult(err.Error()), nil
+			}
+			return textResult(out), nil
+
+		case "community_create":
+			out, err := s.ctrl.ManageGroup(ctx, wa.ManageGroupReq{
+				Action: action, Name: args.Name, Description: args.Description,
 			})
 			if err != nil {
 				return errResult(err.Error()), nil
@@ -1747,7 +1781,8 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			var b strings.Builder
 			var lines []string
 			allowDirectJID := action == "block_contact" || action == "unblock_contact" ||
-				action == "user_info" || action == "business_profile" || action == "presence" || action == "profile_pic"
+				action == "user_info" || action == "business_profile" || action == "presence" || action == "profile_pic" ||
+				action == "contact_save" || action == "contact_delete" || action == "status_mute" || action == "status_unmute" || action == "status_reply"
 			for _, tgt := range targets {
 				if s.db.IsBlocked(tgt) {
 					errCount++
@@ -1805,7 +1840,8 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 		}
 		resolvedJID := ""
 		allowDirectJID := action == "block_contact" || action == "unblock_contact" ||
-			action == "user_info" || action == "business_profile" || action == "presence" || action == "profile_pic"
+			action == "user_info" || action == "business_profile" || action == "presence" || action == "profile_pic" ||
+			action == "contact_save" || action == "contact_delete" || action == "status_mute" || action == "status_unmute" || action == "status_reply"
 		if exact != nil {
 			resolvedJID = exact.JID
 		} else if allowDirectJID && (strings.Contains(target, "@") || len(digitsOnly(target)) >= 7) {
@@ -1864,6 +1900,14 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			return textResult(out), nil
 		}
 
+		var rollback func()
+		if action == "status_reply" {
+			var rErr error
+			rollback, rErr = s.reserveSendSlot()
+			if rErr != nil {
+				return errResult(rErr.Error() + " Do not retry in a tight loop; inform the user."), nil
+			}
+		}
 		var senderJID string
 		fromMe := args.FromMe
 		if msgID := strings.TrimSpace(args.MessageID); msgID != "" {
@@ -1875,10 +1919,13 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 		out, err := s.ctrl.ManageChat(ctx, wa.ManageChatReq{
 			Action: action, ChatJID: resolvedJID, MessageID: args.MessageID,
 			FromMe: fromMe, SenderJID: senderJID, Duration: args.Duration,
-			Text: args.Text, CallID: args.CallID, DeleteMedia: args.DeleteMedia,
-			Label: args.Label, Enabled: args.Enabled,
+			Name: args.Name, Text: args.Text, CallID: args.CallID, DeleteMedia: args.DeleteMedia,
+			Label: args.Label, Enabled: args.Enabled, Limit: args.Limit,
 		})
 		if err != nil {
+			if rollback != nil {
+				rollback()
+			}
 			return errResult(err.Error()), nil
 		}
 		return textResult(out), nil
@@ -2486,6 +2533,42 @@ func formatPollWithTallies(body string, tallies []db.PollTally) string {
 	return fmt.Sprintf("[Poll: %s (%s)]", question, strings.Join(parts, " / "))
 }
 
+func formatEventWithTallies(body string, tallies []db.EventTally) string {
+	if len(tallies) == 0 {
+		return body
+	}
+	parts := make([]string, 0, len(tallies))
+	for _, t := range tallies {
+		senders := t.Senders
+		suffix := ""
+		if len(senders) > 5 {
+			suffix = fmt.Sprintf(", +%d", len(senders)-5)
+			senders = senders[:5]
+		}
+		parts = append(parts, fmt.Sprintf("%s: %d [%s%s]", t.Response, t.Count, strings.Join(senders, ", "), suffix))
+	}
+	return body + " {RSVP: " + strings.Join(parts, " / ") + "}"
+}
+
+func parseCooldownDuration(raw string) (time.Duration, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasSuffix(s, "w") {
+		if n, err := strconv.Atoi(strings.TrimSuffix(s, "w")); err == nil && n > 0 {
+			return time.Duration(n) * 7 * 24 * time.Hour, nil
+		}
+	}
+	if strings.HasSuffix(s, "d") {
+		if n, err := strconv.Atoi(strings.TrimSuffix(s, "d")); err == nil && n > 0 {
+			return time.Duration(n) * 24 * time.Hour, nil
+		}
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid duration")
+	}
+	return d, nil
+}
+
 func appendReactions(b *strings.Builder, tallies []db.ReactionTally) {
 	if len(tallies) == 0 {
 		return
@@ -2582,6 +2665,12 @@ func appendCompactMsg(b *strings.Builder, m db.Message, now time.Time, includeCh
 	}
 	if m.Starred {
 		b.WriteString(" ★")
+	}
+	if m.PinnedUntil > now.Unix() {
+		b.WriteString(" [pinned]")
+	}
+	if m.Kept {
+		b.WriteString(" [kept]")
 	}
 	if m.FromMe && m.ReceiptStatus != "" && m.ReceiptStatus != "sent" {
 		b.WriteString(" [")

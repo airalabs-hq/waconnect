@@ -57,6 +57,7 @@ type ManageChatReq struct {
 	Enabled     *bool  // for label_chat / label_message (labeled=true/false) or label_edit (delete=false)
 	FilePath    string // for set_profile_photo
 	CallID      string // for call_reject
+	Limit       int    // for contacts_list
 	DeleteMedia bool   // for delete_chat / clear_chat / delete_for_me
 	ResetInvite bool   // for contact_qr_link revoke
 }
@@ -84,6 +85,7 @@ type ManageChannelReq struct {
 	FilePath    string
 	MediaType   string
 	ServerID    int
+	MessageID   string
 	Emoji       string
 	Limit       int
 }
@@ -177,9 +179,10 @@ type Manager struct {
 	baseCancel          context.CancelFunc
 	syncContactsRunning atomic.Bool
 	syncGroupsRunning   atomic.Bool
-	activeCalls         map[string]activeCall
-	histWaiters map[chan struct{}]struct{}
-	evSubs      map[chan LiveEvent]struct{}
+	activeCalls       map[string]activeCall
+	histWaiters       map[chan struct{}]struct{}
+	mediaRetryWaiters map[string]*mediaRetryWaiter
+	evSubs            map[chan LiveEvent]struct{}
 	presences   map[string]presenceState
 	presWaiters map[string][]chan presenceState
 }
@@ -751,10 +754,19 @@ func (m *Manager) handleEvent(rawEvt any) {
 		if m.applyProtocolEvent(ctx, evt, nil) {
 			return
 		}
+		if m.applyPinEvent(ctx, evt, nil) {
+			return
+		}
+		if m.applyKeepEvent(ctx, evt, nil) {
+			return
+		}
 		if m.applyReactionEvent(ctx, evt, nil) {
 			return
 		}
 		if m.applyPollVoteEvent(ctx, evt, nil) {
+			return
+		}
+		if m.applyEventResponseEvent(ctx, evt, nil) {
 			return
 		}
 		if m.handleStatusEvent(ctx, evt) {
@@ -942,12 +954,19 @@ func (m *Manager) handleEvent(rawEvt any) {
 		}
 
 	case *events.Contact:
-		if !evt.JID.IsEmpty() && evt.Action != nil {
+		if !evt.JID.IsEmpty() {
 			jidStr := m.normalizeJID(ctx, evt.JID, nil)
-			_ = m.db.UpsertContact(ctx, db.Contact{
-				JID: jidStr, Phone: phoneOf(jidStr), FullName: firstNonEmpty(evt.Action.GetFullName(), evt.Action.GetFirstName()),
-			})
+			if evt.Action == nil {
+				_ = m.db.DeleteContactLocal(ctx, jidStr)
+			} else {
+				_ = m.db.UpsertContact(ctx, db.Contact{
+					JID: jidStr, Phone: phoneOf(jidStr), FullName: firstNonEmpty(evt.Action.GetFullName(), evt.Action.GetFirstName()),
+				})
+			}
 		}
+
+	case *events.MediaRetry:
+		m.handleMediaRetry(ctx, evt)
 
 	case *events.AppStateSyncComplete:
 		m.mu.RLock()
@@ -1132,6 +1151,10 @@ func (m *Manager) handleCallOfferNotice(ctx context.Context, evt *events.CallOff
 			Body:       fmt.Sprintf("[Incoming %s (call_id:%s)]", kind, evt.CallID),
 		})
 	}
+	m.EmitEvent(LiveEvent{
+		Type: "call", ChatJID: chatJID, SenderJID: callerJID, MessageID: "call_" + evt.CallID,
+		MsgType: "call", Body: fmt.Sprintf("[Incoming %s (call_id:%s)]", kind, evt.CallID), Timestamp: ts,
+	})
 }
 
 func (m *Manager) handleCallTerminate(ctx context.Context, evt *events.CallTerminate) {
@@ -1350,7 +1373,10 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	m.mu.RUnlock()
 
 	var protoEvts []*events.Message
+	var pinEvts []*events.Message
+	var keepEvts []*events.Message
 	var pollVoteEvts []*events.Message
+	var eventRespEvts []*events.Message
 	for _, conv := range evt.Data.GetConversations() {
 		rawID := strings.TrimSpace(conv.GetID())
 		if rawID == "" || strings.HasSuffix(rawID, "@broadcast") || strings.HasSuffix(rawID, "@newsletter") {
@@ -1386,6 +1412,14 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 						protoEvts = append(protoEvts, parsed)
 						continue
 					}
+					if extractPinInChatMessage(parsed.Message) != nil {
+						pinEvts = append(pinEvts, parsed)
+						continue
+					}
+					if extractKeepInChatMessage(parsed.Message) != nil {
+						keepEvts = append(keepEvts, parsed)
+						continue
+					}
 					if rx, ok := m.parseReactionEvent(ctx, parsed, localLIDs); ok {
 						if rx.TargetMsgID != "" && rx.ChatJID != "" {
 							batch.Reactions = append(batch.Reactions, rx)
@@ -1394,6 +1428,10 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 					}
 					if extractPollUpdateMessage(parsed.Message) != nil {
 						pollVoteEvts = append(pollVoteEvts, parsed)
+						continue
+					}
+					if extractEncEventResponseMessage(parsed.Message) != nil {
+						eventRespEvts = append(eventRespEvts, parsed)
 						continue
 					}
 					if msg, contact := m.parseEventMsgWithLIDs(ctx, parsed, localLIDs); msg != nil {
@@ -1413,8 +1451,17 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	for _, pe := range protoEvts {
 		m.applyProtocolEvent(ctx, pe, localLIDs)
 	}
+	for _, pe := range pinEvts {
+		m.applyPinEvent(ctx, pe, localLIDs)
+	}
+	for _, ke := range keepEvts {
+		m.applyKeepEvent(ctx, ke, localLIDs)
+	}
 	for _, ve := range pollVoteEvts {
 		m.applyPollVoteEvent(ctx, ve, localLIDs)
+	}
+	for _, er := range eventRespEvts {
+		m.applyEventResponseEvent(ctx, er, localLIDs)
 	}
 	m.notifyHistorySyncWaiters()
 }
@@ -1505,6 +1552,24 @@ func (m *Manager) parseEventMsgWithLIDs(ctx context.Context, evt *events.Message
 		return nil, nil
 	}
 	msgType, body, caption, mime, filename, replyTo, media, skip := extractContent(evt.Message)
+	if skip && evt.Message.GetEncCommentMessage() != nil {
+		m.mu.RLock()
+		cli := m.client
+		m.mu.RUnlock()
+		if cli != nil {
+			if dec, err := cli.DecryptComment(ctx, evt); err == nil && dec != nil {
+				msgType, body, caption, mime, filename, replyTo, media, skip = extractContent(dec)
+				if !skip {
+					if replyTo == "" {
+						replyTo = evt.Message.GetEncCommentMessage().GetTargetMessageKey().GetID()
+					}
+					if msgType == "text" && body != "" && !strings.HasPrefix(body, "[Comment]") {
+						body = "[Comment] " + body
+					}
+				}
+			}
+		}
+	}
 	if skip {
 		return nil, nil
 	}

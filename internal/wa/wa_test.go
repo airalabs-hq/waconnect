@@ -655,3 +655,119 @@ func TestSafeReadUploadFileBlocksSecretsAndAllowsSafeMedia(t *testing.T) {
 		t.Fatal("expected size limit error")
 	}
 }
+
+func TestV20ParityParsersPinKeepEventCryptoAndPatches(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := NewManager(":memory:", d, nil)
+
+	// 1. CommentMessage & GroupInviteMessage parsing.
+	mt, body, _, _, _, r2, _, skip := extractContent(&waE2E.Message{
+		CommentMessage: &waE2E.CommentMessage{
+			TargetMessageKey: &waCommon.MessageKey{ID: proto.String("parent_msg_1")},
+			Message:          &waE2E.Message{Conversation: proto.String("Great point!")},
+		},
+	})
+	if skip || mt != "text" || body != "[Comment] Great point!" || r2 != "parent_msg_1" {
+		t.Fatalf("unexpected CommentMessage parse: mt=%q body=%q r2=%q skip=%v", mt, body, r2, skip)
+	}
+
+	mt, body, _, _, _, _, _, skip = extractContent(&waE2E.Message{
+		GroupInviteMessage: &waE2E.GroupInviteMessage{
+			GroupJID:   proto.String("120363000111@g.us"),
+			GroupName:  proto.String("Founders Club"),
+			InviteCode: proto.String("ABC123XYZ"),
+			Caption:    proto.String("Join us!"),
+		},
+	})
+	if skip || mt != "text" || !strings.Contains(body, "Founders Club") || !strings.Contains(body, "code:ABC123XYZ") {
+		t.Fatalf("unexpected GroupInviteMessage parse: mt=%q body=%q skip=%v", mt, body, skip)
+	}
+
+	// 2. PinInChatMessage & KeepInChatMessage event persistence.
+	chatJID := types.NewJID("919988776655", types.DefaultUserServer)
+	now := time.Now()
+	_ = d.UpsertMessage(ctx, db.Message{
+		ChatJID: chatJID.String(), ID: "m_pin", SenderJID: chatJID.String(), Timestamp: now.Unix(), MsgType: "text", Body: "Important",
+	})
+	pinEvt := &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chatJID}, Timestamp: now},
+		Message: &waE2E.Message{
+			MessageContextInfo: &waE2E.MessageContextInfo{MessageAddOnDurationInSecs: proto.Uint32(86400)},
+			PinInChatMessage: &waE2E.PinInChatMessage{
+				Key:               &waCommon.MessageKey{ID: proto.String("m_pin")},
+				Type:              waE2E.PinInChatMessage_PIN_FOR_ALL.Enum(),
+				SenderTimestampMS: proto.Int64(now.UnixMilli()),
+			},
+		},
+	}
+	if !mgr.applyPinEvent(ctx, pinEvt, nil) {
+		t.Fatal("expected applyPinEvent to handle PinInChatMessage")
+	}
+	if m, _ := d.GetMessage(ctx, chatJID.String(), "m_pin"); m == nil || m.PinnedUntil <= now.Unix() {
+		t.Fatalf("expected pinned_until > now, got %+v", m)
+	}
+	keepEvt := &events.Message{
+		Info: types.MessageInfo{MessageSource: types.MessageSource{Chat: chatJID}, Timestamp: now},
+		Message: &waE2E.Message{
+			KeepInChatMessage: &waE2E.KeepInChatMessage{
+				Key:      &waCommon.MessageKey{ID: proto.String("m_pin")},
+				KeepType: waE2E.KeepType_KEEP_FOR_ALL.Enum(),
+			},
+		},
+	}
+	if !mgr.applyKeepEvent(ctx, keepEvt, nil) {
+		t.Fatal("expected applyKeepEvent to handle KeepInChatMessage")
+	}
+	if m, _ := d.GetMessage(ctx, chatJID.String(), "m_pin"); m == nil || !m.Kept {
+		t.Fatalf("expected Kept=true, got %+v", m)
+	}
+
+	// 3. Event RSVP encrypt/decrypt roundtrip.
+	secret := make([]byte, 32)
+	for i := range secret {
+		secret[i] = byte(i + 1)
+	}
+	sender := types.NewJID("919900001111", types.DefaultUserServer)
+	creator := types.NewJID("919900002222", types.DefaultUserServer)
+	plain, _ := proto.Marshal(&waE2E.EventResponseMessage{
+		Response:    waE2E.EventResponseMessage_GOING.Enum(),
+		TimestampMS: proto.Int64(now.UnixMilli()),
+	})
+	ct, iv, err := encryptEventResponseSecret(sender, "ev_99", creator, secret, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := decryptEventResponseSecret(sender, "ev_99", creator, secret, iv, ct)
+	if err != nil {
+		t.Fatalf("decryptEventResponseSecret failed: %v", err)
+	}
+	var got waE2E.EventResponseMessage
+	if err := proto.Unmarshal(dec, &got); err != nil || got.GetResponse() != waE2E.EventResponseMessage_GOING {
+		t.Fatalf("roundtrip mismatch: %+v err=%v", &got, err)
+	}
+
+	// 4. Pin duration, stored contact parser, and appstate patches.
+	if secs, lbl, err := parsePinDuration("30d"); err != nil || secs != 30*24*3600 || lbl != "30d" {
+		t.Fatalf("parsePinDuration(30d) failed: %d %q %v", secs, lbl, err)
+	}
+	if _, _, err := parsePinDuration("99d"); err == nil {
+		t.Fatal("expected invalid pin duration error")
+	}
+	if n, p, ok := parseStoredContact("[Contact: Priya Sharma (+919876543210)]"); !ok || n != "Priya Sharma" || p != "919876543210" {
+		t.Fatalf("parseStoredContact failed: %q %q %v", n, p, ok)
+	}
+	if p := buildContactSavePatch(chatJID, "Priya Sharma", ""); len(p.Mutations) != 1 || p.Mutations[0].Value.GetContactAction().GetFirstName() != "Priya" {
+		t.Fatalf("unexpected contact save patch: %+v", p)
+	}
+	if p := buildUserStatusMutePatch(chatJID, true); len(p.Mutations) != 1 || !p.Mutations[0].Value.GetUserStatusMuteAction().GetMuted() {
+		t.Fatalf("unexpected user status mute patch: %+v", p)
+	}
+	if p := buildLockChatPatch(chatJID, true); len(p.Mutations) != 1 || !p.Mutations[0].Value.GetLockChatAction().GetLocked() {
+		t.Fatalf("unexpected lock chat patch: %+v", p)
+	}
+}

@@ -1417,6 +1417,89 @@ func TestV20SecurityFirewallHardeningAndAtomicRateLimit(t *testing.T) {
 	}
 }
 
+func TestV20PhoneParityToolsAndRendering(t *testing.T) {
+	t.Setenv("WACONNECT_SEND_DELAY_MS", "0")
+	ctx := context.Background()
+	ts, d, mock, tokens := setupTestServer(t, true)
+
+	now := time.Now().Unix()
+	chat := "919876540001@s.whatsapp.net"
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{{JID: chat, Name: "Anand", Phone: "919876540001", LastMessageAt: now}},
+		Messages: []db.Message{
+			{ChatJID: chat, ID: "ev_1", SenderJID: chat, SenderName: "Anand", Timestamp: now - 10, MsgType: "event", Body: "[Event: Demo Day | 2026-12-12 10:00 UTC]"},
+			{ChatJID: chat, ID: "m_kept", SenderJID: chat, SenderName: "Anand", Timestamp: now - 5, MsgType: "text", Body: "Keep this note"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.SetMessagePinned(ctx, chat, "ev_1", now+86400)
+	_ = d.SetMessageKept(ctx, chat, "m_kept", true)
+	_ = d.UpsertEventResponse(ctx, db.EventResponse{ChatJID: chat, EventMsgID: "ev_1", SenderJID: chat, SenderName: "Anand", Response: "going", Timestamp: now})
+	_ = d.UpsertEventResponse(ctx, db.EventResponse{ChatJID: chat, EventMsgID: "ev_1", SenderJID: "p2@s.whatsapp.net", SenderName: "Priya", Response: "maybe", Timestamp: now + 1})
+
+	// 1. wa_chat renders [pinned], [kept], and inline {RSVP: ...} tallies.
+	res, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_chat", map[string]any{"chat": "Anand"})
+	if err != nil || res.IsError {
+		t.Fatalf("wa_chat failed: err=%v body=%s", err, extractText(res))
+	}
+	body := extractText(res)
+	for _, want := range []string{"[pinned]", "[kept]", "{RSVP: going: 1 [Anand] / maybe: 1 [Priya]}"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected %q in wa_chat output:\n%s", want, body)
+		}
+	}
+
+	// 2. Verify new wa_manage phone-parity actions route properly.
+	for _, tc := range []map[string]any{
+		{"action": "pin_message", "chat": "Anand", "message_id": "ev_1", "duration": "24h"},
+		{"action": "unpin_message", "chat": "Anand", "message_id": "ev_1"},
+		{"action": "keep_message", "chat": "Anand", "message_id": "m_kept"},
+		{"action": "unkeep_message", "chat": "Anand", "message_id": "m_kept"},
+		{"action": "lock_chat", "chat": "Anand"},
+		{"action": "unlock_chat", "chat": "Anand"},
+		{"action": "contacts_list", "text": "Anand", "limit": 10},
+		{"action": "contact_save", "chat": "919876540002", "name": "Ravi"},
+		{"action": "contact_delete", "chat": "919876540002"},
+		{"action": "set_presence", "text": "available"},
+		{"action": "order_details", "message_id": "ORD123", "text": "tok_b64"},
+		{"action": "status_mute", "chat": "Anand"},
+		{"action": "status_unmute", "chat": "Anand"},
+		{"action": "status_reply", "chat": "Anand", "message_id": "st_1", "text": "Nice photo!"},
+		{"action": "channel_delete_post", "chat": "120363999@newsletter", "server_id": 42},
+		{"action": "channel_live_updates", "chat": "120363999@newsletter"},
+		{"action": "group_list"},
+		{"action": "community_create", "name": "AiRA Community", "description": "Updates"},
+	} {
+		r, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", tc)
+		if err != nil || r == nil || r.IsError {
+			t.Fatalf("wa_manage(%v) failed: err=%v body=%s", tc["action"], err, extractText(r))
+		}
+	}
+	mock.mu.Lock()
+	joinedActions := strings.Join(mock.actions, " | ")
+	mock.mu.Unlock()
+	for _, want := range []string{"pin_message", "keep_message", "lock_chat", "contact_save", "status_reply", "channel_delete_post", "community_create"} {
+		if !strings.Contains(joinedActions, want) {
+			t.Fatalf("expected %q recorded in mock.actions, got: %s", want, joinedActions)
+		}
+	}
+
+	// 3. status_list rejects invalid duration cleanly instead of silently falling back.
+	badSt, _ := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{"action": "status_list", "duration": "not-a-duration"})
+	if badSt == nil || !badSt.IsError {
+		t.Fatalf("expected error on invalid status_list duration, got %s", extractText(badSt))
+	}
+
+	// 4. autoreply_add accepts day/week cooldown durations (e.g. 1d, 1w).
+	arRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "autoreply_add", "name": "OOO", "text": "Out of office", "duration": "1d",
+	})
+	if err != nil || arRes.IsError || !strings.Contains(extractText(arRes), "cooldown=86400s") {
+		t.Fatalf("expected 1d cooldown=86400s, got err=%v body=%s", err, extractText(arRes))
+	}
+}
+
 func extractText(res *sdkmcp.CallToolResult) string {
 	if res == nil {
 		return ""

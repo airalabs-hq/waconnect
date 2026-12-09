@@ -102,6 +102,8 @@ type Message struct {
 	ReplyToID       string `json:"reply_to_id,omitempty"`
 	Starred         bool   `json:"starred,omitempty"`
 	ReceiptStatus   string `json:"receipt_status,omitempty"`
+	PinnedUntil     int64  `json:"pinned_until,omitempty"`
+	Kept            bool   `json:"kept,omitempty"`
 }
 
 type Contact struct {
@@ -363,7 +365,7 @@ func Open(dbPath string) (*DB, error) {
 
 func (d *DB) prepareHotStatements(ctx context.Context) error {
 	var err error
-	const msgCols = `chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id, starred, receipt_status`
+	const msgCols = `chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id, starred, receipt_status, pinned_until, kept`
 	if d.stmtReadThread, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC, id DESC LIMIT ?`); err != nil {
 		return err
 	}
@@ -413,7 +415,7 @@ func (d *DB) Close() error {
 func (d *DB) migrate(ctx context.Context) error {
 	var userVer int
 	_ = d.w.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVer)
-	if userVer >= 10 {
+	if userVer >= 11 {
 		return nil
 	}
 
@@ -545,10 +547,41 @@ func (d *DB) migrate(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS idx_messages_chat_ts_id ON messages(chat_jid, timestamp DESC, id DESC);`,
 		`DROP INDEX IF EXISTS idx_messages_chat_ts;`,
 		`CREATE INDEX IF NOT EXISTS idx_chats_lid ON chats(lid);`,
-		`PRAGMA user_version = 10;`,
 	}
 
-	if userVer >= 2 && userVer <= 9 {
+	v11ParityAndCalls := []string{
+		`ALTER TABLE messages ADD COLUMN pinned_until INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE messages ADD COLUMN kept INTEGER NOT NULL DEFAULT 0;`,
+		`CREATE TABLE IF NOT EXISTS event_responses (
+			chat_jid TEXT NOT NULL,
+			event_msg_id TEXT NOT NULL,
+			sender_jid TEXT NOT NULL,
+			sender_name TEXT NOT NULL DEFAULT '',
+			response TEXT NOT NULL DEFAULT '',
+			timestamp INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (chat_jid, event_msg_id, sender_jid)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_event_resp_event ON event_responses(chat_jid, event_msg_id);`,
+		`CREATE TABLE IF NOT EXISTS call_recordings (
+			call_id TEXT PRIMARY KEY,
+			chat_jid TEXT NOT NULL DEFAULT '',
+			chat_name TEXT NOT NULL DEFAULT '',
+			direction TEXT NOT NULL DEFAULT '',
+			media_type TEXT NOT NULL DEFAULT 'voice',
+			started_at INTEGER NOT NULL DEFAULT 0,
+			ended_at INTEGER NOT NULL DEFAULT 0,
+			duration_sec INTEGER NOT NULL DEFAULT 0,
+			audio_path TEXT NOT NULL DEFAULT '',
+			video_path TEXT NOT NULL DEFAULT '',
+			muxed_path TEXT NOT NULL DEFAULT '',
+			transcript TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'recording'
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_call_rec_ts ON call_recordings(started_at DESC);`,
+		`PRAGMA user_version = 11;`,
+	}
+
+	if userVer >= 2 && userVer <= 10 {
 		var alters []string
 		if userVer == 2 {
 			alters = append(alters,
@@ -577,16 +610,19 @@ func (d *DB) migrate(ctx context.Context) error {
 		if userVer <= 8 {
 			alters = append(alters, v9ReactionsLabels...)
 		}
-		alters = append(alters, v10PerfIndexes...)
+		if userVer <= 9 {
+			alters = append(alters, v10PerfIndexes...)
+		}
+		alters = append(alters, v11ParityAndCalls...)
 		for _, s := range alters {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
 				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-					return fmt.Errorf("migrate v10: %w\nSQL: %s", err, s)
+					return fmt.Errorf("migrate v11: %w\nSQL: %s", err, s)
 				}
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("migrate v10 commit: %w", err)
+			return fmt.Errorf("migrate v11 commit: %w", err)
 		}
 		_, _ = d.w.ExecContext(ctx, `PRAGMA optimize;`)
 		return nil
@@ -635,6 +671,8 @@ func (d *DB) migrate(ctx context.Context) error {
 			reply_to_id TEXT NOT NULL DEFAULT '',
 			starred INTEGER NOT NULL DEFAULT 0,
 			receipt_status TEXT NOT NULL DEFAULT '',
+			pinned_until INTEGER NOT NULL DEFAULT 0,
+			kept INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (chat_jid, id)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_chat_ts_id ON messages(chat_jid, timestamp DESC, id DESC);`,
@@ -784,7 +822,33 @@ func (d *DB) migrate(ctx context.Context) error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_label_assoc_chat ON label_associations(chat_jid);`,
 		`CREATE INDEX IF NOT EXISTS idx_chats_lid ON chats(lid);`,
-		`PRAGMA user_version = 10;`,
+		`CREATE TABLE IF NOT EXISTS event_responses (
+			chat_jid TEXT NOT NULL,
+			event_msg_id TEXT NOT NULL,
+			sender_jid TEXT NOT NULL,
+			sender_name TEXT NOT NULL DEFAULT '',
+			response TEXT NOT NULL DEFAULT '',
+			timestamp INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (chat_jid, event_msg_id, sender_jid)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_event_resp_event ON event_responses(chat_jid, event_msg_id);`,
+		`CREATE TABLE IF NOT EXISTS call_recordings (
+			call_id TEXT PRIMARY KEY,
+			chat_jid TEXT NOT NULL DEFAULT '',
+			chat_name TEXT NOT NULL DEFAULT '',
+			direction TEXT NOT NULL DEFAULT '',
+			media_type TEXT NOT NULL DEFAULT 'voice',
+			started_at INTEGER NOT NULL DEFAULT 0,
+			ended_at INTEGER NOT NULL DEFAULT 0,
+			duration_sec INTEGER NOT NULL DEFAULT 0,
+			audio_path TEXT NOT NULL DEFAULT '',
+			video_path TEXT NOT NULL DEFAULT '',
+			muxed_path TEXT NOT NULL DEFAULT '',
+			transcript TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'recording'
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_call_rec_ts ON call_recordings(started_at DESC);`,
+		`PRAGMA user_version = 11;`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
@@ -2121,16 +2185,16 @@ func (d *DB) GetMessage(ctx context.Context, chatJID, msgID string) (*Message, e
 		SELECT chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body,
 		       media_caption, media_mime, media_filename, media_direct_path, media_key,
 		       media_enc_sha256, media_sha256, media_file_length, transcript, reply_to_id,
-		       starred, receipt_status
+		       starred, receipt_status, pinned_until, kept
 		FROM messages WHERE chat_jid = ? AND id = ? LIMIT 1
 	`, resolved, strings.TrimSpace(msgID))
 	var m Message
-	var fromMe, starred int
+	var fromMe, starred, kept int
 	var fileLen int64
 	if err := row.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
 		&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename,
 		&m.MediaDirectPath, &m.MediaKey, &m.MediaEncSHA256, &m.MediaSHA256, &fileLen,
-		&m.Transcript, &m.ReplyToID, &starred, &m.ReceiptStatus); err != nil {
+		&m.Transcript, &m.ReplyToID, &starred, &m.ReceiptStatus, &m.PinnedUntil, &kept); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -2138,6 +2202,7 @@ func (d *DB) GetMessage(ctx context.Context, chatJID, msgID string) (*Message, e
 	}
 	m.FromMe = fromMe != 0
 	m.Starred = starred != 0
+	m.Kept = kept != 0
 	if fileLen > 0 {
 		m.MediaFileLength = uint64(fileLen)
 	}
@@ -2375,6 +2440,7 @@ func (d *DB) DeleteChatLocal(ctx context.Context, jid string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, q := range []string{
+		`DELETE FROM event_responses WHERE chat_jid = ?`,
 		`DELETE FROM reactions WHERE chat_jid = ?`,
 		`DELETE FROM label_associations WHERE chat_jid = ?`,
 		`DELETE FROM poll_votes WHERE chat_jid = ?`,
@@ -2412,6 +2478,7 @@ func (d *DB) ClearChatLocal(ctx context.Context, jid string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, q := range []string{
+		`DELETE FROM event_responses WHERE chat_jid = ?`,
 		`DELETE FROM reactions WHERE chat_jid = ?`,
 		`DELETE FROM poll_votes WHERE chat_jid = ?`,
 		`DELETE FROM polls WHERE chat_jid = ?`,
@@ -2457,6 +2524,7 @@ func (d *DB) DeleteMessageLocal(ctx context.Context, chatJID, msgID string) erro
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	_, _ = tx.ExecContext(ctx, `DELETE FROM event_responses WHERE chat_jid = ? AND event_msg_id = ?`, resolved, msgID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM reactions WHERE chat_jid = ? AND target_msg_id = ?`, resolved, msgID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM label_associations WHERE chat_jid = ? AND msg_id = ?`, resolved, msgID)
 	delRes, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE chat_jid = ? AND id = ?`, resolved, msgID)
@@ -2935,7 +3003,7 @@ func (d *DB) ReadThread(ctx context.Context, chatJID string, limit int, afterTS,
 		args := []any{resolved}
 		query := `
 			SELECT chat_jid, id, sender_jid, sender_name, from_me, timestamp,
-			       msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id, starred, receipt_status
+			       msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id, starred, receipt_status, pinned_until, kept
 			FROM messages
 			WHERE chat_jid = ?
 		`
@@ -3650,7 +3718,7 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 
 	sqlStr := fmt.Sprintf(`
 		SELECT m.chat_jid, m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
-		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id, m.starred, m.receipt_status
+		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id, m.starred, m.receipt_status, m.pinned_until, m.kept
 		FROM messages m
 		%s
 		%s
@@ -3896,13 +3964,14 @@ func (d *DB) scanNoJoinRows(rows *sql.Rows) ([]Message, error) {
 	var out []Message
 	for rows.Next() {
 		var m Message
-		var fromMe, starred int
+		var fromMe, starred, kept int
 		if err := rows.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
-			&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID, &starred, &m.ReceiptStatus); err != nil {
+			&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID, &starred, &m.ReceiptStatus, &m.PinnedUntil, &kept); err != nil {
 			return nil, err
 		}
 		m.FromMe = fromMe != 0
 		m.Starred = starred != 0
+		m.Kept = kept != 0
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {

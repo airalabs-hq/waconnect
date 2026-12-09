@@ -130,7 +130,7 @@ func (m *Manager) RespondEvent(ctx context.Context, chatJID, eventMsgID, respons
 	if eventMsgID == "" {
 		return "", fmt.Errorf("reply_to_id (event message id) is required for event_rsvp")
 	}
-	rsvpType, _, err := ParseEventRSVP(response)
+	rsvpType, rsvpLabel, err := ParseEventRSVP(response)
 	if err != nil {
 		return "", err
 	}
@@ -191,6 +191,17 @@ func (m *Manager) RespondEvent(ctx context.Context, chatJID, eventMsgID, respons
 	resp, err := cli.SendMessage(ctx, target, msg)
 	if err != nil {
 		return "", fmt.Errorf("whatsapp event RSVP failed: %w", err)
+	}
+	if m.db != nil {
+		ts := resp.Timestamp.Unix()
+		if ts <= 0 {
+			ts = time.Now().Unix()
+		}
+		_ = m.db.UpsertEventResponse(ctx, db.EventResponse{
+			ChatJID: canonical, EventMsgID: eventMsgID,
+			SenderJID: ownPN.String(), SenderName: "Me",
+			Response: rsvpLabel, Timestamp: ts,
+		})
 	}
 	return resp.ID, nil
 }

@@ -112,6 +112,33 @@ func extractRichContent(msg *waE2E.Message) (msgType, body, caption, mime, filen
 			parts = append(parts, strings.TrimSpace(fmt.Sprintf("%s %.2f", om.GetTotalCurrencyCode(), float64(om.GetTotalAmount1000())/1000.0)))
 		}
 		return "template", "[Order: " + firstNonEmpty(strings.Join(parts, " | "), "order") + "]", "", "", "", om.GetContextInfo().GetStanzaID(), mediaMeta{}, true
+	case msg.GetCommentMessage() != nil:
+		cm := msg.GetCommentMessage()
+		replyTo = cm.GetTargetMessageKey().GetID()
+		if inner := cm.GetMessage(); inner != nil {
+			mt, b, capTxt, mi, fn, _, mm, skip := extractContent(inner)
+			if !skip {
+				if mt == "text" && b != "" {
+					return "text", "[Comment] " + b, capTxt, mi, fn, replyTo, mm, true
+				}
+				return mt, b, capTxt, mi, fn, replyTo, mm, true
+			}
+		}
+		return "text", "[Comment]", "", "", "", replyTo, mediaMeta{}, true
+	case msg.GetGroupInviteMessage() != nil:
+		gi := msg.GetGroupInviteMessage()
+		var parts []string
+		parts = append(parts, firstNonEmpty(gi.GetGroupName(), gi.GetGroupJID(), "Group"))
+		if code := strings.TrimSpace(gi.GetInviteCode()); code != "" {
+			parts = append(parts, "code:"+code)
+		}
+		if gid := strings.TrimSpace(gi.GetGroupJID()); gid != "" {
+			parts = append(parts, "jid:"+gid)
+		}
+		if capTxt := strings.TrimSpace(gi.GetCaption()); capTxt != "" {
+			parts = append(parts, capTxt)
+		}
+		return "text", "[Group Invite: " + strings.Join(parts, " | ") + "]", "", "", "", gi.GetContextInfo().GetStanzaID(), mediaMeta{}, true
 	case msg.GetHighlyStructuredMessage() != nil:
 		hsm := msg.GetHighlyStructuredMessage()
 		if hydrated := hsm.GetHydratedHsm(); hydrated != nil {

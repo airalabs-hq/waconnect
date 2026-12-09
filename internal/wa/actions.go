@@ -3,6 +3,7 @@ package wa
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -106,6 +108,9 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	case "video":
 		wmType = whatsmeow.MediaVideo
 	case "audio", "voice_note":
+		if kind == "voice_note" && (ext == ".ogg" || ext == ".opus" || mimeType == "audio/ogg" || mimeType == "application/ogg") {
+			mimeType = "audio/ogg; codecs=opus"
+		}
 		wmType = whatsmeow.MediaAudio
 	default:
 		kind = "document"
@@ -232,6 +237,9 @@ func (m *Manager) SendButtonReply(ctx context.Context, chatJID, replyToID, butto
 	if err != nil {
 		return "", err
 	}
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+		return "", err
+	}
 	buttonID = strings.TrimSpace(buttonID)
 	buttonText = strings.TrimSpace(buttonText)
 	if buttonID == "" && buttonText == "" {
@@ -345,6 +353,9 @@ func (m *Manager) SendContact(ctx context.Context, chatJID, contactName, contact
 	if err != nil {
 		return "", err
 	}
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+		return "", err
+	}
 	vcard, digits, err := buildVCard(contactName, contactPhone, contactOrg)
 	if err != nil {
 		return "", err
@@ -417,6 +428,9 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatJID, msgID, toChat
 	if err != nil {
 		return "", err
 	}
+	if err := m.checkNotBlocked(fromChatJID, fromTarget.ToNonAD().String(), toChatJID, toTarget.ToNonAD().String()); err != nil {
+		return "", err
+	}
 	msgID = strings.TrimSpace(msgID)
 	if msgID == "" {
 		return "", fmt.Errorf("forward_message_id is required")
@@ -433,6 +447,9 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatJID, msgID, toChat
 	}
 	if orig.MsgType == "deleted" {
 		return "", fmt.Errorf("cannot forward deleted message %q", msgID)
+	}
+	if strings.HasPrefix(orig.Body, "[view-once ") {
+		return "", fmt.Errorf("cannot forward view-once message %q (WhatsApp prohibits forwarding view-once media)", msgID)
 	}
 
 	fwdCtx := &waE2E.ContextInfo{
@@ -488,6 +505,31 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatJID, msgID, toChat
 			MediaEncSHA256: up.FileEncSHA256, MediaSHA256: up.FileSHA256, MediaFileLength: up.FileLength,
 		})
 		return resp.ID, nil
+
+	case "contact":
+		if cName, cDigits, ok := parseStoredContact(orig.Body); ok {
+			if vcard, _, vErr := buildVCard(cName, cDigits, ""); vErr == nil {
+				waMsg := &waE2E.Message{ContactMessage: &waE2E.ContactMessage{
+					DisplayName: proto.String(cName),
+					Vcard:       proto.String(vcard),
+					ContextInfo: fwdCtx,
+				}}
+				resp, sErr := cli.SendMessage(ctx, toTarget, waMsg)
+				if sErr != nil {
+					return "", fmt.Errorf("whatsapp contact forward failed: %w", sErr)
+				}
+				ts := resp.Timestamp.Unix()
+				if ts <= 0 {
+					ts = time.Now().Unix()
+				}
+				_ = m.db.UpsertMessage(ctx, db.Message{
+					ChatJID: toTarget.ToNonAD().String(), ID: resp.ID,
+					SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
+					FromMe: true, Timestamp: ts, MsgType: "contact", Body: orig.Body,
+				})
+				return resp.ID, nil
+			}
+		}
 
 	case "location":
 		if name, lat, lon, ok := parseStoredLocation(orig.Body); ok {
@@ -548,6 +590,9 @@ func (m *Manager) SendLocation(ctx context.Context, chatJID string, lat, lon flo
 	if err != nil {
 		return "", err
 	}
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+		return "", err
+	}
 	msg := &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
 		DegreesLatitude:  proto.Float64(lat),
 		DegreesLongitude: proto.Float64(lon),
@@ -579,6 +624,9 @@ func (m *Manager) SendPoll(ctx context.Context, chatJID, question string, option
 	}
 	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
 	if err != nil {
+		return "", err
+	}
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
 		return "", err
 	}
 	question = strings.TrimSpace(question)
@@ -671,6 +719,9 @@ func (m *Manager) VotePoll(ctx context.Context, chatJID, pollMsgID string, optio
 	if err != nil {
 		return "", err
 	}
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+		return "", err
+	}
 	pollMsgID = strings.TrimSpace(pollMsgID)
 	if pollMsgID == "" {
 		return "", fmt.Errorf("poll_message_id is required")
@@ -757,6 +808,9 @@ func (m *Manager) EditMessage(ctx context.Context, chatJID, msgID, newBody strin
 	if err != nil {
 		return "", err
 	}
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+		return "", err
+	}
 	msgID = strings.TrimSpace(msgID)
 	newBody = strings.TrimSpace(newBody)
 	if msgID == "" || newBody == "" {
@@ -779,6 +833,9 @@ func (m *Manager) RevokeMessage(ctx context.Context, chatJID, msgID string) (str
 	}
 	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
 	if err != nil {
+		return "", err
+	}
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
 		return "", err
 	}
 	msgID = strings.TrimSpace(msgID)
@@ -867,6 +924,13 @@ func (m *Manager) DownloadMedia(ctx context.Context, msg db.Message, destDir str
 	}
 	tmpPath := tf.Name()
 	dlErr := cli.DownloadMediaWithPathToFile(ctx, msg.MediaDirectPath, msg.MediaEncSHA256, msg.MediaSHA256, msg.MediaKey, mt, mms, len(msg.MediaSHA256) == 0, tf)
+	if dlErr != nil && (errors.Is(dlErr, whatsmeow.ErrMediaDownloadFailedWith404) || errors.Is(dlErr, whatsmeow.ErrMediaDownloadFailedWith410)) {
+		if newPath, rErr := m.requestMediaRetry(ctx, cli, msg); rErr == nil && newPath != "" {
+			_ = tf.Truncate(0)
+			_, _ = tf.Seek(0, 0)
+			dlErr = cli.DownloadMediaWithPathToFile(ctx, newPath, msg.MediaEncSHA256, msg.MediaSHA256, msg.MediaKey, mt, mms, len(msg.MediaSHA256) == 0, tf)
+		}
+	}
 	if dlErr != nil {
 		_ = tf.Close()
 		_ = os.Remove(tmpPath)
@@ -947,9 +1011,60 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			if jidStr == "" {
 				jidStr = jid.String()
 			}
-			fmt.Fprintf(&b, "\n- %s", jidStr)
+			fmt.Fprintf(&b, "\n- %s", m.displayJIDLabel(jidStr))
 		}
 		return b.String(), nil
+
+	case "contacts_list":
+		if m.db == nil {
+			return "No contacts store available.", nil
+		}
+		lim := req.Limit
+		if lim <= 0 || lim > 200 {
+			lim = 50
+		}
+		contacts := m.db.ListContacts(ctx, firstNonEmpty(req.Text, req.Name), lim)
+		if len(contacts) == 0 {
+			return "No synced contacts matched.", nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Synced contacts (%d):", len(contacts))
+		for _, ct := range contacts {
+			tag := ""
+			if ct.BusinessName != "" {
+				tag = " [biz]"
+			}
+			fmt.Fprintf(&b, "\n- %s (%s)%s", ct.DisplayName(), ct.JID, tag)
+		}
+		return b.String(), nil
+
+	case "set_presence":
+		val := strings.ToLower(strings.TrimSpace(firstNonEmpty(req.Text, req.Duration, req.Name)))
+		var p types.Presence
+		switch val {
+		case "", "available", "online":
+			p = types.PresenceAvailable
+		case "unavailable", "offline":
+			p = types.PresenceUnavailable
+		default:
+			return "", fmt.Errorf("invalid presence %q (use 'available'/'online' or 'unavailable'/'offline')", val)
+		}
+		if err := cli.SendPresence(ctx, p); err != nil {
+			return "", fmt.Errorf("set_presence failed: %w", err)
+		}
+		return fmt.Sprintf("Updated your WhatsApp presence to %s", p), nil
+
+	case "order_details":
+		orderID := firstNonEmpty(req.MessageID, req.Name)
+		token := strings.TrimSpace(req.Text)
+		if orderID == "" || token == "" {
+			return "", fmt.Errorf("message_id (order_id) and text (order token base64) are required for order_details")
+		}
+		od, err := cli.GetOrderDetails(ctx, orderID, token)
+		if err != nil {
+			return "", fmt.Errorf("order_details failed: %w", err)
+		}
+		return formatOrderDetails(od), nil
 
 	case "set_about":
 		about := strings.TrimSpace(req.Text)
@@ -1260,6 +1375,9 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			return "", fmt.Errorf("message_id is required for %s", action)
 		}
 		sender := target
+		if req.FromMe && cli.Store != nil && cli.Store.ID != nil {
+			sender = cli.Store.ID.ToNonAD()
+		}
 		if s := strings.TrimSpace(req.SenderJID); s != "" {
 			if sj, sErr := parseTargetJID(m.db.ResolveLID(s)); sErr == nil {
 				sender = sj
@@ -1274,6 +1392,175 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			return fmt.Sprintf("Starred message %s in %s", msgID, canonical), nil
 		}
 		return fmt.Sprintf("Unstarred message %s in %s", msgID, canonical), nil
+
+	case "pin_message", "unpin_message":
+		msgID := strings.TrimSpace(req.MessageID)
+		if msgID == "" {
+			return "", fmt.Errorf("message_id is required for %s", action)
+		}
+		var orig *db.Message
+		if m.db != nil {
+			orig, _ = m.db.GetMessage(ctx, canonical, msgID)
+		}
+		sender := resolveReactionSender(target, cli.Store.ID.ToNonAD(), orig)
+		key := cli.BuildMessageKey(target, sender, msgID)
+		now := time.Now()
+		if action == "pin_message" {
+			durSecs, durLabel, dErr := parsePinDuration(req.Duration)
+			if dErr != nil {
+				return "", dErr
+			}
+			pinMsg := &waE2E.Message{
+				MessageContextInfo: &waE2E.MessageContextInfo{
+					MessageAddOnDurationInSecs: proto.Uint32(durSecs),
+				},
+				PinInChatMessage: &waE2E.PinInChatMessage{
+					Key:               key,
+					Type:              waE2E.PinInChatMessage_PIN_FOR_ALL.Enum(),
+					SenderTimestampMS: proto.Int64(now.UnixMilli()),
+				},
+			}
+			if _, err := cli.SendMessage(ctx, target, pinMsg); err != nil {
+				return "", fmt.Errorf("pin_message failed: %w", err)
+			}
+			if m.db != nil {
+				_ = m.db.SetMessagePinned(ctx, canonical, msgID, now.Unix()+int64(durSecs))
+			}
+			return fmt.Sprintf("Pinned message %s in %s for %s", msgID, canonical, durLabel), nil
+		}
+		unpinMsg := &waE2E.Message{
+			PinInChatMessage: &waE2E.PinInChatMessage{
+				Key:               key,
+				Type:              waE2E.PinInChatMessage_UNPIN_FOR_ALL.Enum(),
+				SenderTimestampMS: proto.Int64(now.UnixMilli()),
+			},
+		}
+		if _, err := cli.SendMessage(ctx, target, unpinMsg); err != nil {
+			return "", fmt.Errorf("unpin_message failed: %w", err)
+		}
+		if m.db != nil {
+			_ = m.db.SetMessagePinned(ctx, canonical, msgID, 0)
+		}
+		return fmt.Sprintf("Unpinned message %s in %s", msgID, canonical), nil
+
+	case "keep_message", "unkeep_message":
+		msgID := strings.TrimSpace(req.MessageID)
+		if msgID == "" {
+			return "", fmt.Errorf("message_id is required for %s", action)
+		}
+		var orig *db.Message
+		if m.db != nil {
+			orig, _ = m.db.GetMessage(ctx, canonical, msgID)
+		}
+		sender := resolveReactionSender(target, cli.Store.ID.ToNonAD(), orig)
+		key := cli.BuildMessageKey(target, sender, msgID)
+		keep := action == "keep_message"
+		kType := waE2E.KeepType_KEEP_FOR_ALL
+		if !keep {
+			kType = waE2E.KeepType_UNDO_KEEP_FOR_ALL
+		}
+		keepMsg := &waE2E.Message{
+			KeepInChatMessage: &waE2E.KeepInChatMessage{
+				Key:         key,
+				KeepType:    kType.Enum(),
+				TimestampMS: proto.Int64(time.Now().UnixMilli()),
+			},
+		}
+		if _, err := cli.SendMessage(ctx, target, keepMsg); err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		if m.db != nil {
+			_ = m.db.SetMessageKept(ctx, canonical, msgID, keep)
+		}
+		if keep {
+			return fmt.Sprintf("Kept disappearing message %s in %s", msgID, canonical), nil
+		}
+		return fmt.Sprintf("Unkept disappearing message %s in %s", msgID, canonical), nil
+
+	case "lock_chat", "unlock_chat":
+		locked := action == "lock_chat"
+		if err := cli.SendAppState(ctx, buildLockChatPatch(target, locked)); err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		if locked {
+			return fmt.Sprintf("Locked chat %s", canonical), nil
+		}
+		return fmt.Sprintf("Unlocked chat %s", canonical), nil
+
+	case "status_mute", "status_unmute":
+		muted := action == "status_mute"
+		if err := cli.SendAppState(ctx, buildUserStatusMutePatch(target, muted)); err != nil {
+			return "", fmt.Errorf("%s failed: %w", action, err)
+		}
+		if muted {
+			return fmt.Sprintf("Muted Status updates from %s", canonical), nil
+		}
+		return fmt.Sprintf("Unmuted Status updates from %s", canonical), nil
+
+	case "status_reply":
+		statusID := strings.TrimSpace(req.MessageID)
+		replyText := strings.TrimSpace(req.Text)
+		if statusID == "" || replyText == "" {
+			return "", fmt.Errorf("message_id (status id) and text are required for status_reply")
+		}
+		ci := &waE2E.ContextInfo{
+			StanzaID:    proto.String(statusID),
+			Participant: proto.String(canonical),
+			RemoteJID:   proto.String(types.StatusBroadcastJID.String()),
+		}
+		if m.db != nil {
+			if st, _ := m.db.GetStatus(ctx, statusID); st != nil {
+				if q := firstNonEmpty(st.Body, st.MediaCaption); q != "" {
+					ci.QuotedMessage = &waE2E.Message{Conversation: proto.String(q)}
+				}
+			}
+		}
+		waMsg := &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String(replyText),
+				ContextInfo: ci,
+			},
+		}
+		resp, err := cli.SendMessage(ctx, target, waMsg)
+		if err != nil {
+			return "", fmt.Errorf("status_reply failed: %w", err)
+		}
+		ts := resp.Timestamp.Unix()
+		if ts <= 0 {
+			ts = time.Now().Unix()
+		}
+		if m.db != nil {
+			_ = m.db.UpsertMessage(ctx, db.Message{
+				ChatJID: canonical, ID: resp.ID,
+				SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
+				FromMe: true, Timestamp: ts, MsgType: "text", Body: replyText, ReplyToID: statusID,
+			})
+		}
+		return fmt.Sprintf("Replied to Status %s from %s (id:%s)", statusID, canonical, resp.ID), nil
+
+	case "contact_save":
+		fullName := firstNonEmpty(req.Name, req.Text)
+		if fullName == "" {
+			return "", fmt.Errorf("name is required for contact_save")
+		}
+		if err := cli.SendAppState(ctx, buildContactSavePatch(target, fullName, "")); err != nil {
+			return "", fmt.Errorf("contact_save failed: %w", err)
+		}
+		if m.db != nil {
+			_ = m.db.UpsertContact(ctx, db.Contact{
+				JID: canonical, Phone: phoneOf(canonical), FullName: fullName,
+			})
+		}
+		return fmt.Sprintf("Saved contact %q (%s)", fullName, canonical), nil
+
+	case "contact_delete":
+		if err := cli.SendAppState(ctx, buildContactDeletePatch(target)); err != nil {
+			return "", fmt.Errorf("contact_delete failed: %w", err)
+		}
+		if m.db != nil {
+			_ = m.db.DeleteContactLocal(ctx, canonical)
+		}
+		return fmt.Sprintf("Removed saved contact %s", canonical), nil
 
 	case "delete_chat", "clear_chat":
 		lastTS := time.Now()
@@ -1494,11 +1781,19 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 
 	case "typing":
 		state := types.ChatPresenceComposing
-		if strings.EqualFold(strings.TrimSpace(req.Duration), "paused") || strings.EqualFold(strings.TrimSpace(req.Duration), "stop") {
+		media := types.ChatPresenceMediaText
+		spec := strings.ToLower(strings.TrimSpace(firstNonEmpty(req.Duration, req.Text)))
+		switch spec {
+		case "paused", "stop":
 			state = types.ChatPresencePaused
+		case "recording", "audio", "voice":
+			media = types.ChatPresenceMediaAudio
 		}
-		if err := cli.SendChatPresence(ctx, target, state, types.ChatPresenceMediaText); err != nil {
+		if err := cli.SendChatPresence(ctx, target, state, media); err != nil {
 			return "", fmt.Errorf("typing presence failed: %w", err)
+		}
+		if media == types.ChatPresenceMediaAudio && state == types.ChatPresenceComposing {
+			return fmt.Sprintf("Sent recording audio presence to %s", canonical), nil
 		}
 		return fmt.Sprintf("Sent %s presence to %s", state, canonical), nil
 
@@ -1586,6 +1881,70 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
+	case "group_list":
+		groups, err := cli.GetJoinedGroups(ctx)
+		if err != nil {
+			return "", fmt.Errorf("group_list failed: %w", err)
+		}
+		visible := make([]*types.GroupInfo, 0, len(groups))
+		for _, g := range groups {
+			if g == nil || g.JID.IsEmpty() {
+				continue
+			}
+			if m.db != nil && m.db.IsBlocked(g.JID.ToNonAD().String()) {
+				continue
+			}
+			visible = append(visible, g)
+		}
+		sort.Slice(visible, func(i, j int) bool {
+			return strings.ToLower(visible[i].Name) < strings.ToLower(visible[j].Name)
+		})
+		if len(visible) == 0 {
+			return "No joined WhatsApp groups.", nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Joined WhatsApp groups (%d):", len(visible))
+		for _, g := range visible {
+			var tags []string
+			if g.IsParent {
+				tags = append(tags, "community")
+			}
+			if g.IsDefaultSubGroup {
+				tags = append(tags, "announcements")
+			}
+			if g.IsAnnounce {
+				tags = append(tags, "admin-only")
+			}
+			tagStr := ""
+			if len(tags) > 0 {
+				tagStr = " [" + strings.Join(tags, ", ") + "]"
+			}
+			cnt := g.ParticipantCount
+			if cnt == 0 {
+				cnt = len(g.Participants)
+			}
+			fmt.Fprintf(&b, "\n- %s (%s) | %d members%s", firstNonEmpty(g.Name, g.JID.ToNonAD().String()), g.JID.ToNonAD().String(), cnt, tagStr)
+		}
+		return b.String(), nil
+
+	case "community_create":
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			return "", fmt.Errorf("name is required for community_create")
+		}
+		gi, err := cli.CreateGroup(ctx, whatsmeow.ReqCreateGroup{
+			Name:        name,
+			GroupParent: types.GroupParent{IsParent: true},
+		})
+		if err != nil {
+			return "", fmt.Errorf("community_create failed: %w", err)
+		}
+		if desc := strings.TrimSpace(req.Description); desc != "" {
+			_ = cli.SetGroupDescription(ctx, gi.JID, desc)
+		}
+		_ = m.db.UpsertChats(ctx, []db.Chat{{JID: gi.JID.ToNonAD().String(), Name: gi.Name, IsGroup: true, UnreadCount: -1}})
+		return fmt.Sprintf("Created community %q (%s)", gi.Name, gi.JID.ToNonAD().String()), nil
+
 	case "group_create":
 		name := strings.TrimSpace(req.Name)
 		if name == "" {
@@ -1652,8 +2011,24 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 			return "", fmt.Errorf("group_info failed: %w", err)
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "Group: %s (%s) | %d participants | announce_only=%v locked=%v\n",
-			gi.Name, gi.JID.ToNonAD().String(), len(gi.Participants), gi.IsAnnounce, gi.IsLocked)
+		fmt.Fprintf(&b, "Group: %s (%s) | %d participants | announce_only=%v locked=%v join_approval=%v",
+			gi.Name, gi.JID.ToNonAD().String(), len(gi.Participants), gi.IsAnnounce, gi.IsLocked, gi.IsJoinApprovalRequired)
+		if gi.MemberAddMode != "" {
+			fmt.Fprintf(&b, " member_add=%s", gi.MemberAddMode)
+		}
+		if gi.IsEphemeral && gi.DisappearingTimer > 0 {
+			fmt.Fprintf(&b, " disappearing=%ds", gi.DisappearingTimer)
+		}
+		if gi.IsParent {
+			b.WriteString(" [community]")
+		}
+		if !gi.LinkedParentJID.IsEmpty() {
+			fmt.Fprintf(&b, " parent=%s", gi.LinkedParentJID.ToNonAD().String())
+		}
+		if gi.Suspended {
+			b.WriteString(" [suspended]")
+		}
+		b.WriteByte('\n')
 		if strings.TrimSpace(gi.Topic) != "" {
 			fmt.Fprintf(&b, "Description: %s\n", strings.TrimSpace(gi.Topic))
 		}
@@ -1670,7 +2045,7 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 				role = " [admin]"
 			}
 			jidStr := m.normalizeJID(ctx, p.JID, nil)
-			fmt.Fprintf(&b, "\n- %s%s", jidStr, role)
+			fmt.Fprintf(&b, "\n- %s%s", m.displayJIDLabel(jidStr), role)
 		}
 		return b.String(), nil
 
@@ -1795,7 +2170,7 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 		fmt.Fprintf(&b, "Pending join requests for %s (%d):", target.ToNonAD().String(), len(reqs))
 		for _, r := range reqs {
 			jidStr := m.normalizeJID(ctx, r.JID, nil)
-			fmt.Fprintf(&b, "\n- %s (requested %s)", jidStr, r.RequestedAt.UTC().Format(time.RFC3339))
+			fmt.Fprintf(&b, "\n- %s (requested %s)", m.displayJIDLabel(jidStr), r.RequestedAt.UTC().Format(time.RFC3339))
 		}
 		return b.String(), nil
 
@@ -1851,7 +2226,7 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 				fmt.Fprintf(&b, "\n- ... (+%d more)", len(members)-100)
 				break
 			}
-			fmt.Fprintf(&b, "\n- %s", m.normalizeJID(ctx, j, nil))
+			fmt.Fprintf(&b, "\n- %s", m.displayJIDLabel(m.normalizeJID(ctx, j, nil)))
 		}
 		return b.String(), nil
 
@@ -1914,20 +2289,31 @@ func (m *Manager) PostStatus(ctx context.Context, text, filePath, caption, media
 		}
 		kind := strings.ToLower(strings.TrimSpace(mediaType))
 		if kind == "" {
-			if strings.HasPrefix(mimeType, "video/") {
+			switch {
+			case strings.HasPrefix(mimeType, "video/"):
 				kind = "video"
-			} else if strings.HasPrefix(mimeType, "image/") {
+			case strings.HasPrefix(mimeType, "image/"):
 				kind = "image"
-			} else {
-				return "", fmt.Errorf("status media must be an image or video (got %s)", mimeType)
+			case strings.HasPrefix(mimeType, "audio/"):
+				kind = "voice_note"
+			default:
+				return "", fmt.Errorf("status media must be an image, video, or audio/voice file (got %s)", mimeType)
 			}
 		}
-		if kind != "image" && kind != "video" {
-			return "", fmt.Errorf("status media only supports image or video (got %s)", kind)
+		if kind != "image" && kind != "video" && kind != "audio" && kind != "voice_note" {
+			return "", fmt.Errorf("status media only supports image, video, audio, or voice_note (got %s)", kind)
 		}
-		wmType := whatsmeow.MediaImage
-		if kind == "video" {
+		var wmType whatsmeow.MediaType
+		switch kind {
+		case "video":
 			wmType = whatsmeow.MediaVideo
+		case "audio", "voice_note":
+			wmType = whatsmeow.MediaAudio
+			if ext == ".ogg" || ext == ".opus" || mimeType == "audio/ogg" || mimeType == "application/ogg" {
+				mimeType = "audio/ogg; codecs=opus"
+			}
+		default:
+			wmType = whatsmeow.MediaImage
 		}
 		up, err = cli.Upload(ctx, data, wmType)
 		if err != nil {
@@ -1940,7 +2326,10 @@ func (m *Manager) PostStatus(ctx context.Context, text, filePath, caption, media
 		waMsg = buildMediaE2EMessage(kind, mimeType, filepath.Base(fp), capText, up, nil, false)
 	} else {
 		waMsg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-			Text: proto.String(text),
+			Text:           proto.String(text),
+			TextArgb:       proto.Uint32(0xFFFFFFFF),
+			BackgroundArgb: proto.Uint32(0xFF1F2C34),
+			Font:           waE2E.ExtendedTextMessage_SYSTEM.Enum(),
 		}}
 	}
 
@@ -2218,6 +2607,27 @@ func (m *Manager) ManageChannel(ctx context.Context, req ManageChannelReq) (stri
 			return "", fmt.Errorf("channel_post failed: %w", sErr)
 		}
 		return fmt.Sprintf("Posted update to channel %s (id:%s)", chanJID.String(), resp.ID), nil
+
+	case "channel_delete_post":
+		targetID := strings.TrimSpace(req.MessageID)
+		if targetID == "" && req.ServerID > 0 {
+			targetID = strconv.Itoa(req.ServerID)
+		}
+		if targetID == "" {
+			return "", fmt.Errorf("server_id or message_id is required for channel_delete_post")
+		}
+		resp, err := cli.RevokeMessage(ctx, chanJID, targetID)
+		if err != nil {
+			return "", fmt.Errorf("channel_delete_post failed: %w", err)
+		}
+		return fmt.Sprintf("Deleted post %s in channel %s (revoke_id:%s)", targetID, chanJID.String(), resp.ID), nil
+
+	case "channel_live_updates":
+		dur, err := cli.NewsletterSubscribeLiveUpdates(ctx, chanJID)
+		if err != nil {
+			return "", fmt.Errorf("channel_live_updates failed: %w", err)
+		}
+		return fmt.Sprintf("Subscribed to live updates for channel %s (duration: %s)", chanJID.String(), dur), nil
 
 	default:
 		return "", fmt.Errorf("unknown channel action %q", req.Action)

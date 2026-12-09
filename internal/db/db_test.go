@@ -852,3 +852,98 @@ func TestArchivedPreservationAndLiveUnreadIncrement(t *testing.T) {
 		t.Fatalf("expected UnreadCount=0 after outgoing reply, got %+v", ch)
 	}
 }
+
+func TestV11ParityPinKeepEventsContactsAndCallRecordings(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	now := time.Now().Unix()
+	chat := "919876001122@s.whatsapp.net"
+	blocked := "919876009999@s.whatsapp.net"
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{
+			{JID: chat, Name: "Anand", Phone: "919876001122", LastMessageAt: now},
+			{JID: blocked, Name: "Hidden", Phone: "919876009999", LastMessageAt: now},
+		},
+		Contacts: []db.Contact{
+			{JID: chat, Phone: "919876001122", FullName: "Anand Kumar"},
+			{JID: blocked, Phone: "919876009999", FullName: "Hidden Contact"},
+		},
+		Messages: []db.Message{
+			{ChatJID: chat, ID: "ev1", SenderJID: chat, SenderName: "Anand", Timestamp: now - 10, MsgType: "event", Body: "[Event: Launch Party | 2026-12-10 18:00 UTC]"},
+			{ChatJID: chat, ID: "m1", SenderJID: chat, SenderName: "Anand", Timestamp: now - 5, MsgType: "image", MediaDirectPath: "/old/path", MediaKey: []byte{9, 8, 7}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.SetChatBlocked(ctx, blocked, true)
+
+	// 1. Pin & keep flags + direct_path refresh roundtrip through GetMessage & ReadThread.
+	pinExp := now + 7*24*3600
+	if err := d.SetMessagePinned(ctx, chat, "ev1", pinExp); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetMessageKept(ctx, chat, "m1", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateMessageMediaDirectPath(ctx, chat, "m1", "/new/refreshed/path"); err != nil {
+		t.Fatal(err)
+	}
+	gotEv, err := d.GetMessage(ctx, chat, "ev1")
+	if err != nil || gotEv == nil || gotEv.PinnedUntil != pinExp {
+		t.Fatalf("expected PinnedUntil=%d, got %+v err=%v", pinExp, gotEv, err)
+	}
+	gotM1, err := d.GetMessage(ctx, chat, "m1")
+	if err != nil || gotM1 == nil || !gotM1.Kept || gotM1.MediaDirectPath != "/new/refreshed/path" {
+		t.Fatalf("expected Kept=true & refreshed direct path, got %+v err=%v", gotM1, err)
+	}
+	thread, err := d.ReadThread(ctx, chat, 10, 0, 0)
+	if err != nil || len(thread) != 2 || thread[0].PinnedUntil != pinExp || !thread[1].Kept {
+		t.Fatalf("ReadThread did not preserve pinned_until/kept: %+v err=%v", thread, err)
+	}
+
+	// 2. Event RSVP tallies.
+	_ = d.UpsertEventResponse(ctx, db.EventResponse{ChatJID: chat, EventMsgID: "ev1", SenderJID: chat, SenderName: "Anand", Response: "going", Timestamp: now})
+	_ = d.UpsertEventResponse(ctx, db.EventResponse{ChatJID: chat, EventMsgID: "ev1", SenderJID: "u2@s.whatsapp.net", SenderName: "Priya", Response: "maybe", Timestamp: now + 1})
+	tallies := d.EventTallies(ctx, chat, []string{"ev1"})
+	if len(tallies["ev1"]) != 2 || tallies["ev1"][0].Response != "going" || tallies["ev1"][0].Count != 1 || tallies["ev1"][1].Response != "maybe" {
+		t.Fatalf("unexpected EventTallies: %+v", tallies)
+	}
+
+	// 3. Contacts list respects privacy firewall + DeleteContactLocal.
+	cts := d.ListContacts(ctx, "", 50)
+	if len(cts) != 1 || cts[0].JID != chat {
+		t.Fatalf("expected only unblocked contact in ListContacts, got %+v", cts)
+	}
+	if err := d.DeleteContactLocal(ctx, chat); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.ListContacts(ctx, "", 50)) != 0 {
+		t.Fatal("expected 0 contacts after DeleteContactLocal")
+	}
+
+	// 4. Call recordings CRUD + privacy firewall + OTP redaction.
+	_ = d.UpsertCallRecording(ctx, db.CallRecording{
+		CallID: "call_ok", ChatJID: chat, ChatName: "Anand", Direction: "outbound", MediaType: "voice",
+		StartedAt: now - 30, EndedAt: now, DurationSec: 30, AudioPath: "/tmp/call_ok.wav", Status: "ended",
+	})
+	_ = d.UpsertCallRecording(ctx, db.CallRecording{
+		CallID: "call_blk", ChatJID: blocked, Direction: "inbound", MediaType: "video", StartedAt: now, Status: "ended",
+	})
+	_ = d.UpdateCallRecordingTranscript(ctx, "call_ok", "Your verification OTP is 849201 please confirm")
+	rec, err := d.GetCallRecording(ctx, "call_ok")
+	if err != nil || rec == nil || !strings.Contains(rec.Transcript, "[REDACTED_OTP]") {
+		t.Fatalf("expected OTP-redacted recording, got %+v err=%v", rec, err)
+	}
+	if recBlk, _ := d.GetCallRecording(ctx, "call_blk"); recBlk != nil {
+		t.Fatalf("blocked call recording leaked via GetCallRecording: %+v", recBlk)
+	}
+	list, err := d.ListCallRecordings(ctx, "", 20)
+	if err != nil || len(list) != 1 || list[0].CallID != "call_ok" {
+		t.Fatalf("expected only 1 visible call recording, got %+v err=%v", list, err)
+	}
+}
