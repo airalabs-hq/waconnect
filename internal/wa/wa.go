@@ -42,17 +42,18 @@ type StatusSnapshot struct {
 }
 
 type ManageChatReq struct {
-	Action    string
-	ChatJID   string
-	MessageID string
-	FromMe    bool
-	SenderJID string
-	Duration  string // for mute (e.g. "8h", "7d", "forever") or disappearing ("off", "24h", "7d", "90d")
-	Phones    []string
-	Name      string // for privacy_set setting name
-	Text      string // for set_about or privacy_set value
-	FilePath  string // for set_profile_photo
-	CallID    string // for call_reject
+	Action      string
+	ChatJID     string
+	MessageID   string
+	FromMe      bool
+	SenderJID   string
+	Duration    string // for mute (e.g. "8h", "7d", "forever") or disappearing ("off", "24h", "7d", "90d")
+	Phones      []string
+	Name        string // for privacy_set setting name or set_push_name
+	Text        string // for set_about or privacy_set value
+	FilePath    string // for set_profile_photo
+	CallID      string // for call_reject
+	DeleteMedia bool   // for delete_chat / clear_chat
 }
 
 type ManageGroupReq struct {
@@ -111,11 +112,18 @@ type activeCall struct {
 	StartedAt time.Time
 }
 
+type presenceState struct {
+	Online    bool
+	LastSeen  time.Time
+	UpdatedAt time.Time
+}
+
 // Controller abstracts WhatsApp operations for the MCP server and tests.
 type Controller interface {
-	SendText(ctx context.Context, chatJID, text, replyToID string) (string, error)
+	SendText(ctx context.Context, chatJID, text, replyToID string, mentions []string) (string, error)
 	SendReaction(ctx context.Context, chatJID, targetMsgID, emoji string) (string, error)
-	SendMedia(ctx context.Context, chatJID, filePath, caption, mediaType, replyToID string, viewOnce bool) (string, error)
+	SendMedia(ctx context.Context, chatJID, filePath, caption, mediaType, replyToID string, viewOnce bool, mentions []string) (string, error)
+	SendButtonReply(ctx context.Context, chatJID, replyToID, buttonID, buttonText string) (string, error)
 	SendLocation(ctx context.Context, chatJID string, lat, lon float64, name, address string) (string, error)
 	SendContact(ctx context.Context, chatJID, contactName, contactPhone, contactOrg, replyToID string) (string, error)
 	SendPoll(ctx context.Context, chatJID, question string, options []string, maxChoices int) (string, error)
@@ -157,6 +165,8 @@ type Manager struct {
 	activeCalls map[string]activeCall
 	histWaiters map[chan struct{}]struct{}
 	evSubs      map[chan LiveEvent]struct{}
+	presences   map[string]presenceState
+	presWaiters map[string][]chan presenceState
 }
 
 func NewManager(sessionDBPath string, database *db.DB, logger *log.Logger) *Manager {
@@ -443,7 +453,7 @@ func (m *Manager) WaitForQR(ctx context.Context, timeout time.Duration) StatusSn
 	}
 }
 
-func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string) (string, error) {
+func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string, mentions []string) (string, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return "", fmt.Errorf("message text cannot be empty")
@@ -462,15 +472,30 @@ func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string)
 		return "", err
 	}
 	var waMsg *waE2E.Message
-	if rt := strings.TrimSpace(replyToID); rt != "" {
-		var orig *db.Message
-		if m.db != nil {
-			orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
+	var mentionJIDs []string
+	for _, raw := range mentions {
+		if j, pErr := parseTargetJID(m.db.ResolveLID(raw)); pErr == nil && !j.IsEmpty() {
+			mentionJIDs = append(mentionJIDs, j.ToNonAD().String())
+		}
+	}
+	if rt := strings.TrimSpace(replyToID); rt != "" || len(mentionJIDs) > 0 {
+		var ci *waE2E.ContextInfo
+		if rt != "" {
+			var orig *db.Message
+			if m.db != nil {
+				orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
+			}
+			ci = buildReplyContextInfo(target, cli.Store.ID.ToNonAD(), rt, orig)
+		} else {
+			ci = &waE2E.ContextInfo{}
+		}
+		if len(mentionJIDs) > 0 {
+			ci.MentionedJID = mentionJIDs
 		}
 		waMsg = &waE2E.Message{
 			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 				Text:        proto.String(text),
-				ContextInfo: buildReplyContextInfo(target, cli.Store.ID.ToNonAD(), rt, orig),
+				ContextInfo: ci,
 			},
 		}
 	} else {
@@ -664,9 +689,86 @@ func (m *Manager) handleEvent(rawEvt any) {
 		m.ingestHistorySync(ctx, evt)
 
 	case *events.Receipt:
-		if evt.Type == types.ReceiptTypeReadSelf || (evt.Type == types.ReceiptTypeRead && evt.IsFromMe) {
-			if chatJID := m.normalizeJID(ctx, evt.Chat, nil); chatJID != "" {
+		chatJID := m.normalizeJID(ctx, evt.Chat, nil)
+		if chatJID != "" {
+			if evt.Type == types.ReceiptTypeReadSelf || (evt.Type == types.ReceiptTypeRead && evt.IsFromMe) {
 				_ = m.db.SetChatUnread(ctx, chatJID, 0)
+			}
+			if len(evt.MessageIDs) > 0 && !evt.IsFromMe {
+				var st string
+				switch evt.Type {
+				case types.ReceiptTypeDelivered, types.ReceiptTypeSender:
+					st = "delivered"
+				case types.ReceiptTypeRead:
+					st = "read"
+				case types.ReceiptTypePlayed:
+					st = "played"
+				}
+				if st != "" {
+					ids := make([]string, len(evt.MessageIDs))
+					for i, id := range evt.MessageIDs {
+						ids[i] = string(id)
+					}
+					_ = m.db.UpdateReceiptStatus(ctx, chatJID, ids, st)
+				}
+			}
+		}
+
+	case *events.Star:
+		if evt.Action != nil && m.db != nil {
+			if chatJID := m.normalizeJID(ctx, evt.ChatJID, nil); chatJID != "" && evt.MessageID != "" {
+				_ = m.db.SetMessageStarred(ctx, chatJID, evt.MessageID, evt.Action.GetStarred())
+			}
+		}
+
+	case *events.Mute:
+		if evt.Action != nil && m.db != nil {
+			if chatJID := m.normalizeJID(ctx, evt.JID, nil); chatJID != "" {
+				var until int64
+				if evt.Action.GetMuted() {
+					until = normalizeMuteEnd(evt.Action.GetMuteEndTimestamp())
+					if until == 0 {
+						until = -1
+					}
+				}
+				_ = m.db.SetChatMuted(ctx, chatJID, until)
+			}
+		}
+
+	case *events.Pin:
+		if evt.Action != nil && m.db != nil {
+			if chatJID := m.normalizeJID(ctx, evt.JID, nil); chatJID != "" {
+				_ = m.db.SetChatPinned(ctx, chatJID, evt.Action.GetPinned())
+			}
+		}
+
+	case *events.Archive:
+		if evt.Action != nil && m.db != nil {
+			if chatJID := m.normalizeJID(ctx, evt.JID, nil); chatJID != "" {
+				_ = m.db.SetChatArchived(ctx, chatJID, evt.Action.GetArchived())
+			}
+		}
+
+	case *events.DeleteChat:
+		if m.db != nil {
+			if chatJID := m.normalizeJID(ctx, evt.JID, nil); chatJID != "" {
+				_ = m.db.DeleteChatLocal(ctx, chatJID)
+			}
+		}
+
+	case *events.ClearChat:
+		if m.db != nil {
+			if chatJID := m.normalizeJID(ctx, evt.JID, nil); chatJID != "" {
+				_ = m.db.ClearChatLocal(ctx, chatJID)
+			}
+		}
+
+	case *events.Presence:
+		if !evt.From.IsEmpty() {
+			jidStr := m.normalizeJID(ctx, evt.From, nil)
+			if jidStr != "" {
+				ps := presenceState{Online: !evt.Unavailable, LastSeen: evt.LastSeen, UpdatedAt: time.Now()}
+				m.recordPresence(jidStr, ps)
 			}
 		}
 
@@ -1107,11 +1209,17 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 		if resolvedChat == "" {
 			continue
 		}
+		unread := int(conv.GetUnreadCount())
+		if conv.GetMarkedAsUnread() && unread == 0 {
+			unread = 1
+		}
 		batch.Chats = append(batch.Chats, db.Chat{
 			JID: resolvedChat, Name: firstNonEmpty(conv.GetDisplayName(), conv.GetName()),
 			Phone: phoneOf(resolvedChat), LID: conv.GetLidJID(),
-			IsGroup: chatJID.Server == types.GroupServer, UnreadCount: int(conv.GetUnreadCount()),
-			Archived: conv.GetArchived(), LastMessageAt: int64(conv.GetLastMsgTimestamp()),
+			IsGroup: chatJID.Server == types.GroupServer, IsBusiness: conv.GetIsMarketingMessageThread(),
+			UnreadCount: unread, Archived: conv.GetArchived(),
+			Pinned: conv.GetPinned() > 0, MutedUntil: normalizeMuteEnd(int64(conv.GetMuteEndTime())),
+			LastMessageAt: int64(conv.GetLastMsgTimestamp()),
 		})
 		if cli == nil {
 			continue
@@ -1353,7 +1461,7 @@ func (m *Manager) applyProtocolEvent(ctx context.Context, evt *events.Message, l
 }
 
 func unwrapMessage(msg *waE2E.Message) *waE2E.Message {
-	for depth := 0; depth < 4 && msg != nil; depth++ {
+	for depth := 0; depth < 6 && msg != nil; depth++ {
 		switch {
 		case msg.GetEphemeralMessage().GetMessage() != nil:
 			msg = msg.GetEphemeralMessage().GetMessage()
@@ -1367,6 +1475,16 @@ func unwrapMessage(msg *waE2E.Message) *waE2E.Message {
 			msg = msg.GetDocumentWithCaptionMessage().GetMessage()
 		case msg.GetPollCreationMessageV4().GetMessage() != nil:
 			msg = msg.GetPollCreationMessageV4().GetMessage()
+		case msg.GetDeviceSentMessage().GetMessage() != nil:
+			msg = msg.GetDeviceSentMessage().GetMessage()
+		case msg.GetAssociatedChildMessage().GetMessage() != nil:
+			msg = msg.GetAssociatedChildMessage().GetMessage()
+		case msg.GetGroupMentionedMessage().GetMessage() != nil:
+			msg = msg.GetGroupMentionedMessage().GetMessage()
+		case msg.GetLottieStickerMessage().GetMessage() != nil:
+			msg = msg.GetLottieStickerMessage().GetMessage()
+		case msg.GetBotInvokeMessage().GetMessage() != nil:
+			msg = msg.GetBotInvokeMessage().GetMessage()
 		case msg.GetEditedMessage().GetMessage().GetProtocolMessage().GetEditedMessage() != nil:
 			msg = msg.GetEditedMessage().GetMessage().GetProtocolMessage().GetEditedMessage()
 		default:
@@ -1650,8 +1768,63 @@ func extractContent(msg *waE2E.Message) (msgType, body, caption, mime, filename,
 		return "sticker", "[Sticker]", "", sm.GetMimetype(), "", sm.GetContextInfo().GetStanzaID(),
 			mediaMeta{sm.GetDirectPath(), sm.GetMediaKey(), sm.GetFileEncSHA256(), sm.GetFileSHA256(), sm.GetFileLength()}, false
 	default:
+		if mt, b, capTxt, mi, fn, r2, mm, ok := extractRichContent(msg); ok {
+			return mt, b, capTxt, mi, fn, r2, mm, false
+		}
 		return "", "", "", "", "", "", mediaMeta{}, true
 	}
+}
+
+func normalizeMuteEnd(raw int64) int64 {
+	if raw < 0 {
+		return -1
+	}
+	if raw == 0 {
+		return 0
+	}
+	if raw > 1_000_000_000_000 {
+		return raw / 1000
+	}
+	return raw
+}
+
+func (m *Manager) recordPresence(jid string, ps presenceState) {
+	m.mu.Lock()
+	if m.presences == nil {
+		m.presences = make(map[string]presenceState)
+	}
+	m.presences[jid] = ps
+	waiters := m.presWaiters[jid]
+	delete(m.presWaiters, jid)
+	m.mu.Unlock()
+	for _, ch := range waiters {
+		select {
+		case ch <- ps:
+		default:
+		}
+	}
+}
+
+func (m *Manager) waitPresence(jid string) (chan presenceState, func()) {
+	ch := make(chan presenceState, 1)
+	m.mu.Lock()
+	if m.presWaiters == nil {
+		m.presWaiters = make(map[string][]chan presenceState)
+	}
+	m.presWaiters[jid] = append(m.presWaiters[jid], ch)
+	m.mu.Unlock()
+	cancel := func() {
+		m.mu.Lock()
+		list := m.presWaiters[jid]
+		for i, c := range list {
+			if c == ch {
+				m.presWaiters[jid] = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		m.mu.Unlock()
+	}
+	return ch, cancel
 }
 
 func parseTargetJID(raw string) (types.JID, error) {

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,11 +25,21 @@ import (
 )
 
 const (
-	Version            = "0.8.1"
+	Version            = "0.9.0"
 	maxPayloadRunes    = 12000
 	maxBatchChatsRead  = 5
+	maxBatchManage     = 25
 	maxInlineImageByte = 512 * 1024
 )
+
+// RateLimitSnapshot reports current outgoing send quota and spacing config.
+type RateLimitSnapshot struct {
+	Used      int    `json:"used"`
+	Limit     int    `json:"limit"`
+	Remaining int    `json:"remaining"`
+	DelayMS   int64  `json:"delay_ms"`
+	ResetAt   string `json:"reset_at,omitempty"`
+}
 
 // Tokens holds the two static Bearer tokens (full access vs read-only).
 type Tokens struct {
@@ -46,21 +57,50 @@ type Service struct {
 	fullSrv *sdkmcp.Server
 	roSrv   *sdkmcp.Server
 
-	mu            sync.Mutex
-	sends         []time.Time
-	lastSend      time.Time
-	arMu          sync.Mutex
-	autoReplyLast map[string]time.Time
+	mu              sync.Mutex
+	sends           []time.Time
+	lastSend        time.Time
+	sendDelay       time.Duration
+	maxSendsPerHour int
+	arMu            sync.Mutex
+	autoReplyLast   map[string]time.Time
 }
 
 func New(database *db.DB, ctrl wa.Controller, tokens Tokens, dataDir string) *Service {
 	if strings.TrimSpace(dataDir) == "" {
 		dataDir = filepath.Join(os.TempDir(), "waconnect")
 	}
-	s := &Service{db: database, ctrl: ctrl, tokens: tokens, dataDir: dataDir}
+	delay := 2 * time.Second
+	if raw := strings.TrimSpace(os.Getenv("WACONNECT_SEND_DELAY_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 0 && ms <= 60000 {
+			delay = time.Duration(ms) * time.Millisecond
+		}
+	}
+	maxPerHr := 15
+	if raw := strings.TrimSpace(os.Getenv("WACONNECT_MAX_SENDS_PER_HOUR")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 && n <= 500 {
+			maxPerHr = n
+		}
+	}
+	s := &Service{
+		db: database, ctrl: ctrl, tokens: tokens, dataDir: dataDir,
+		sendDelay: delay, maxSendsPerHour: maxPerHr,
+	}
 	s.fullSrv = s.buildServer(true)
 	s.roSrv = s.buildServer(false)
 	return s
+}
+
+// SetRateLimit overrides the minimum delay between sends and the hourly send cap.
+func (s *Service) SetRateLimit(delay time.Duration, maxPerHour int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if delay >= 0 && delay <= 60*time.Second {
+		s.sendDelay = delay
+	}
+	if maxPerHour >= 1 && maxPerHour <= 500 {
+		s.maxSendsPerHour = maxPerHour
+	}
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -191,7 +231,8 @@ func (s *Service) regResources(srv *sdkmcp.Server, mode string) {
 		snap := s.ctrl.Status()
 		b, _ := json.Marshal(map[string]any{
 			"state": snap.State, "paired": snap.Paired, "connected": snap.Connected,
-			"phone": snap.Phone, "push_name": snap.PushName, "mode": mode, "stats": s.db.Stats(ctx),
+			"phone": snap.Phone, "push_name": snap.PushName, "mode": mode,
+			"stats": s.db.Stats(ctx), "rate_limit": s.RateLimitStatus(),
 		})
 		return &sdkmcp.ReadResourceResult{
 			Contents: []*sdkmcp.ResourceContents{{URI: req.Params.URI, MIMEType: "application/json", Text: string(b)}},
@@ -367,9 +408,10 @@ func (s *Service) buildBriefText(ctx context.Context, mode string, hours int, on
 	if phone == "" {
 		phone = "-"
 	}
+	rl := s.RateLimitStatus()
 	var b strings.Builder
-	fmt.Fprintf(&b, "WA %s | paired=%v connected=%v | phone=%s | mode=%s | synced: %d chats, %d msgs, %d contacts, %d blocked\n",
-		snap.State, snap.Paired, snap.Connected, phone, mode,
+	fmt.Fprintf(&b, "WA %s | paired=%v connected=%v | phone=%s | mode=%s | quota=%d/%d | synced: %d chats, %d msgs, %d contacts, %d blocked\n",
+		snap.State, snap.Paired, snap.Connected, phone, mode, rl.Remaining, rl.Limit,
 		data.Stats.Chats, data.Stats.Messages, data.Stats.Contacts, data.Stats.BlockedChats)
 	if !snap.Paired {
 		b.WriteString("Next: Call wa_pair for an inline QR code (or wa_pair(phone='<country+digits>') for an 8-digit code).\n")
@@ -431,6 +473,13 @@ type chatArgs struct {
 	Query        string   `json:"query,omitempty"`
 	OnlyGroups   bool     `json:"only_groups,omitempty"`
 	OnlyDirect   bool     `json:"only_direct,omitempty"`
+	UnreadOnly   bool     `json:"unread_only,omitempty"`
+	Archived     *bool    `json:"archived,omitempty"`
+	MutedOnly    bool     `json:"muted_only,omitempty"`
+	PinnedOnly   bool     `json:"pinned_only,omitempty"`
+	BusinessOnly bool     `json:"business_only,omitempty"`
+	IncludeEmpty bool     `json:"include_empty,omitempty"`
+	Offset       int      `json:"offset,omitempty"`
 	Hours        int      `json:"hours,omitempty"`
 	After        string   `json:"after,omitempty"`
 	Before       string   `json:"before,omitempty"`
@@ -442,8 +491,8 @@ type chatArgs struct {
 func (s *Service) regChat(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_chat",
-		Description: "Read 1-5 chats (chat/chats[]; after/before: 24h,7d,today,YYYY-MM-DD; fetch_older=true pulls deeper history from phone), browse chats, or export to disk (export_format).",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"chat":{"type":"string"},"chats":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"only_groups":{"type":"boolean"},"only_direct":{"type":"boolean"},"hours":{"type":"integer"},"after":{"type":"string"},"before":{"type":"string"},"limit":{"type":"integer"},"fetch_older":{"type":"boolean"},"export_format":{"type":"string","enum":["md","json","jsonl","csv","txt"]}}}`),
+		Description: "Read 1-5 chats (fetch_older pulls deeper history), browse with filters/offset, or export (md/json/jsonl/csv/txt).",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"chat":{"type":"string"},"chats":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"only_groups":{"type":"boolean"},"only_direct":{"type":"boolean"},"unread_only":{"type":"boolean"},"archived":{"type":"boolean"},"muted_only":{"type":"boolean"},"pinned_only":{"type":"boolean"},"business_only":{"type":"boolean"},"include_empty":{"type":"boolean"},"offset":{"type":"integer"},"hours":{"type":"integer"},"after":{"type":"string"},"before":{"type":"string"},"limit":{"type":"integer"},"fetch_older":{"type":"boolean"},"export_format":{"type":"string","enum":["md","json","jsonl","csv","txt"]}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args chatArgs
@@ -517,9 +566,17 @@ func (s *Service) regChat(srv *sdkmcp.Server) {
 
 		if len(targets) == 0 {
 			q := strings.TrimSpace(args.Query)
-			chats, err := s.db.ListChats(ctx, db.ListFilter{
+			lim := clamp(args.Limit, 20, 100)
+			off := args.Offset
+			if off < 0 {
+				off = 0
+			}
+			chats, total, err := s.db.ListChatsPage(ctx, db.ListFilter{
 				Query: q, OnlyGroups: args.OnlyGroups, OnlyDirect: args.OnlyDirect,
-				OnlyNonEmpty: q == "", Limit: clamp(args.Limit, 20, 100),
+				OnlyUnread: args.UnreadOnly, Archived: args.Archived,
+				OnlyMuted: args.MutedOnly, OnlyPinned: args.PinnedOnly, OnlyBusiness: args.BusinessOnly,
+				OnlyNonEmpty: q == "" && !args.IncludeEmpty,
+				AfterTS:      afterTS, Offset: off, Limit: lim,
 			})
 			if err != nil {
 				return errResult(fmt.Sprintf("Failed to list chats: %v", err)), nil
@@ -528,24 +585,43 @@ func (s *Service) regChat(srv *sdkmcp.Server) {
 			if q != "" {
 				contacts, _ = s.db.ResolveContact(ctx, q, 10)
 			}
+			nowUnix := now.Unix()
 			var b strings.Builder
-			fmt.Fprintf(&b, "Chats (%d):\n<whatsapp_messages>\n", len(chats))
-			for _, c := range chats {
-				tag := "DM"
-				if c.IsGroup {
-					tag = "group"
+			if total > len(chats) || off > 0 {
+				start := off + 1
+				if len(chats) == 0 {
+					start = 0
 				}
-				unread := ""
+				fmt.Fprintf(&b, "Chats (%d-%d of %d):\n<whatsapp_messages>\n", start, off+len(chats), total)
+			} else {
+				fmt.Fprintf(&b, "Chats (%d):\n<whatsapp_messages>\n", len(chats))
+			}
+			for _, c := range chats {
+				tags := []string{"DM"}
+				if c.IsGroup {
+					tags[0] = "group"
+				} else if c.IsBusiness {
+					tags = append(tags, "biz")
+				}
 				if c.UnreadCount > 0 {
-					unread = fmt.Sprintf(", unread:%d", c.UnreadCount)
+					tags = append(tags, fmt.Sprintf("unread:%d", c.UnreadCount))
+				}
+				if c.Pinned {
+					tags = append(tags, "pinned")
+				}
+				if c.MutedUntil < 0 || c.MutedUntil > nowUnix {
+					tags = append(tags, "muted")
+				}
+				if c.Archived {
+					tags = append(tags, "archived")
 				}
 				who := "Them"
 				if c.LastMessageFromMe {
 					who = "Me"
 				}
 				prev := db.RedactOTP(truncateRunes(strings.TrimSpace(c.LastMessageText), 90))
-				fmt.Fprintf(&b, "- %s [%s%s] [%s] %s: %s\n",
-					fmtChatLabel(c.Name, c.JID), tag, unread, fmtCompactTime(c.LastMessageAt, now), who, prev)
+				fmt.Fprintf(&b, "- %s [%s] [%s] %s: %s\n",
+					fmtChatLabel(c.Name, c.JID), strings.Join(tags, ", "), fmtCompactTime(c.LastMessageAt, now), who, prev)
 			}
 			if len(contacts) > 0 {
 				fmt.Fprintf(&b, "\nContacts matching %q (%d):\n", q, len(contacts))
@@ -700,6 +776,8 @@ type searchArgs struct {
 	Chat            string `json:"chat,omitempty"`
 	Sender          string `json:"sender,omitempty"`
 	MsgType         string `json:"msg_type,omitempty"`
+	StarredOnly     bool   `json:"starred_only,omitempty"`
+	FromMe          *bool  `json:"from_me,omitempty"`
 	After           string `json:"after,omitempty"`
 	Before          string `json:"before,omitempty"`
 	ContextMessages int    `json:"context_messages,omitempty"`
@@ -709,8 +787,8 @@ type searchArgs struct {
 func (s *Service) regSearch(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_search",
-		Description: "FTS5 search (text, captions, filenames) + filters; context_messages=1..5.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"chat":{"type":"string"},"sender":{"type":"string"},"msg_type":{"type":"string","enum":["text","voice_note","audio","document","image","video","sticker","contact","call","link","poll","location"]},"after":{"type":"string"},"before":{"type":"string"},"context_messages":{"type":"integer"},"limit":{"type":"integer"}}}`),
+		Description: "FTS5 search (text/captions/filenames) + filters (starred_only, from_me, msg_type, context_messages=1..5).",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"chat":{"type":"string"},"sender":{"type":"string"},"msg_type":{"type":"string","enum":["text","voice_note","audio","document","image","video","sticker","contact","call","link","poll","location","template","event"]},"starred_only":{"type":"boolean"},"from_me":{"type":"boolean"},"after":{"type":"string"},"before":{"type":"string"},"context_messages":{"type":"integer"},"limit":{"type":"integer"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args searchArgs
@@ -755,6 +833,7 @@ func (s *Service) regSearch(srv *sdkmcp.Server) {
 		}
 		rawHits, err := s.db.SearchMessages(ctx, db.SearchOptions{
 			Query: args.Query, ChatJID: chatJID, Sender: args.Sender, MsgType: args.MsgType,
+			StarredOnly: args.StarredOnly, FromMe: args.FromMe,
 			AfterTS: afterTS, BeforeTS: beforeTS, ContextMessages: args.ContextMessages, Limit: limit,
 		})
 		if err != nil {
@@ -859,6 +938,9 @@ type sendArgs struct {
 	Chat             string   `json:"chat"`
 	Body             string   `json:"body,omitempty"`
 	ReplyToID        string   `json:"reply_to_id,omitempty"`
+	Mentions         []string `json:"mentions,omitempty"`
+	ButtonID         string   `json:"button_id,omitempty"`
+	ButtonText       string   `json:"button_text,omitempty"`
 	ReactEmoji       string   `json:"react_emoji,omitempty"`
 	FilePath         string   `json:"file_path,omitempty"`
 	Caption          string   `json:"caption,omitempty"`
@@ -886,8 +968,8 @@ type sendArgs struct {
 func (s *Service) regSend(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_send",
-		Description: "Send or schedule (send_at) text/media/sticker/view-once/location/contact/poll/vote/forward/react or edit/delete (confirm first).",
-		InputSchema: json.RawMessage(`{"type":"object","required":["chat"],"properties":{"chat":{"type":"string"},"body":{"type":"string"},"reply_to_id":{"type":"string"},"react_emoji":{"type":"string"},"file_path":{"type":"string"},"caption":{"type":"string"},"media_type":{"type":"string","enum":["image","video","audio","voice_note","sticker","document"]},"view_once":{"type":"boolean"},"latitude":{"type":"number"},"longitude":{"type":"number"},"location_name":{"type":"string"},"address":{"type":"string"},"contact_name":{"type":"string"},"contact_phone":{"type":"string"},"contact_org":{"type":"string"},"poll_question":{"type":"string"},"poll_options":{"type":"array","items":{"type":"string"}},"poll_max_choices":{"type":"integer"},"poll_message_id":{"type":"string"},"vote_options":{"type":"array","items":{"type":"string"}},"forward_from_chat":{"type":"string"},"forward_message_id":{"type":"string"},"send_at":{"type":"string"},"edit_message_id":{"type":"string"},"delete_message_id":{"type":"string"}}}`),
+		Description: "Send/schedule text(@mentions)/button-reply/media/sticker/view-once/location/contact/poll/vote/forward/react/edit/delete.",
+		InputSchema: json.RawMessage(`{"type":"object","required":["chat"],"properties":{"chat":{"type":"string"},"body":{"type":"string"},"reply_to_id":{"type":"string"},"mentions":{"type":"array","items":{"type":"string"}},"button_id":{"type":"string"},"button_text":{"type":"string"},"react_emoji":{"type":"string"},"file_path":{"type":"string"},"caption":{"type":"string"},"media_type":{"type":"string","enum":["image","video","audio","voice_note","sticker","document"]},"view_once":{"type":"boolean"},"latitude":{"type":"number"},"longitude":{"type":"number"},"location_name":{"type":"string"},"address":{"type":"string"},"contact_name":{"type":"string"},"contact_phone":{"type":"string"},"contact_org":{"type":"string"},"poll_question":{"type":"string"},"poll_options":{"type":"array","items":{"type":"string"}},"poll_max_choices":{"type":"integer"},"poll_message_id":{"type":"string"},"vote_options":{"type":"array","items":{"type":"string"}},"forward_from_chat":{"type":"string"},"forward_message_id":{"type":"string"},"send_at":{"type":"string"},"edit_message_id":{"type":"string"},"delete_message_id":{"type":"string"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args sendArgs
@@ -1040,9 +1122,26 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			s.recordSend()
 			return textResult(fmt.Sprintf("Sent contact %q (%s) to %s (id:%s)", args.ContactName, args.ContactPhone, label, id)), nil
 
+		case strings.TrimSpace(args.ButtonID) != "" || strings.TrimSpace(args.ButtonText) != "":
+			id, err := s.ctrl.SendButtonReply(ctx, exact.JID, args.ReplyToID, args.ButtonID, args.ButtonText)
+			if err != nil {
+				return errResult(fmt.Sprintf("Button reply failed: %v", err)), nil
+			}
+			s.recordSend()
+			btnLabel := firstNonEmpty(args.ButtonText, args.ButtonID)
+			return textResult(fmt.Sprintf("Clicked button %q in %s (id:%s)", btnLabel, label, id)), nil
+
 		case strings.TrimSpace(args.FilePath) != "":
+			var mentions []string
+			if len(args.Mentions) > 0 {
+				var mErr string
+				mentions, mErr = s.resolveParticipantsStrict(args.Mentions)
+				if mErr != "" {
+					return errResult(mErr), nil
+				}
+			}
 			capText := firstNonEmpty(args.Caption, args.Body)
-			id, err := s.ctrl.SendMedia(ctx, exact.JID, args.FilePath, capText, args.MediaType, args.ReplyToID, args.ViewOnce)
+			id, err := s.ctrl.SendMedia(ctx, exact.JID, args.FilePath, capText, args.MediaType, args.ReplyToID, args.ViewOnce, mentions)
 			if err != nil {
 				return errResult(fmt.Sprintf("Media send failed: %v", err)), nil
 			}
@@ -1080,7 +1179,15 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			return textResult(fmt.Sprintf("Sent poll %q to %s (id:%s)", args.PollQuestion, label, id)), nil
 
 		default:
-			id, err := s.ctrl.SendText(ctx, exact.JID, args.Body, args.ReplyToID)
+			var mentions []string
+			if len(args.Mentions) > 0 {
+				var mErr string
+				mentions, mErr = s.resolveParticipantsStrict(args.Mentions)
+				if mErr != "" {
+					return errResult(mErr), nil
+				}
+			}
+			id, err := s.ctrl.SendText(ctx, exact.JID, args.Body, args.ReplyToID, mentions)
 			if err != nil {
 				return errResult(fmt.Sprintf("Send failed: %v", err)), nil
 			}
@@ -1095,9 +1202,11 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 type manageArgs struct {
 	Action       string   `json:"action"`
 	Chat         string   `json:"chat,omitempty"`
+	Chats        []string `json:"chats,omitempty"`
 	Subgroup     string   `json:"subgroup,omitempty"`
 	MessageID    string   `json:"message_id,omitempty"`
 	FromMe       bool     `json:"from_me,omitempty"`
+	DeleteMedia  bool     `json:"delete_media,omitempty"`
 	Duration     string   `json:"duration,omitempty"`
 	Name         string   `json:"name,omitempty"`
 	Description  string   `json:"description,omitempty"`
@@ -1117,8 +1226,8 @@ type manageArgs struct {
 func (s *Service) regManage(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_manage",
-		Description: "Manage chats, groups, communities, channels, statuses, privacy, profile photo, auto-replies, schedules, or reject calls.",
-		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["mark_read","mark_unread","mark_played","archive","unarchive","mute","unmute","pin","unpin","star","unstar","disappearing","typing","profile_pic","check_whatsapp","blocklist","block_contact","unblock_contact","set_about","set_profile_photo","privacy_get","privacy_set","call_reject","schedule_list","schedule_cancel","autoreply_list","autoreply_add","autoreply_toggle","autoreply_delete","status_list","status_post","channel_list","channel_preview","channel_messages","channel_follow","channel_unfollow","channel_mute","channel_unmute","channel_react","channel_create","channel_post","group_info","group_create","group_preview_invite","group_join","group_rename","group_description","group_photo","group_announce","group_locked","group_approval","group_requests","group_approve","group_reject","group_add","group_remove","group_promote","group_demote","group_invite_link","group_leave","community_subgroups","community_link","community_unlink"]},"chat":{"type":"string"},"subgroup":{"type":"string"},"message_id":{"type":"string"},"from_me":{"type":"boolean"},"duration":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"invite_link":{"type":"string"},"file_path":{"type":"string"},"enabled":{"type":"boolean"},"text":{"type":"string"},"call_id":{"type":"string"},"server_id":{"type":"integer"},"emoji":{"type":"string"},"limit":{"type":"integer"},"participants":{"type":"array","items":{"type":"string"}},"phones":{"type":"array","items":{"type":"string"}},"reset_invite":{"type":"boolean"}}}`),
+		Description: "Manage chat(s)/groups/communities/channels/statuses/profiles/presence/privacy/auto-replies/schedules/calls.",
+		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["mark_read","mark_unread","mark_played","archive","unarchive","mute","unmute","pin","unpin","star","unstar","delete_chat","clear_chat","disappearing","typing","profile_pic","user_info","business_profile","presence","check_whatsapp","blocklist","block_contact","unblock_contact","set_about","set_push_name","set_profile_photo","privacy_get","privacy_set","call_reject","schedule_list","schedule_cancel","autoreply_list","autoreply_add","autoreply_toggle","autoreply_delete","status_list","status_post","channel_list","channel_preview","channel_messages","channel_follow","channel_unfollow","channel_mute","channel_unmute","channel_react","channel_create","channel_post","group_info","group_create","group_preview_invite","group_join","group_rename","group_description","group_photo","group_announce","group_locked","group_approval","group_requests","group_approve","group_reject","group_add","group_remove","group_promote","group_demote","group_invite_link","group_leave","community_subgroups","community_link","community_unlink"]},"chat":{"type":"string"},"chats":{"type":"array","items":{"type":"string"}},"subgroup":{"type":"string"},"message_id":{"type":"string"},"from_me":{"type":"boolean"},"delete_media":{"type":"boolean"},"duration":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"invite_link":{"type":"string"},"file_path":{"type":"string"},"enabled":{"type":"boolean"},"text":{"type":"string"},"call_id":{"type":"string"},"server_id":{"type":"integer"},"emoji":{"type":"string"},"limit":{"type":"integer"},"participants":{"type":"array","items":{"type":"string"}},"phones":{"type":"array","items":{"type":"string"}},"reset_invite":{"type":"boolean"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args manageArgs
@@ -1351,7 +1460,7 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 
 		// Actions that don't require an existing `chat` target.
 		switch action {
-		case "check_whatsapp", "blocklist", "set_about", "privacy_get", "privacy_set", "set_profile_photo":
+		case "check_whatsapp", "blocklist", "set_about", "set_push_name", "privacy_get", "privacy_set", "set_profile_photo":
 			out, err := s.ctrl.ManageChat(ctx, wa.ManageChatReq{
 				Action: action, Phones: args.Phones, Name: args.Name, Text: args.Text, FilePath: args.FilePath,
 			})
@@ -1388,9 +1497,71 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			return textResult(out), nil
 		}
 
+		// Batch chat actions via chats[] (up to 25 targets in 1 call).
+		if len(args.Chats) > 0 && !strings.HasPrefix(action, "group_") && !strings.HasPrefix(action, "community_") {
+			targets := make([]string, 0, len(args.Chats)+1)
+			if t := strings.TrimSpace(args.Chat); t != "" {
+				targets = append(targets, t)
+			}
+			for _, c := range args.Chats {
+				if t := strings.TrimSpace(c); t != "" {
+					targets = append(targets, t)
+				}
+			}
+			if len(targets) > maxBatchManage {
+				targets = targets[:maxBatchManage]
+			}
+			okCount, errCount := 0, 0
+			var b strings.Builder
+			var lines []string
+			allowDirectJID := action == "block_contact" || action == "unblock_contact" ||
+				action == "user_info" || action == "business_profile" || action == "presence" || action == "profile_pic"
+			for _, tgt := range targets {
+				if s.db.IsBlocked(tgt) {
+					errCount++
+					lines = append(lines, fmt.Sprintf("- %s: error (blocked by privacy firewall)", tgt))
+					continue
+				}
+				exact, cands := s.db.ResolveChat(tgt)
+				resolvedJID := ""
+				if exact != nil {
+					resolvedJID = exact.JID
+				} else if len(cands) > 0 {
+					errCount++
+					lines = append(lines, fmt.Sprintf("- %s: error (ambiguous chat — pass exact JID)", tgt))
+					continue
+				} else if allowDirectJID && (strings.Contains(tgt, "@") || len(digitsOnly(tgt)) >= 7) {
+					resolvedJID = tgt
+				} else {
+					errCount++
+					lines = append(lines, fmt.Sprintf("- %s: error (no matching chat)", tgt))
+					continue
+				}
+				if s.db.IsBlocked(resolvedJID) {
+					errCount++
+					lines = append(lines, fmt.Sprintf("- %s: error (blocked by privacy firewall)", resolvedJID))
+					continue
+				}
+				out, err := s.ctrl.ManageChat(ctx, wa.ManageChatReq{
+					Action: action, ChatJID: resolvedJID, MessageID: args.MessageID,
+					FromMe: args.FromMe, Duration: args.Duration, Text: args.Text,
+					CallID: args.CallID, DeleteMedia: args.DeleteMedia,
+				})
+				if err != nil {
+					errCount++
+					lines = append(lines, fmt.Sprintf("- %s: error (%v)", resolvedJID, err))
+				} else {
+					okCount++
+					lines = append(lines, "- "+strings.ReplaceAll(strings.TrimSpace(out), "\n", " | "))
+				}
+			}
+			fmt.Fprintf(&b, "Batch %s (%d ok, %d errors):\n%s", action, okCount, errCount, strings.Join(lines, "\n"))
+			return textResult(b.String()), nil
+		}
+
 		target := strings.TrimSpace(args.Chat)
 		if target == "" {
-			return errResult(fmt.Sprintf("Parameter `chat` is required for action=%q.", action)), nil
+			return errResult(fmt.Sprintf("Parameter `chat` (or `chats[]`) is required for action=%q.", action)), nil
 		}
 		if s.db.IsBlocked(target) {
 			return errResult(fmt.Sprintf("Chat %q is blocked by the privacy firewall.", target)), nil
@@ -1400,9 +1571,11 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			return textResult(formatAmbiguous("chat", target, candidates, time.Now())), nil
 		}
 		resolvedJID := ""
+		allowDirectJID := action == "block_contact" || action == "unblock_contact" ||
+			action == "user_info" || action == "business_profile" || action == "presence" || action == "profile_pic"
 		if exact != nil {
 			resolvedJID = exact.JID
-		} else if (action == "block_contact" || action == "unblock_contact") && (strings.Contains(target, "@") || len(digitsOnly(target)) >= 7) {
+		} else if allowDirectJID && (strings.Contains(target, "@") || len(digitsOnly(target)) >= 7) {
 			resolvedJID = target
 		} else {
 			return errResult(fmt.Sprintf("No chat matched %q. Call wa_chat(query=%q) to list matching chats.", target, target)), nil
@@ -1469,7 +1642,7 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 		out, err := s.ctrl.ManageChat(ctx, wa.ManageChatReq{
 			Action: action, ChatJID: resolvedJID, MessageID: args.MessageID,
 			FromMe: fromMe, SenderJID: senderJID, Duration: args.Duration,
-			Text: args.Text, CallID: args.CallID,
+			Text: args.Text, CallID: args.CallID, DeleteMedia: args.DeleteMedia,
 		})
 		if err != nil {
 			return errResult(err.Error()), nil
@@ -1625,12 +1798,44 @@ func (s *Service) regFirewall(srv *sdkmcp.Server) {
 	})
 }
 
+func (s *Service) RateLimitStatus() RateLimitSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-1 * time.Hour)
+	kept := s.sends[:0]
+	for _, ts := range s.sends {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	s.sends = kept
+	limit := s.maxSendsPerHour
+	if limit <= 0 {
+		limit = 15
+	}
+	rem := limit - len(kept)
+	if rem < 0 {
+		rem = 0
+	}
+	snap := RateLimitSnapshot{
+		Used:      len(kept),
+		Limit:     limit,
+		Remaining: rem,
+		DelayMS:   s.sendDelay.Milliseconds(),
+	}
+	if len(kept) > 0 {
+		snap.ResetAt = kept[0].Add(1 * time.Hour).Format(time.RFC3339)
+	}
+	return snap
+}
+
 func (s *Service) canSend() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	if !s.lastSend.IsZero() && now.Sub(s.lastSend) < 2*time.Second {
-		return fmt.Errorf("rate limited: wait 2 seconds between sends")
+	if s.sendDelay > 0 && !s.lastSend.IsZero() && now.Sub(s.lastSend) < s.sendDelay {
+		return fmt.Errorf("rate limited: wait %s between sends", s.sendDelay)
 	}
 	cutoff := now.Add(-1 * time.Hour)
 	kept := s.sends[:0]
@@ -1640,8 +1845,13 @@ func (s *Service) canSend() error {
 		}
 	}
 	s.sends = kept
-	if len(kept) >= 15 {
-		return fmt.Errorf("hourly send cap reached (15/hr)")
+	limit := s.maxSendsPerHour
+	if limit <= 0 {
+		limit = 15
+	}
+	if len(kept) >= limit {
+		resetAt := kept[0].Add(1 * time.Hour).Local().Format("15:04")
+		return fmt.Errorf("hourly send cap reached (%d/%d used; next slot resets at %s)", len(kept), limit, resetAt)
 	}
 	return nil
 }
@@ -2025,6 +2235,14 @@ func fmtCompactMsg(m db.Message, now time.Time, includeChat bool, maxRunes int, 
 			b.WriteString(m.ReplyToID)
 			b.WriteByte(')')
 		}
+	}
+	if m.Starred {
+		b.WriteString(" ★")
+	}
+	if m.FromMe && m.ReceiptStatus != "" && m.ReceiptStatus != "sent" {
+		b.WriteString(" [")
+		b.WriteString(m.ReceiptStatus)
+		b.WriteByte(']')
 	}
 	b.WriteString(" (id:")
 	b.WriteString(m.ID)

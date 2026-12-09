@@ -4,6 +4,23 @@ All notable changes to `waconnect` are documented in this file.
 
 The release workflow automatically publishes the matching version section below as the GitHub Release notes (and falls back to categorized commit notes if a tag has no entry here yet).
 
+## [v0.9.0] — Business Templates, Interactive Buttons, Chat Cleanup, Batch Actions, Rich Filters & Quota Visibility
+
+### Business Messages & Sync
+- **Business template & interactive message parsing:** Full ingestion for `TemplateMessage` (hydrated & four-row templates with image/video/document headers and quick-reply/URL/call buttons), `InteractiveMessage` (NativeFlow JSON buttons, Carousels, Shop/Collection cards), `ButtonsMessage`, `ListMessage`, interactive replies, `LiveLocationMessage`, `EventMessage`, `ProductMessage`, `OrderMessage`, and `HighlyStructuredMessage` — fixing blank/0-message business chats.
+- **Extra message unwrapping & chat metadata sync:** Unwraps `DeviceSentMessage`, `AssociatedChildMessage`, `GroupMentionedMessage`, `LottieStickerMessage`, and `BotInvokeMessage`; syncs `pinned`, `muted_until`, `is_business`, and `marked_as_unread` from WhatsApp history sync and real-time appstate events.
+
+### Chat Cleanup, Profiles, Presence & Batch Control
+- **Delete & clear chats (`wa_manage`):** Added native WhatsApp `delete_chat` and `clear_chat` (with optional `delete_media=true`) syncing via appstate and cleaning local SQLite.
+- **Business profile, user About & presence (`wa_manage`):** Added `user_info` / `business_profile` (verified brand name, category, address, email, website, hours, and user About/bio — with automatic `business_name` backfill), `presence` (online/last-seen lookup), and `set_push_name` (update own WhatsApp display name).
+- **Batch actions (`wa_manage`):** Pass `chats[]` (up to 25 chats per call) for bulk `mark_read`, `mark_unread`, `archive`, `unarchive`, `mute`, `unmute`, `pin`, `unpin`, `delete_chat`, `clear_chat`, `block_contact`, `unblock_contact`, `user_info`, `business_profile`, and `profile_pic` (while still enforcing the privacy firewall per chat).
+
+### Messaging, Receipts & Filters
+- **Interactive button clicks & group `@mentions` (`wa_send`):** Click business quick-reply/list/button menus via `button_id`/`button_text` (e.g. "Stop promotions") and attach native group `@mentions` via `mentions[]` on text and media sends.
+- **Delivery/read receipts & star state:** Track outgoing `sent`/`delivered`/`read`/`played` receipts and message star state (`★`) in SQLite schema v8 and render them inline in `wa_chat`.
+- **Rich browse & search filters:** Added `unread_only` (including 0-message unread chats), `archived`, `muted_only`, `pinned_only`, `business_only`, `include_empty`, and `offset` pagination to `wa_chat`; added `starred_only`, `from_me`, and `msg_type="template"|"event"` to `wa_search`.
+- **Configurable rate limits & CLI parity:** Added `WACONNECT_SEND_DELAY_MS`, `WACONNECT_MAX_SENDS_PER_HOUR`, `waconnect serve --send-delay / --max-sends-per-hour`, live `rate_limit` quota in `whatsapp://status` / `wa_brief`, and `waconnect schedule add` CLI subcommand.
+
 ## [v0.8.1] — Multi-Profile Daemon Isolation, Stable Ports & Self-Healing Stdio
 
 ### Multi-Account Profile Isolation

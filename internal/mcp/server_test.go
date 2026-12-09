@@ -63,13 +63,16 @@ func (m *mockWA) EmitEvent(ev wa.LiveEvent) {
 	}
 }
 
-func (m *mockWA) SendText(_ context.Context, chatJID, text, _ string) (string, error) {
+func (m *mockWA) SendText(_ context.Context, chatJID, text, _ string, mentions []string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sendErr != nil {
 		return "", m.sendErr
 	}
 	m.sent = append(m.sent, struct{ JID, Text string }{chatJID, text})
+	if len(mentions) > 0 {
+		m.actions = append(m.actions, "mentions:"+chatJID+":"+strings.Join(mentions, ","))
+	}
 	return "mock_msg_1", nil
 }
 
@@ -80,7 +83,7 @@ func (m *mockWA) SendReaction(_ context.Context, chatJID, targetMsgID, emoji str
 	return "mock_react_1", nil
 }
 
-func (m *mockWA) SendMedia(_ context.Context, chatJID, filePath, _, mediaType, _ string, viewOnce bool) (string, error) {
+func (m *mockWA) SendMedia(_ context.Context, chatJID, filePath, _, mediaType, _ string, viewOnce bool, mentions []string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	tag := "media:" + chatJID + ":" + filepath.Base(filePath)
@@ -90,8 +93,18 @@ func (m *mockWA) SendMedia(_ context.Context, chatJID, filePath, _, mediaType, _
 	if viewOnce {
 		tag += ":view_once"
 	}
+	if len(mentions) > 0 {
+		tag += ":mentions=" + strings.Join(mentions, ",")
+	}
 	m.actions = append(m.actions, tag)
 	return "mock_media_1", nil
+}
+
+func (m *mockWA) SendButtonReply(_ context.Context, chatJID, replyToID, buttonID, buttonText string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "button_reply:"+chatJID+":"+replyToID+":"+buttonID+":"+buttonText)
+	return "mock_btn_1", nil
 }
 
 func (m *mockWA) SendLocation(_ context.Context, chatJID string, lat, lon float64, _, _ string) (string, error) {
@@ -1046,6 +1059,113 @@ func TestHealthzDataDirAndStdioMultiProfileRecovery(t *testing.T) {
 	}
 	if ensuredMismatch != 1 || !strings.Contains(outMismatch.String(), "wa_brief") {
 		t.Fatalf("expected ensureDaemon recovery on cross-profile 401, count=%d out=%s", ensuredMismatch, outMismatch.String())
+	}
+}
+
+func TestV9BrowseFiltersMentionsButtonsBatchAndRateLimitQuota(t *testing.T) {
+	t.Setenv("WACONNECT_SEND_DELAY_MS", "0")
+	t.Setenv("WACONNECT_MAX_SENDS_PER_HOUR", "20")
+	ts, d, mwa, tokens := setupTestServer(t, true)
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Contacts: []db.Contact{
+			{JID: "917777000001@s.whatsapp.net", Phone: "917777000001", BusinessName: "Swiggy Offers"},
+		},
+		Chats: []db.Chat{
+			{JID: "917777000001@s.whatsapp.net", Name: "Swiggy Offers", Phone: "917777000001", UnreadCount: 2, LastMessageAt: 0},
+			{JID: "917777000002@s.whatsapp.net", Name: "Archived Promo", Phone: "917777000002", Archived: true, MutedUntil: -1, LastMessageAt: now - 30},
+		},
+		Messages: []db.Message{
+			{ChatJID: "919876543210@s.whatsapp.net", ID: "m_star", SenderJID: "919876543210@s.whatsapp.net", SenderName: "Rahul Sharma", Timestamp: now - 5, MsgType: "template", Body: "Offer [Button: Stop promotions (id:stop_1)]", Starred: true},
+			{ChatJID: "919876543210@s.whatsapp.net", ID: "m_sent_read", SenderJID: "me", FromMe: true, Timestamp: now - 2, MsgType: "text", Body: "Sounds good", ReceiptStatus: "read"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. wa_chat unread_only & business_only & archived & pagination
+	unrRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_chat", map[string]any{"unread_only": true})
+	if err != nil || unrRes.IsError || !strings.Contains(extractText(unrRes), "Swiggy Offers") {
+		t.Fatalf("unread_only failed: err=%v body=%s", err, extractText(unrRes))
+	}
+	bizRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_chat", map[string]any{"business_only": true})
+	if err != nil || bizRes.IsError || !strings.Contains(extractText(bizRes), "Swiggy Offers") {
+		t.Fatalf("business_only failed: err=%v body=%s", err, extractText(bizRes))
+	}
+	archRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_chat", map[string]any{"archived": true, "muted_only": true})
+	if err != nil || archRes.IsError || !strings.Contains(extractText(archRes), "Archived Promo") {
+		t.Fatalf("archived+muted_only failed: err=%v body=%s", err, extractText(archRes))
+	}
+
+	// 2. Star indicator (★) and delivery/read receipt indicator ([read]) in wa_chat
+	threadRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_chat", map[string]any{"chat": "Rahul Sharma", "limit": 10})
+	threadTxt := extractText(threadRes)
+	if err != nil || !strings.Contains(threadTxt, "★") || !strings.Contains(threadTxt, "[read]") {
+		t.Fatalf("expected star and [read] indicators in thread, got:\n%s", threadTxt)
+	}
+
+	// 3. wa_search starred_only, from_me, msg_type="template"
+	starRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_search", map[string]any{"starred_only": true, "msg_type": "template"})
+	if err != nil || starRes.IsError || !strings.Contains(extractText(starRes), "Stop promotions") {
+		t.Fatalf("starred_only template search failed: err=%v body=%s", err, extractText(starRes))
+	}
+	meRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_search", map[string]any{"from_me": true, "query": "Sounds good"})
+	if err != nil || meRes.IsError || !strings.Contains(extractText(meRes), "Sounds good") {
+		t.Fatalf("from_me search failed: err=%v body=%s", err, extractText(meRes))
+	}
+
+	// 4. wa_send with @mentions and interactive button click (back-to-back works with WACONNECT_SEND_DELAY_MS=0!)
+	mentRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "body": "Hi @Rahul", "mentions": []string{"Rahul Sharma"},
+	})
+	if err != nil || mentRes.IsError {
+		t.Fatalf("mentions send failed: err=%v body=%s", err, extractText(mentRes))
+	}
+	btnRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "reply_to_id": "m_star", "button_id": "stop_1", "button_text": "Stop promotions",
+	})
+	if err != nil || btnRes.IsError || !strings.Contains(extractText(btnRes), `Clicked button "Stop promotions"`) {
+		t.Fatalf("button reply failed: err=%v body=%s", err, extractText(btnRes))
+	}
+	joinedActions := strings.Join(mwa.actions, "\n")
+	if !strings.Contains(joinedActions, "mentions:919876543210@s.whatsapp.net:919876543210@s.whatsapp.net") ||
+		!strings.Contains(joinedActions, "button_reply:919876543210@s.whatsapp.net:m_star:stop_1:Stop promotions") {
+		t.Fatalf("expected mentions + button_reply actions, got:\n%s", joinedActions)
+	}
+
+	// 5. whatsapp://status includes live rate_limit quota (2 used / 20 limit / 18 remaining)
+	statusRaw, err := mcp.ReadResource(ctx, ts.URL+"/mcp", tokens.Full, "whatsapp://status")
+	if err != nil || !strings.Contains(statusRaw, `"used":2`) || !strings.Contains(statusRaw, `"limit":20`) || !strings.Contains(statusRaw, `"remaining":18`) {
+		t.Fatalf("expected rate_limit quota in whatsapp://status, got: %s (err=%v)", statusRaw, err)
+	}
+
+	// 6. wa_manage new actions + batch chats[] respecting firewall
+	for _, tc := range []struct {
+		action string
+		args   map[string]any
+		want   string
+	}{
+		{"delete_chat", map[string]any{"action": "delete_chat", "chat": "Swiggy Offers"}, "ok:delete_chat"},
+		{"clear_chat", map[string]any{"action": "clear_chat", "chat": "Archived Promo"}, "ok:clear_chat"},
+		{"business_profile", map[string]any{"action": "business_profile", "chat": "917777000001@s.whatsapp.net"}, "ok:business_profile"},
+		{"presence", map[string]any{"action": "presence", "chat": "Rahul Sharma"}, "ok:presence"},
+		{"set_push_name", map[string]any{"action": "set_push_name", "name": "Anand"}, "ok:set_push_name"},
+	} {
+		r, e := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", tc.args)
+		if e != nil || r.IsError || !strings.Contains(extractText(r), tc.want) {
+			t.Fatalf("wa_manage(%s) failed: err=%v isErr=%v body=%s", tc.action, e, r != nil && r.IsError, extractText(r))
+		}
+	}
+
+	batchRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "mark_read",
+		"chats":  []string{"Rahul Sharma", "911111111111@s.whatsapp.net"}, // second is firewall-blocked!
+	})
+	batchTxt := extractText(batchRes)
+	if err != nil || batchRes.IsError || !strings.Contains(batchTxt, "1 ok, 1 errors") || !strings.Contains(batchTxt, "privacy firewall") {
+		t.Fatalf("batch wa_manage failed: err=%v body=%s", err, batchTxt)
 	}
 }
 

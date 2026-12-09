@@ -100,6 +100,8 @@ func cmdServe(args []string) error {
 	profile := fs.String("profile", "", "Account profile name (default ~/.waconnect, named ~/.waconnect/profiles/<name>)")
 	addr := fs.String("addr", "", "Loopback bind address (default 127.0.0.1:18742)")
 	webhook := fs.String("webhook-url", "", "Optional webhook URL for HMAC-signed live WhatsApp event push (or WACONNECT_WEBHOOK_URL)")
+	sendDelay := fs.Duration("send-delay", -1, "Minimum delay between sends (default 2s, or WACONNECT_SEND_DELAY_MS)")
+	maxPerHr := fs.Int("max-sends-per-hour", 0, "Hourly send cap (default 15, or WACONNECT_MAX_SENDS_PER_HOUR)")
 	_ = fs.Parse(args)
 
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
@@ -140,6 +142,9 @@ func cmdServe(args []string) error {
 	defer waMgr.Close()
 
 	svc := mcp.New(database, waMgr, tokens, cfg.DataDir)
+	if *sendDelay >= 0 || *maxPerHr > 0 {
+		svc.SetRateLimit(*sendDelay, *maxPerHr)
+	}
 	srv := &http.Server{
 		Handler:           svc.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -410,6 +415,13 @@ func cmdStatus(args []string) error {
 				fmt.Printf("Stats:      chats=%v messages=%v contacts=%v blocked_chats=%v\n",
 					st["chats"], st["messages"], st["contacts"], st["blocked_chats"])
 			}
+			if rl, ok := out["rate_limit"].(map[string]any); ok {
+				reset := ""
+				if r, _ := rl["reset_at"].(string); r != "" {
+					reset = " (next reset " + r + ")"
+				}
+				fmt.Printf("Send quota: %v/%v remaining (delay=%vms)%s\n", rl["remaining"], rl["limit"], rl["delay_ms"], reset)
+			}
 			if !paired {
 				fmt.Println("Next step:  Call `wa_pair` in chat (or run `waconnect pair`) to scan the QR code.")
 			}
@@ -676,16 +688,29 @@ func cmdFirewall(args []string) error {
 }
 
 func cmdSchedule(args []string) error {
+	action := "list"
+	parseArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		parseArgs = args[1:]
+	}
 	fs := flag.NewFlagSet("schedule", flag.ExitOnError)
 	dir := fs.String("dir", "", "Data directory")
 	profile := fs.String("profile", "", "Account profile name")
 	statusFilter := fs.String("status", "pending", "Filter status: pending, sent, failed, cancelled, or all")
-	_ = fs.Parse(args)
+	chat := fs.String("chat", "", "Recipient name, phone, or JID (for add)")
+	at := fs.String("at", "", "Future send time e.g. '30m', '18:30', 'tomorrow 09:00', or RFC3339 (for add)")
+	body := fs.String("body", "", "Message text (for add)")
+	filePath := fs.String("file", "", "Optional media file path (for add)")
+	caption := fs.String("caption", "", "Optional media caption (for add)")
+	mediaType := fs.String("media-type", "", "Optional media type: image, video, audio, voice_note, document (for add)")
+	replyTo := fs.String("reply-to", "", "Optional message ID to quote-reply (for add)")
+	_ = fs.Parse(parseArgs)
 
 	rest := fs.Args()
-	action := "list"
-	if len(rest) > 0 {
+	if action == "list" && len(rest) > 0 {
 		action = strings.ToLower(strings.TrimSpace(rest[0]))
+		rest = rest[1:]
 	}
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
 	if err != nil {
@@ -724,11 +749,44 @@ func cmdSchedule(args []string) error {
 			fmt.Printf("  - %s [%s] %s -> %s: %s\n", sm.ID, sm.Status, time.Unix(sm.SendAt, 0).Format(time.RFC3339), lbl, preview)
 		}
 		return nil
+	case "add":
+		target := strings.TrimSpace(*chat)
+		if target == "" || strings.TrimSpace(*at) == "" || (strings.TrimSpace(*body) == "" && strings.TrimSpace(*filePath) == "") {
+			return fmt.Errorf("usage: waconnect schedule add --chat <name|phone|jid> --at <time> --body <text> [--file <path>]")
+		}
+		exact, cands := database.ResolveChat(target)
+		if exact == nil {
+			if len(cands) > 0 {
+				return fmt.Errorf("ambiguous chat %q — specify exact JID or full name", target)
+			}
+			return fmt.Errorf("no chat matched %q", target)
+		}
+		if database.IsBlocked(exact.JID) {
+			return fmt.Errorf("chat %q is blocked by the privacy firewall", exact.JID)
+		}
+		sendTS, pErr := db.ParseFutureTime(*at, time.Now())
+		if pErr != nil {
+			return pErr
+		}
+		id := fmt.Sprintf("sched_%x", time.Now().UnixNano()&0xffffffffffff)
+		if err := database.CreateScheduledMessage(ctx, db.ScheduledMessage{
+			ID: id, ChatJID: exact.JID, ChatName: exact.Name,
+			Body: strings.TrimSpace(*body), FilePath: strings.TrimSpace(*filePath),
+			Caption: strings.TrimSpace(*caption), MediaType: strings.TrimSpace(*mediaType),
+			ReplyToID: strings.TrimSpace(*replyTo), SendAt: sendTS,
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("Scheduled %s -> %s (%s) at %s\n", id, exact.Name, exact.JID, time.Unix(sendTS, 0).Format(time.RFC3339))
+		return nil
 	case "cancel":
-		if len(rest) < 2 || strings.TrimSpace(rest[1]) == "" {
+		id := ""
+		if len(rest) > 0 {
+			id = strings.TrimSpace(rest[0])
+		}
+		if id == "" {
 			return fmt.Errorf("usage: waconnect schedule cancel <id>")
 		}
-		id := strings.TrimSpace(rest[1])
 		ok, err := database.CancelScheduledMessage(ctx, id)
 		if err != nil {
 			return err
@@ -739,7 +797,7 @@ func cmdSchedule(args []string) error {
 		fmt.Printf("Cancelled %s\n", id)
 		return nil
 	default:
-		return fmt.Errorf("unknown schedule action %q (expected list or cancel)", action)
+		return fmt.Errorf("unknown schedule action %q (expected list, add, or cancel)", action)
 	}
 }
 

@@ -18,7 +18,9 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -43,7 +45,7 @@ func (m *Manager) connectedClient() (*whatsmeow.Client, error) {
 
 // SendMedia uploads a local file (image, video, audio/voice_note, sticker, or document) and sends it.
 // When viewOnce is true (supported for image, video, and audio/voice_note), the attachment is sent as view-once.
-func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, mediaType, replyToID string, viewOnce bool) (string, error) {
+func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, mediaType, replyToID string, viewOnce bool, mentions []string) (string, error) {
 	cli, err := m.connectedClient()
 	if err != nil {
 		return "", err
@@ -126,12 +128,24 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	}
 
 	var ctxInfo *waE2E.ContextInfo
+	var mentionJIDs []string
+	for _, raw := range mentions {
+		if j, pErr := parseTargetJID(m.db.ResolveLID(raw)); pErr == nil && !j.IsEmpty() {
+			mentionJIDs = append(mentionJIDs, j.ToNonAD().String())
+		}
+	}
 	if rt := strings.TrimSpace(replyToID); rt != "" {
 		var orig *db.Message
 		if m.db != nil {
 			orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
 		}
 		ctxInfo = buildReplyContextInfo(target, cli.Store.ID.ToNonAD(), rt, orig)
+	}
+	if len(mentionJIDs) > 0 {
+		if ctxInfo == nil {
+			ctxInfo = &waE2E.ContextInfo{}
+		}
+		ctxInfo.MentionedJID = mentionJIDs
 	}
 	fileName := filepath.Base(fp)
 	waMsg := buildMediaE2EMessage(kind, mimeType, fileName, caption, up, ctxInfo, viewOnce)
@@ -215,6 +229,92 @@ func buildMediaE2EMessage(kind, mimeType, fileName, caption string, up whatsmeow
 		return &waE2E.Message{ViewOnceMessageV2Extension: &waE2E.FutureProofMessage{Message: inner}}
 	}
 	return &waE2E.Message{ViewOnceMessageV2: &waE2E.FutureProofMessage{Message: inner}}
+}
+
+// SendButtonReply responds to a WhatsApp Business template button, interactive quick-reply,
+// ButtonsMessage button, or ListMessage menu row (e.g. clicking "Stop promotions").
+func (m *Manager) SendButtonReply(ctx context.Context, chatJID, replyToID, buttonID, buttonText string) (string, error) {
+	cli, err := m.connectedClient()
+	if err != nil {
+		return "", err
+	}
+	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	if err != nil {
+		return "", err
+	}
+	buttonID = strings.TrimSpace(buttonID)
+	buttonText = strings.TrimSpace(buttonText)
+	if buttonID == "" && buttonText == "" {
+		return "", fmt.Errorf("button_id or button_text is required")
+	}
+	if buttonID == "" {
+		buttonID = buttonText
+	}
+	if buttonText == "" {
+		buttonText = buttonID
+	}
+
+	var orig *db.Message
+	var ctxInfo *waE2E.ContextInfo
+	if rt := strings.TrimSpace(replyToID); rt != "" {
+		if m.db != nil {
+			orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
+		}
+		ctxInfo = buildReplyContextInfo(target, cli.Store.ID.ToNonAD(), rt, orig)
+	}
+
+	var waMsg *waE2E.Message
+	var storedBody string
+	switch {
+	case orig != nil && strings.Contains(orig.Body, "[Row:"):
+		waMsg = &waE2E.Message{
+			ListResponseMessage: &waE2E.ListResponseMessage{
+				Title:    proto.String(buttonText),
+				ListType: waE2E.ListResponseMessage_SINGLE_SELECT.Enum(),
+				SingleSelectReply: &waE2E.ListResponseMessage_SingleSelectReply{
+					SelectedRowID: proto.String(buttonID),
+				},
+				ContextInfo: ctxInfo,
+			},
+		}
+		storedBody = fmt.Sprintf("[List reply: %s (id:%s)]", buttonText, buttonID)
+	case orig != nil && strings.Contains(orig.Body, "[Buttons]"):
+		waMsg = &waE2E.Message{
+			ButtonsResponseMessage: &waE2E.ButtonsResponseMessage{
+				SelectedButtonID: proto.String(buttonID),
+				Response:         &waE2E.ButtonsResponseMessage_SelectedDisplayText{SelectedDisplayText: buttonText},
+				Type:             waE2E.ButtonsResponseMessage_DISPLAY_TEXT.Enum(),
+				ContextInfo:      ctxInfo,
+			},
+		}
+		storedBody = fmt.Sprintf("[Button reply: %s (id:%s)]", buttonText, buttonID)
+	default:
+		waMsg = &waE2E.Message{
+			TemplateButtonReplyMessage: &waE2E.TemplateButtonReplyMessage{
+				SelectedID:          proto.String(buttonID),
+				SelectedDisplayText: proto.String(buttonText),
+				SelectedIndex:       proto.Uint32(0),
+				ContextInfo:         ctxInfo,
+			},
+		}
+		storedBody = fmt.Sprintf("[Button reply: %s (id:%s)]", buttonText, buttonID)
+	}
+
+	resp, err := cli.SendMessage(ctx, target, waMsg)
+	if err != nil {
+		return "", fmt.Errorf("whatsapp button reply failed: %w", err)
+	}
+	ts := resp.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	_ = m.db.UpsertMessage(ctx, db.Message{
+		ChatJID: target.ToNonAD().String(), ID: resp.ID,
+		SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
+		FromMe: true, Timestamp: ts, MsgType: "text", Body: storedBody,
+		ReplyToID: strings.TrimSpace(replyToID),
+	})
+	return resp.ID, nil
 }
 
 // buildVCard constructs a WhatsApp-compatible vCard 3.0 payload with waid for direct chat links.
@@ -725,6 +825,17 @@ func (m *Manager) DownloadMedia(ctx context.Context, msg db.Message, destDir str
 		mt, mms = whatsmeow.MediaVideo, "video"
 	case "audio", "voice_note":
 		mt, mms = whatsmeow.MediaAudio, "audio"
+	case "template":
+		switch {
+		case strings.HasPrefix(msg.MediaMime, "image/"):
+			mt, mms = whatsmeow.MediaImage, "image"
+		case strings.HasPrefix(msg.MediaMime, "video/"):
+			mt, mms = whatsmeow.MediaVideo, "video"
+		case strings.HasPrefix(msg.MediaMime, "audio/"):
+			mt, mms = whatsmeow.MediaAudio, "audio"
+		default:
+			mt, mms = whatsmeow.MediaDocument, "document"
+		}
 	default:
 		mt, mms = whatsmeow.MediaDocument, "document"
 	}
@@ -812,6 +923,19 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			return "", fmt.Errorf("set_about failed: %w", err)
 		}
 		return fmt.Sprintf("Updated WhatsApp About text to %q", about), nil
+
+	case "set_push_name":
+		pushName := firstNonEmpty(req.Name, req.Text)
+		if pushName == "" {
+			return "", fmt.Errorf("name (or text) is required for set_push_name")
+		}
+		if err := cli.SendAppState(ctx, appstate.BuildSettingPushName(pushName)); err != nil {
+			return "", fmt.Errorf("set_push_name failed: %w", err)
+		}
+		if cli.Store != nil {
+			cli.Store.PushName = pushName
+		}
+		return fmt.Sprintf("Updated your WhatsApp display name to %q", pushName), nil
 
 	case "privacy_get":
 		ps, err := cli.TryFetchPrivacySettings(ctx, true)
@@ -962,6 +1086,15 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		if err := cli.SendAppState(ctx, appstate.BuildMute(target, mute, dur)); err != nil {
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
+		var mutedUntil int64
+		if mute {
+			if dur == 0 {
+				mutedUntil = -1
+			} else {
+				mutedUntil = time.Now().Add(dur).Unix()
+			}
+		}
+		_ = m.db.SetChatMuted(ctx, canonical, mutedUntil)
 		if !mute {
 			return fmt.Sprintf("Unmuted %s", canonical), nil
 		}
@@ -975,6 +1108,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		if err := cli.SendAppState(ctx, appstate.BuildPin(target, pin)); err != nil {
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
+		_ = m.db.SetChatPinned(ctx, canonical, pin)
 		if pin {
 			return fmt.Sprintf("Pinned %s", canonical), nil
 		}
@@ -991,13 +1125,153 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 				sender = sj
 			}
 		}
-		if err := cli.SendAppState(ctx, appstate.BuildStar(target, sender, msgID, req.FromMe, action == "star")); err != nil {
+		starred := action == "star"
+		if err := cli.SendAppState(ctx, appstate.BuildStar(target, sender, msgID, req.FromMe, starred)); err != nil {
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
-		if action == "star" {
+		_ = m.db.SetMessageStarred(ctx, canonical, msgID, starred)
+		if starred {
 			return fmt.Sprintf("Starred message %s in %s", msgID, canonical), nil
 		}
 		return fmt.Sprintf("Unstarred message %s in %s", msgID, canonical), nil
+
+	case "delete_chat", "clear_chat":
+		lastTS := time.Now()
+		var lastKey *waCommon.MessageKey
+		if m.db != nil {
+			if latest, _ := m.db.LatestMessage(ctx, canonical); latest != nil {
+				if latest.Timestamp > 0 {
+					lastTS = time.Unix(latest.Timestamp, 0)
+				}
+				sender := target
+				if latest.FromMe {
+					sender = cli.Store.ID.ToNonAD()
+				} else if latest.SenderJID != "" {
+					if sj, sErr := parseTargetJID(m.db.ResolveLID(latest.SenderJID)); sErr == nil {
+						sender = sj
+					}
+				}
+				lastKey = cli.BuildMessageKey(target, sender, latest.ID)
+			}
+		}
+		if action == "delete_chat" {
+			if err := cli.SendAppState(ctx, appstate.BuildDeleteChat(target, lastTS, lastKey, req.DeleteMedia)); err != nil {
+				return "", fmt.Errorf("delete_chat failed: %w", err)
+			}
+			_ = m.db.DeleteChatLocal(ctx, canonical)
+			return fmt.Sprintf("Deleted chat %s (WhatsApp + local store)", canonical), nil
+		}
+		if err := cli.SendAppState(ctx, buildClearChatPatch(target, lastTS, lastKey, req.DeleteMedia)); err != nil {
+			return "", fmt.Errorf("clear_chat failed: %w", err)
+		}
+		_ = m.db.ClearChatLocal(ctx, canonical)
+		return fmt.Sprintf("Cleared messages in chat %s (WhatsApp + local store)", canonical), nil
+
+	case "user_info", "business_profile":
+		var b strings.Builder
+		fmt.Fprintf(&b, "Profile for %s:", canonical)
+		foundAny := false
+		if uMap, uErr := cli.GetUserInfo(ctx, []types.JID{target}); uErr == nil {
+			if ui, ok := uMap[target]; ok {
+				foundAny = true
+				if ui.VerifiedName != nil && ui.VerifiedName.Details != nil {
+					if vn := strings.TrimSpace(ui.VerifiedName.Details.GetVerifiedName()); vn != "" {
+						fmt.Fprintf(&b, "\n- Verified business: %s", vn)
+						if ui.VerifiedName.VerifiedLevel != "" {
+							fmt.Fprintf(&b, " (%s)", ui.VerifiedName.VerifiedLevel)
+						}
+						if m.db != nil {
+							_ = m.db.UpsertContact(ctx, db.Contact{
+								JID: canonical, Phone: phoneOf(canonical), BusinessName: vn,
+							})
+						}
+					}
+				}
+				if st := strings.TrimSpace(ui.Status); st != "" {
+					fmt.Fprintf(&b, "\n- About: %s", db.RedactOTP(st))
+				}
+				if !ui.LID.IsEmpty() {
+					fmt.Fprintf(&b, "\n- LID: %s", ui.LID.ToNonAD().String())
+				}
+				if len(ui.Devices) > 0 {
+					fmt.Fprintf(&b, "\n- Linked devices: %d", len(ui.Devices))
+				}
+			}
+		}
+		if bp, bErr := cli.GetBusinessProfile(ctx, target); bErr == nil && bp != nil {
+			foundAny = true
+			if len(bp.Categories) > 0 {
+				cats := make([]string, 0, len(bp.Categories))
+				for _, c := range bp.Categories {
+					if strings.TrimSpace(c.Name) != "" {
+						cats = append(cats, strings.TrimSpace(c.Name))
+					}
+				}
+				if len(cats) > 0 {
+					fmt.Fprintf(&b, "\n- Category: %s", strings.Join(cats, ", "))
+				}
+			}
+			if addr := strings.TrimSpace(bp.Address); addr != "" {
+				fmt.Fprintf(&b, "\n- Address: %s", addr)
+			}
+			if em := strings.TrimSpace(bp.Email); em != "" {
+				fmt.Fprintf(&b, "\n- Email: %s", em)
+			}
+			for k, v := range bp.ProfileOptions {
+				if strings.TrimSpace(v) != "" {
+					fmt.Fprintf(&b, "\n- %s: %s", k, strings.TrimSpace(v))
+				}
+			}
+			if len(bp.BusinessHours) > 0 {
+				var hrs []string
+				for _, h := range bp.BusinessHours {
+					hrs = append(hrs, fmt.Sprintf("%s:%s(%s-%s)", h.DayOfWeek, h.Mode, h.OpenTime, h.CloseTime))
+				}
+				tz := ""
+				if bp.BusinessHoursTimeZone != "" {
+					tz = " [" + bp.BusinessHoursTimeZone + "]"
+				}
+				fmt.Fprintf(&b, "\n- Hours%s: %s", tz, strings.Join(hrs, ", "))
+			}
+		}
+		if !foundAny {
+			return fmt.Sprintf("No public profile or business info available for %s", canonical), nil
+		}
+		return b.String(), nil
+
+	case "presence":
+		ch, cancel := m.waitPresence(canonical)
+		defer cancel()
+		if err := cli.SubscribePresence(ctx, target); err != nil {
+			return "", fmt.Errorf("presence lookup failed: %w", err)
+		}
+		var ps presenceState
+		got := false
+		timer := time.NewTimer(2500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case ps = <-ch:
+			got = true
+		case <-timer.C:
+			m.mu.RLock()
+			if cached, ok := m.presences[canonical]; ok && time.Since(cached.UpdatedAt) < 2*time.Minute {
+				ps = cached
+				got = true
+			}
+			m.mu.RUnlock()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		if !got {
+			return fmt.Sprintf("Presence for %s: unavailable (user may have hidden online/last-seen status)", canonical), nil
+		}
+		if ps.Online {
+			return fmt.Sprintf("Presence for %s: online now", canonical), nil
+		}
+		if !ps.LastSeen.IsZero() {
+			return fmt.Sprintf("Presence for %s: offline (last seen %s)", canonical, ps.LastSeen.Local().Format(time.RFC3339)), nil
+		}
+		return fmt.Sprintf("Presence for %s: offline (last seen hidden by privacy settings)", canonical), nil
 
 	case "disappearing":
 		var timer time.Duration
@@ -1052,6 +1326,40 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 
 	default:
 		return "", fmt.Errorf("unknown chat action %q", req.Action)
+	}
+}
+
+// buildClearChatPatch builds a WhatsApp appstate patch to clear messages in a chat
+// while keeping the chat entry itself (index: ["clearChat", jid, "0", deleteMediaInt]).
+func buildClearChatPatch(target types.JID, lastMessageTimestamp time.Time, lastMessageKey *waCommon.MessageKey, deleteMedia bool) appstate.PatchInfo {
+	if lastMessageTimestamp.IsZero() {
+		lastMessageTimestamp = time.Now()
+	}
+	ts := lastMessageTimestamp.Unix()
+	msgRange := &waSyncAction.SyncActionMessageRange{
+		LastMessageTimestamp: proto.Int64(ts),
+	}
+	if lastMessageKey != nil {
+		msgRange.Messages = []*waSyncAction.SyncActionMessage{{
+			Key:       lastMessageKey,
+			Timestamp: proto.Int64(ts),
+		}}
+	}
+	delMedia := "0"
+	if deleteMedia {
+		delMedia = "1"
+	}
+	return appstate.PatchInfo{
+		Type: appstate.WAPatchRegularHigh,
+		Mutations: []appstate.MutationInfo{{
+			Index:   []string{appstate.IndexClearChat, target.String(), "0", delMedia},
+			Version: 6,
+			Value: &waSyncAction.SyncActionValue{
+				ClearChatAction: &waSyncAction.ClearChatAction{
+					MessageRange: msgRange,
+				},
+			},
+		}},
 	}
 }
 

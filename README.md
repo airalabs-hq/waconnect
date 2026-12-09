@@ -280,6 +280,7 @@ waconnect firewall unblock "Family Group"    # Unhide a chat (terminal only)
 
 ```bash
 waconnect schedule list                      # List pending scheduled sends
+waconnect schedule add --chat "Rahul" --at "tomorrow 09:00" --body "Morning!"
 waconnect schedule cancel sched_abc123       # Cancel a pending scheduled send
 waconnect autoreply list                     # List local auto-reply rules
 waconnect autoreply add --match "urgent" --reply "In a meeting, back soon"

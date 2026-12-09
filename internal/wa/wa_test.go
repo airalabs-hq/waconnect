@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -408,5 +409,96 @@ func TestPrivacySettingsAndPhotoConversion(t *testing.T) {
 	}
 	if len(jpgBytes) < 3 || jpgBytes[0] != 0xff || jpgBytes[1] != 0xd8 || jpgBytes[2] != 0xff {
 		t.Fatalf("expected JPEG magic bytes, got %x", jpgBytes[:min(6, len(jpgBytes))])
+	}
+}
+
+func TestBusinessTemplatesInteractiveAndClearChat(t *testing.T) {
+	// 1. HydratedFourRowTemplate (typical Indian business promo with Stop promotions button + image header)
+	tmplMsg := &waE2E.Message{
+		TemplateMessage: &waE2E.TemplateMessage{
+			HydratedTemplate: &waE2E.TemplateMessage_HydratedFourRowTemplate{
+				Title: &waE2E.TemplateMessage_HydratedFourRowTemplate_ImageMessage{
+					ImageMessage: &waE2E.ImageMessage{
+						Mimetype: proto.String("image/jpeg"), DirectPath: proto.String("/v/promo.jpg"), MediaKey: []byte{1, 2},
+					},
+				},
+				HydratedContentText: proto.String("Flat 50% off on your next Swiggy order!"),
+				HydratedFooterText:  proto.String("Reply Stop to opt out"),
+				HydratedButtons: []*waE2E.HydratedTemplateButton{
+					{HydratedButton: &waE2E.HydratedTemplateButton_QuickReplyButton{
+						QuickReplyButton: &waE2E.HydratedTemplateButton_HydratedQuickReplyButton{
+							DisplayText: proto.String("Stop promotions"), ID: proto.String("opt_out_1"),
+						},
+					}},
+					{HydratedButton: &waE2E.HydratedTemplateButton_UrlButton{
+						UrlButton: &waE2E.HydratedTemplateButton_HydratedURLButton{
+							DisplayText: proto.String("Order Now"), URL: proto.String("https://swiggy.com"),
+						},
+					}},
+				},
+			},
+		},
+	}
+	mt, body, _, mimeType, _, _, mm, skip := extractContent(tmplMsg)
+	if skip || mt != "template" || mimeType != "image/jpeg" || mm.directPath != "/v/promo.jpg" {
+		t.Fatalf("unexpected template extract: skip=%v mt=%q mime=%q mm=%+v body=%q", skip, mt, mimeType, mm, body)
+	}
+	if !strings.Contains(body, "Flat 50% off") || !strings.Contains(body, "[Button: Stop promotions (id:opt_out_1)]") || !strings.Contains(body, "[Link: Order Now -> https://swiggy.com]") {
+		t.Fatalf("template body missing expected parts: %q", body)
+	}
+
+	// 2. InteractiveMessage with NativeFlow JSON buttons + CarouselMessage cards
+	interMsg := &waE2E.Message{
+		DeviceSentMessage: &waE2E.DeviceSentMessage{
+			Message: &waE2E.Message{
+				InteractiveMessage: &waE2E.InteractiveMessage{
+					Header: &waE2E.InteractiveMessage_Header{Title: proto.String("Weekend Deals")},
+					Body:   &waE2E.InteractiveMessage_Body{Text: proto.String("Pick an option")},
+					InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
+						NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
+							Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{{
+								Name:             proto.String("quick_reply"),
+								ButtonParamsJSON: proto.String(`{"display_text":"Unsubscribe","id":"unsub_42"}`),
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+	mt, body, _, _, _, _, _, skip = extractContent(interMsg)
+	if skip || mt != "template" || !strings.Contains(body, "Weekend Deals") || !strings.Contains(body, "[Button: Unsubscribe (id:unsub_42)]") {
+		t.Fatalf("unexpected interactive extract: skip=%v mt=%q body=%q", skip, mt, body)
+	}
+
+	// 3. ListMessage + ButtonsMessage + LiveLocation + EventMessage + ButtonReply
+	listMsg := &waE2E.Message{
+		ListMessage: &waE2E.ListMessage{
+			Title: proto.String("Support Menu"), ButtonText: proto.String("Choose"),
+			Sections: []*waE2E.ListMessage_Section{{
+				Title: proto.String("Help"),
+				Rows:  []*waE2E.ListMessage_Row{{Title: proto.String("Track Order"), RowID: proto.String("row_track")}},
+			}},
+		},
+	}
+	mt, body, _, _, _, _, _, skip = extractContent(listMsg)
+	if skip || mt != "template" || !strings.Contains(body, "[Row: Track Order (id:row_track)]") {
+		t.Fatalf("unexpected list extract: skip=%v mt=%q body=%q", skip, mt, body)
+	}
+
+	evMsg := &waE2E.Message{EventMessage: &waE2E.EventMessage{Name: proto.String("Design Sync"), StartTime: proto.Int64(1796800000)}}
+	mt, body, _, _, _, _, _, skip = extractContent(evMsg)
+	if skip || mt != "event" || !strings.Contains(body, "Design Sync") {
+		t.Fatalf("unexpected event extract: skip=%v mt=%q body=%q", skip, mt, body)
+	}
+
+	// 4. buildClearChatPatch & normalizeMuteEnd
+	target := types.NewJID("919876543210", types.DefaultUserServer)
+	patch := buildClearChatPatch(target, time.Unix(1700000000, 0), &waCommon.MessageKey{ID: proto.String("m1")}, true)
+	if len(patch.Mutations) != 1 || patch.Mutations[0].Index[0] != appstate.IndexClearChat || patch.Mutations[0].Index[3] != "1" {
+		t.Fatalf("unexpected clear chat patch: %+v", patch)
+	}
+	if normalizeMuteEnd(1700000000000) != 1700000000 || normalizeMuteEnd(-1) != -1 || normalizeMuteEnd(0) != 0 {
+		t.Fatal("normalizeMuteEnd mismatch")
 	}
 }

@@ -535,3 +535,102 @@ func TestAutoReplyRulesCRUD(t *testing.T) {
 		t.Fatalf("expected 0 rules after delete, got %d", len(all))
 	}
 }
+
+func TestV8RichFiltersReceiptsAndChatCleanup(t *testing.T) {
+	d, err := db.Open(t.TempDir() + "/v8.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Contacts: []db.Contact{
+			{JID: "918888000001@s.whatsapp.net", Phone: "918888000001", BusinessName: "Swiggy"},
+		},
+		Chats: []db.Chat{
+			{JID: "918888000001@s.whatsapp.net", Name: "Swiggy", Phone: "918888000001", UnreadCount: 3, LastMessageAt: 0},
+			{JID: "918888000002@s.whatsapp.net", Name: "Pinned Friend", Phone: "918888000002", Pinned: true, LastMessageAt: now - 10},
+			{JID: "918888000003@s.whatsapp.net", Name: "Muted Arch", Phone: "918888000003", Archived: true, MutedUntil: -1, LastMessageAt: now - 20},
+		},
+		Messages: []db.Message{
+			{ChatJID: "918888000002@s.whatsapp.net", ID: "m_out", SenderJID: "me", FromMe: true, Timestamp: now - 10, MsgType: "text", Body: "Hey, check this out"},
+			{ChatJID: "918888000002@s.whatsapp.net", ID: "m_in", SenderJID: "918888000002@s.whatsapp.net", SenderName: "Pinned Friend", FromMe: false, Timestamp: now - 5, MsgType: "text", Body: "Got it, thanks!"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. OnlyUnread surfaces 0-timestamp business chats; OnlyBusiness finds Swiggy.
+	unread, total, err := d.ListChatsPage(ctx, db.ListFilter{OnlyUnread: true, OnlyNonEmpty: true, Limit: 20})
+	if err != nil || total != 1 || len(unread) != 1 || unread[0].JID != "918888000001@s.whatsapp.net" {
+		t.Fatalf("expected Swiggy in OnlyUnread, got total=%d chats=%+v err=%v", total, unread, err)
+	}
+	biz, _, err := d.ListChatsPage(ctx, db.ListFilter{OnlyBusiness: true, Limit: 20})
+	if err != nil || len(biz) != 1 || !biz[0].IsBusiness {
+		t.Fatalf("expected Swiggy in OnlyBusiness, got %+v err=%v", biz, err)
+	}
+
+	// 2. Pinned, Muted, Archived, IncludeEmpty, and Offset pagination.
+	pinned, _, _ := d.ListChatsPage(ctx, db.ListFilter{OnlyPinned: true, Limit: 20})
+	if len(pinned) != 1 || pinned[0].JID != "918888000002@s.whatsapp.net" {
+		t.Fatalf("expected Pinned Friend, got %+v", pinned)
+	}
+	muted, _, _ := d.ListChatsPage(ctx, db.ListFilter{OnlyMuted: true, Limit: 20})
+	if len(muted) != 1 || muted[0].JID != "918888000003@s.whatsapp.net" {
+		t.Fatalf("expected Muted Arch, got %+v", muted)
+	}
+	archTrue := true
+	archived, _, _ := d.ListChatsPage(ctx, db.ListFilter{Archived: &archTrue, Limit: 20})
+	if len(archived) != 1 || archived[0].JID != "918888000003@s.whatsapp.net" {
+		t.Fatalf("expected Archived chat, got %+v", archived)
+	}
+	page2, allTotal, _ := d.ListChatsPage(ctx, db.ListFilter{OnlyNonEmpty: false, Offset: 1, Limit: 1})
+	if allTotal != 3 || len(page2) != 1 {
+		t.Fatalf("expected offset pagination 1 of 3, got total=%d len=%d", allTotal, len(page2))
+	}
+
+	// 3. Monotonic receipt progression (sent -> read -> delivered ignored -> played).
+	if err := d.UpdateReceiptStatus(ctx, "918888000002@s.whatsapp.net", []string{"m_out"}, "read"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateReceiptStatus(ctx, "918888000002@s.whatsapp.net", []string{"m_out"}, "delivered"); err != nil {
+		t.Fatal(err)
+	}
+	gotMsg, _ := d.GetMessage(ctx, "918888000002@s.whatsapp.net", "m_out")
+	if gotMsg == nil || gotMsg.ReceiptStatus != "read" {
+		t.Fatalf("expected monotonic receipt_status='read', got %+v", gotMsg)
+	}
+
+	// 4. Starred & FromMe search filters.
+	if err := d.SetMessageStarred(ctx, "918888000002@s.whatsapp.net", "m_in", true); err != nil {
+		t.Fatal(err)
+	}
+	starredHits, err := d.SearchMessages(ctx, db.SearchOptions{StarredOnly: true, Limit: 10})
+	if err != nil || len(starredHits) != 1 || starredHits[0].Message.ID != "m_in" || !starredHits[0].Message.Starred {
+		t.Fatalf("expected 1 starred hit m_in, got %+v err=%v", starredHits, err)
+	}
+	fromMeTrue := true
+	outHits, err := d.SearchMessages(ctx, db.SearchOptions{FromMe: &fromMeTrue, Limit: 10})
+	if err != nil || len(outHits) != 1 || outHits[0].Message.ID != "m_out" {
+		t.Fatalf("expected 1 from_me hit m_out, got %+v err=%v", outHits, err)
+	}
+
+	// 5. ClearChatLocal keeps chat row with 0 messages; DeleteChatLocal removes chat row.
+	if err := d.ClearChatLocal(ctx, "918888000002@s.whatsapp.net"); err != nil {
+		t.Fatal(err)
+	}
+	if msgs, _ := d.ReadThread(ctx, "918888000002@s.whatsapp.net", 10, 0, 0); len(msgs) != 0 {
+		t.Fatalf("expected 0 messages after ClearChatLocal, got %d", len(msgs))
+	}
+	if ch, _ := d.GetChat(ctx, "918888000002@s.whatsapp.net"); ch == nil {
+		t.Fatal("expected chat row preserved after ClearChatLocal")
+	}
+	if err := d.DeleteChatLocal(ctx, "918888000002@s.whatsapp.net"); err != nil {
+		t.Fatal(err)
+	}
+	if ch, _ := d.GetChat(ctx, "918888000002@s.whatsapp.net"); ch != nil {
+		t.Fatalf("expected chat removed after DeleteChatLocal, got %+v", ch)
+	}
+}

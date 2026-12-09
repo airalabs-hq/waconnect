@@ -92,7 +92,7 @@ func (s *Service) ProcessAutoReplyEvent(ctx context.Context, ev wa.LiveEvent, no
 		if err := s.canSend(); err != nil {
 			return false
 		}
-		sentID, sendErr := s.ctrl.SendText(ctx, ev.ChatJID, rule.ReplyBody, ev.MessageID)
+		sentID, sendErr := s.ctrl.SendText(ctx, ev.ChatJID, rule.ReplyBody, ev.MessageID, nil)
 		if sendErr != nil {
 			return false
 		}
@@ -154,9 +154,9 @@ func (s *Service) ProcessDueSchedules(ctx context.Context, now time.Time) int {
 		var sentID string
 		var sendErr error
 		if strings.TrimSpace(job.FilePath) != "" {
-			sentID, sendErr = s.ctrl.SendMedia(ctx, job.ChatJID, job.FilePath, firstNonEmpty(job.Caption, job.Body), job.MediaType, job.ReplyToID, false)
+			sentID, sendErr = s.ctrl.SendMedia(ctx, job.ChatJID, job.FilePath, firstNonEmpty(job.Caption, job.Body), job.MediaType, job.ReplyToID, false, nil)
 		} else {
-			sentID, sendErr = s.ctrl.SendText(ctx, job.ChatJID, job.Body, job.ReplyToID)
+			sentID, sendErr = s.ctrl.SendText(ctx, job.ChatJID, job.Body, job.ReplyToID, nil)
 		}
 		if sendErr != nil {
 			_ = s.db.UpdateScheduledMessageStatus(ctx, job.ID, "failed", "", sendErr.Error())
