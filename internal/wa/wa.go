@@ -721,9 +721,13 @@ func buildReplyContextInfo(chat, ownJID types.JID, replyToID string, orig *db.Me
 func (m *Manager) Close() {
 	m.closeAllVoIPCalls()
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.closed = true
+	oldVoIP := m.voipClient
+	oldCli := m.client
+	oldDB := m.sessionDB
 	m.voipClient = nil
+	m.client = nil
+	m.sessionDB = nil
 	if m.baseCancel != nil {
 		m.baseCancel()
 	}
@@ -731,13 +735,17 @@ func (m *Manager) Close() {
 		m.pairCancel()
 		m.pairCancel = nil
 	}
-	if m.client != nil {
-		m.client.Disconnect()
-		m.client = nil
+	m.mu.Unlock()
+
+	if oldVoIP != nil {
+		oldVoIP.OnIncomingCall(nil)
 	}
-	if m.sessionDB != nil {
-		_ = m.sessionDB.Close()
-		m.sessionDB = nil
+	if oldCli != nil {
+		oldCli.Disconnect()
+	}
+	m.closeAllVoIPCalls()
+	if oldDB != nil {
+		_ = oldDB.Close()
 	}
 }
 

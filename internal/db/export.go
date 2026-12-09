@@ -680,7 +680,7 @@ func sanitizeZipToken(s string) string {
 }
 
 func inferMediaExt(mimeType, msgType, localPath string) string {
-	if ext := strings.ToLower(filepath.Ext(localPath)); ext != "" && len(ext) <= 10 {
+	if ext := strings.ToLower(filepath.Ext(localPath)); ext != "" && ext != "." && len(ext) <= 10 {
 		return ext
 	}
 	if mimeType != "" {
