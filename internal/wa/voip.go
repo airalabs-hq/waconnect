@@ -46,25 +46,27 @@ type voipCallState struct {
 	chatJID   string
 	chatName  string
 	direction string // outbound | inbound
-	mediaType string // voice | video
 	startedAt time.Time
-	blocked   bool
 	call      *agentcaller.Call
 
-	mu           sync.Mutex
-	recording    bool
-	audioPath    string
-	videoPath    string
-	muxedPath    string
-	audioRec     *dualTrackWAVRecorder
-	videoRec     *countingVideoRecorder
-	player       *agentcaller.Player
-	pendingSpeak string
-	pendingFile  string
-	ready        bool
-	ended        bool
-	endReason    string
-	lastReaction string
+	mu             sync.Mutex
+	mediaType      string // voice | video
+	blocked        bool
+	recording      bool
+	recordDisabled bool
+	audioPath      string
+	videoPath      string
+	muxedPath      string
+	audioRec       *dualTrackWAVRecorder
+	videoRec       *countingVideoRecorder
+	player         *agentcaller.Player
+	pendingSpeak   string
+	pendingFile    string
+	ready          bool
+	ended          bool
+	endReason      string
+	lastReaction   string
+	readyOnce      sync.Once
 }
 
 // initVoIPLocked attaches the pure-Go agentcaller VoIP stack to cli BEFORE cli.Connect()
@@ -92,7 +94,7 @@ func (m *Manager) closeAllVoIPCalls() {
 		if st.call != nil && !st.isEnded() {
 			_ = st.call.Hangup()
 		}
-		m.finalizeVoIPCall(st, "daemon_shutdown")
+		m.finalizeVoIPCallWithTimeout(st, "daemon_shutdown", 5*time.Second)
 	}
 }
 
@@ -100,6 +102,56 @@ func (st *voipCallState) isEnded() bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.ended
+}
+
+func (st *voipCallState) getMediaType() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.mediaType
+}
+
+func (st *voipCallState) getAudioPath() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.audioPath
+}
+
+func (m *Manager) resolveLID(jid string) string {
+	if m.db == nil {
+		return strings.TrimSpace(jid)
+	}
+	return m.db.ResolveLID(jid)
+}
+
+func (m *Manager) chatName(jid string) string {
+	if m.db == nil {
+		return ""
+	}
+	return m.db.ChatName(jid)
+}
+
+func (m *Manager) isCallBlocked(st *voipCallState) bool {
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	blk := st.blocked
+	st.mu.Unlock()
+	if blk {
+		return true
+	}
+	if m.db == nil {
+		return false
+	}
+	if st.chatJID != "" && m.db.IsBlocked(st.chatJID) {
+		return true
+	}
+	if st.call != nil {
+		if peer := st.call.Peer().ToNonAD().String(); peer != "" && m.db.IsBlocked(peer) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) recordingsDir() string {
@@ -140,6 +192,10 @@ func (m *Manager) handleIncomingVoIPCall(call *agentcaller.Call) {
 	}
 	m.registerVoIPCall(st)
 	m.wireVoIPCallCallbacks(st)
+	if call.State() == agentcaller.CallPhaseEnded {
+		m.finalizeVoIPCall(st, "ended")
+		return
+	}
 
 	if !blocked {
 		m.EmitEvent(LiveEvent{
@@ -171,6 +227,45 @@ func (m *Manager) registerVoIPCall(st *voipCallState) {
 	m.voipMu.Unlock()
 }
 
+func (m *Manager) triggerVoIPCallReady(st *voipCallState) {
+	if st == nil || st.call == nil {
+		return
+	}
+	st.readyOnce.Do(func() {
+		st.mu.Lock()
+		st.ready = true
+		pendingSpeak := st.pendingSpeak
+		pendingFile := st.pendingFile
+		st.pendingSpeak = ""
+		st.pendingFile = ""
+		alreadyRec := st.recording
+		recDisabled := st.recordDisabled
+		mt := st.mediaType
+		st.mu.Unlock()
+
+		blocked := m.isCallBlocked(st)
+		if !alreadyRec && !recDisabled && !blocked && m.autoRecord.Load() {
+			_ = m.startCallRecording(st, st.call.IsVideo() || mt == "video")
+		}
+		if !blocked {
+			if pendingFile != "" {
+				_ = m.playAudioFileIntoCall(st, pendingFile, false)
+			} else if pendingSpeak != "" {
+				_ = m.speakTextIntoCall(m.lifecycleCtx(), st, pendingSpeak)
+			}
+			m.EmitEvent(LiveEvent{
+				Type:      "call_active",
+				ChatJID:   st.chatJID,
+				ChatName:  st.chatName,
+				MessageID: "call_" + st.callID,
+				MsgType:   "call",
+				Body:      fmt.Sprintf("[%s %s call active (call_id:%s)]", st.direction, mt, st.callID),
+				Timestamp: time.Now().Unix(),
+			})
+		}
+	})
+}
+
 func (m *Manager) wireVoIPCallCallbacks(st *voipCallState) {
 	call := st.call
 	if call == nil {
@@ -179,34 +274,7 @@ func (m *Manager) wireVoIPCallCallbacks(st *voipCallState) {
 	call.ConcealLosses(true)
 
 	call.OnReady(func() {
-		st.mu.Lock()
-		st.ready = true
-		pendingSpeak := st.pendingSpeak
-		pendingFile := st.pendingFile
-		st.pendingSpeak = ""
-		st.pendingFile = ""
-		alreadyRec := st.recording
-		st.mu.Unlock()
-
-		if !alreadyRec && !st.blocked && m.autoRecord.Load() {
-			_ = m.startCallRecording(st, call.IsVideo() || st.mediaType == "video")
-		}
-		if pendingFile != "" {
-			_ = m.playAudioFileIntoCall(st, pendingFile, false)
-		} else if pendingSpeak != "" {
-			_ = m.speakTextIntoCall(m.lifecycleCtx(), st, pendingSpeak)
-		}
-		if !st.blocked {
-			m.EmitEvent(LiveEvent{
-				Type:      "call_active",
-				ChatJID:   st.chatJID,
-				ChatName:  st.chatName,
-				MessageID: "call_" + st.callID,
-				MsgType:   "call",
-				Body:      fmt.Sprintf("[%s %s call active (call_id:%s)]", st.direction, st.mediaType, st.callID),
-				Timestamp: time.Now().Unix(),
-			})
-		}
+		m.triggerVoIPCallReady(st)
 	})
 
 	call.OnVideoState(func(vs agentcaller.VideoState) {
@@ -217,7 +285,7 @@ func (m *Manager) wireVoIPCallCallbacks(st *voipCallState) {
 		recOn := st.recording
 		hasVidRec := st.videoRec != nil
 		st.mu.Unlock()
-		if (vs.Active || vs.Upgrade) && recOn && !hasVidRec && !st.blocked {
+		if (vs.Active || vs.Upgrade) && recOn && !hasVidRec && !m.isCallBlocked(st) {
 			_ = m.attachVideoRecorder(st)
 		}
 	})
@@ -226,7 +294,7 @@ func (m *Manager) wireVoIPCallCallbacks(st *voipCallState) {
 		st.mu.Lock()
 		st.lastReaction = rx.Emoji
 		st.mu.Unlock()
-		if !st.blocked && rx.Emoji != "" {
+		if !m.isCallBlocked(st) && rx.Emoji != "" {
 			m.EmitEvent(LiveEvent{
 				Type:      "call_reaction",
 				ChatJID:   st.chatJID,
@@ -245,7 +313,7 @@ func (m *Manager) wireVoIPCallCallbacks(st *voipCallState) {
 }
 
 func (m *Manager) startCallRecording(st *voipCallState, includeVideo bool) error {
-	if st == nil || st.call == nil || st.blocked {
+	if st == nil || st.call == nil || m.isCallBlocked(st) {
 		return nil
 	}
 	recDir := m.recordingsDir()
@@ -276,6 +344,8 @@ func (m *Manager) startCallRecording(st *voipCallState, includeVideo bool) error
 	st.audioRec = audioRec
 	st.audioPath = audioPath
 	st.recording = true
+	st.recordDisabled = false
+	mt := st.mediaType
 	st.mu.Unlock()
 
 	st.call.Receive(audioRec)
@@ -289,7 +359,7 @@ func (m *Manager) startCallRecording(st *voipCallState, includeVideo bool) error
 			ChatJID:   st.chatJID,
 			ChatName:  st.chatName,
 			Direction: st.direction,
-			MediaType: st.mediaType,
+			MediaType: mt,
 			StartedAt: st.startedAt.Unix(),
 			AudioPath: audioPath,
 			VideoPath: st.getVideoPath(),
@@ -306,7 +376,7 @@ func (st *voipCallState) getVideoPath() string {
 }
 
 func (m *Manager) attachVideoRecorder(st *voipCallState) error {
-	if st == nil || st.call == nil || st.blocked {
+	if st == nil || st.call == nil || m.isCallBlocked(st) {
 		return nil
 	}
 	recDir := m.recordingsDir()
@@ -334,7 +404,7 @@ func (m *Manager) attachVideoRecorder(st *voipCallState) error {
 	return nil
 }
 
-func (m *Manager) stopCallRecording(st *voipCallState) (audioPath, videoPath, muxedPath string) {
+func (m *Manager) stopCallRecording(st *voipCallState, muxTimeout time.Duration) (audioPath, videoPath, muxedPath string) {
 	if st == nil {
 		return "", "", ""
 	}
@@ -354,25 +424,47 @@ func (m *Manager) stopCallRecording(st *voipCallState) (audioPath, videoPath, mu
 	}
 	var audioFrames int64
 	if audioRec != nil {
-		audioFrames = audioRec.Frames()
 		_ = audioRec.Close()
+		audioFrames = audioRec.Frames()
 		if audioFrames == 0 && audioPath != "" {
-			// Keep tiny header-only file only if explicitly started; otherwise keep path accurate.
-			_ = os.Chmod(audioPath, 0o600)
+			_ = os.Remove(audioPath)
+			audioPath = ""
+			st.mu.Lock()
+			st.audioPath = ""
+			st.mu.Unlock()
 		}
 	}
 	var videoFrames int64
 	if videoRec != nil {
-		videoFrames = videoRec.Frames()
 		_ = videoRec.Close()
+		videoFrames = videoRec.Frames()
 		if videoFrames == 0 && videoPath != "" {
 			_ = os.Remove(videoPath)
 			videoPath = ""
+			st.mu.Lock()
+			st.videoPath = ""
+			st.mu.Unlock()
 		}
 	}
 	if videoFrames > 0 && videoPath != "" && audioPath != "" {
 		mp4Path := strings.TrimSuffix(audioPath, ".wav") + ".mp4"
-		if err := muxCallAVToMP4(context.Background(), videoPath, audioPath, mp4Path); err == nil {
+		durSec := time.Since(st.startedAt).Seconds()
+		fps := 15.0
+		if durSec > 0.2 {
+			fps = float64(videoFrames) / durSec
+			if fps < 1 {
+				fps = 1
+			} else if fps > 30 {
+				fps = 30
+			}
+		}
+		if muxTimeout <= 0 {
+			muxTimeout = 45 * time.Second
+		}
+		muxCtx, cancel := context.WithTimeout(context.Background(), muxTimeout)
+		err := muxCallAVToMP4(muxCtx, videoPath, audioPath, mp4Path, fps)
+		cancel()
+		if err == nil {
 			muxedPath = mp4Path
 			st.mu.Lock()
 			st.muxedPath = mp4Path
@@ -383,6 +475,10 @@ func (m *Manager) stopCallRecording(st *voipCallState) (audioPath, videoPath, mu
 }
 
 func (m *Manager) finalizeVoIPCall(st *voipCallState, reason string) {
+	m.finalizeVoIPCallWithTimeout(st, reason, 45*time.Second)
+}
+
+func (m *Manager) finalizeVoIPCallWithTimeout(st *voipCallState, reason string, muxTimeout time.Duration) {
 	if st == nil {
 		return
 	}
@@ -396,19 +492,21 @@ func (m *Manager) finalizeVoIPCall(st *voipCallState, reason string) {
 	pl := st.player
 	st.player = nil
 	hadRec := st.recording || st.audioPath != ""
+	mt := st.mediaType
 	st.mu.Unlock()
 
 	if pl != nil {
 		pl.Stop()
 	}
-	audioPath, videoPath, muxedPath := m.stopCallRecording(st)
+	audioPath, videoPath, muxedPath := m.stopCallRecording(st, muxTimeout)
 	endedAt := time.Now()
 	durSec := int(endedAt.Sub(st.startedAt).Seconds())
 	if durSec < 0 {
 		durSec = 0
 	}
 
-	if m.db != nil && !st.blocked && (hadRec || audioPath != "" || videoPath != "") {
+	blocked := m.isCallBlocked(st)
+	if m.db != nil && !blocked && (hadRec || audioPath != "" || videoPath != "") {
 		status := "ended"
 		if reason == "rejected" {
 			status = "rejected"
@@ -418,7 +516,7 @@ func (m *Manager) finalizeVoIPCall(st *voipCallState, reason string) {
 			ChatJID:     st.chatJID,
 			ChatName:    st.chatName,
 			Direction:   st.direction,
-			MediaType:   st.mediaType,
+			MediaType:   mt,
 			StartedAt:   st.startedAt.Unix(),
 			EndedAt:     endedAt.Unix(),
 			DurationSec: durSec,
@@ -428,8 +526,8 @@ func (m *Manager) finalizeVoIPCall(st *voipCallState, reason string) {
 			Status:      status,
 		})
 	}
-	if !st.blocked {
-		body := fmt.Sprintf("[Ended %s %s call (%ds, reason:%s, call_id:%s)]", st.direction, st.mediaType, durSec, firstNonEmpty(reason, "hangup"), st.callID)
+	if !blocked {
+		body := fmt.Sprintf("[Ended %s %s call (%ds, reason:%s, call_id:%s)]", st.direction, mt, durSec, firstNonEmpty(reason, "hangup"), st.callID)
 		if muxedPath != "" {
 			body += " -> " + muxedPath
 		} else if audioPath != "" {
@@ -449,17 +547,27 @@ func (m *Manager) finalizeVoIPCall(st *voipCallState, reason string) {
 
 func (m *Manager) findVoIPCall(callID, chatJID string, wantRinging bool) (*voipCallState, error) {
 	m.voipMu.Lock()
-	defer m.voipMu.Unlock()
-	if callID = strings.TrimSpace(callID); callID != "" {
-		st, ok := m.voipCalls[callID]
-		if !ok || st.blocked {
-			return nil, fmt.Errorf("no active call matched call_id %q", callID)
+	var candidates []*voipCallState
+	if cid := strings.TrimSpace(callID); cid != "" {
+		if st, ok := m.voipCalls[cid]; ok {
+			candidates = append(candidates, st)
 		}
-		return st, nil
+	} else {
+		for _, st := range m.voipCalls {
+			candidates = append(candidates, st)
+		}
+	}
+	m.voipMu.Unlock()
+
+	if cid := strings.TrimSpace(callID); cid != "" {
+		if len(candidates) == 0 || m.isCallBlocked(candidates[0]) || candidates[0].isEnded() {
+			return nil, fmt.Errorf("no active call matched call_id %q", cid)
+		}
+		return candidates[0], nil
 	}
 	var best *voipCallState
-	for _, st := range m.voipCalls {
-		if st.blocked || st.isEnded() {
+	for _, st := range candidates {
+		if m.isCallBlocked(st) || st.isEnded() {
 			continue
 		}
 		if chatJID != "" && st.chatJID != chatJID {
@@ -486,18 +594,23 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 	switch action {
 	case "status":
 		m.voipMu.Lock()
-		var active []*voipCallState
+		all := make([]*voipCallState, 0, len(m.voipCalls))
 		for _, st := range m.voipCalls {
-			if !st.blocked && !st.isEnded() {
+			all = append(all, st)
+		}
+		m.voipMu.Unlock()
+		var active []*voipCallState
+		for _, st := range all {
+			if !m.isCallBlocked(st) && !st.isEnded() {
 				active = append(active, st)
 			}
 		}
-		m.voipMu.Unlock()
 		var b strings.Builder
 		fmt.Fprintf(&b, "VoIP calls active: %d | auto_record=%v", len(active), m.autoRecord.Load())
 		for _, st := range active {
 			st.mu.Lock()
 			rec := st.recording
+			mt := st.mediaType
 			ap := st.audioPath
 			vp := st.videoPath
 			rx := st.lastReaction
@@ -517,7 +630,7 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 			}
 			dur := int(time.Since(st.startedAt).Seconds())
 			fmt.Fprintf(&b, "\n- %s | %s %s [%s] %ds | %s%s%s",
-				st.callID, st.direction, st.mediaType, phase, dur, m.displayJIDLabel(st.chatJID), vidInfo, statsStr)
+				st.callID, st.direction, mt, phase, dur, m.displayJIDLabel(st.chatJID), vidInfo, statsStr)
 			if rec {
 				fmt.Fprintf(&b, " | recording=%s", ap)
 				if vp != "" {
@@ -589,7 +702,7 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 		return m.createCallLink(ctx, cli, req.Video)
 
 	case "call":
-		target, err := parseTargetJID(m.db.ResolveLID(req.ChatJID))
+		target, err := parseTargetJID(m.resolveLID(req.ChatJID))
 		if err != nil {
 			return "", err
 		}
@@ -600,10 +713,10 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 		if target.Server == types.GroupServer || target.Server == types.NewsletterServer {
 			return "", fmt.Errorf("native VoIP calling supports 1:1 contacts only (for group calls, create a shareable link with wa_call(action='link', video=%v))", req.Video)
 		}
-		// Validate optional playback file upfront BEFORE dialing!
+		// Validate optional playback file upfront BEFORE dialing (zero-RAM stat check).
 		var validatedFile string
 		if fp := strings.TrimSpace(req.FilePath); fp != "" {
-			_, realFP, sErr := m.safeReadUploadFile(fp, maxUploadBytes)
+			realFP, sErr := m.safeValidateUploadPath(fp, maxUploadBytes)
 			if sErr != nil {
 				return "", sErr
 			}
@@ -613,51 +726,67 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("place WhatsApp call failed: %w", err)
 		}
+		// Re-check resolved peer JID after dialing in case WhatsApp resolved an alias/LID.
+		if peerCanon := call.Peer().ToNonAD().String(); peerCanon != "" {
+			if err := m.checkNotBlocked(canonical, peerCanon); err != nil {
+				_ = call.Hangup()
+				return "", err
+			}
+		}
 		mediaType := "voice"
 		if req.Video {
 			mediaType = "video"
 		}
-		st := &voipCallState{
-			callID:       call.ID(),
-			chatJID:      canonical,
-			chatName:     m.db.ChatName(canonical),
-			direction:    "outbound",
-			mediaType:    mediaType,
-			startedAt:    time.Now(),
-			call:         call,
-			pendingSpeak: strings.TrimSpace(req.Speak),
-			pendingFile:  validatedFile,
-		}
-		m.registerVoIPCall(st)
-		m.wireVoIPCallCallbacks(st)
-
 		shouldRecord := true
 		if req.Record != nil {
 			shouldRecord = *req.Record
 		}
+		st := &voipCallState{
+			callID:         call.ID(),
+			chatJID:        canonical,
+			chatName:       m.chatName(canonical),
+			direction:      "outbound",
+			mediaType:      mediaType,
+			startedAt:      time.Now(),
+			call:           call,
+			recordDisabled: !shouldRecord,
+			pendingSpeak:   strings.TrimSpace(req.Speak),
+			pendingFile:    validatedFile,
+		}
+		m.registerVoIPCall(st)
+		m.wireVoIPCallCallbacks(st)
+
+		if call.State() == agentcaller.CallPhaseEnded {
+			m.finalizeVoIPCall(st, "ended")
+			return "", fmt.Errorf("call %s ended immediately", call.ID())
+		}
+
 		recNote := "recording=off"
 		if shouldRecord {
 			if rErr := m.startCallRecording(st, req.Video); rErr != nil {
 				recNote = fmt.Sprintf("recording_error=%v", rErr)
 			} else {
-				recNote = fmt.Sprintf("recording -> %s", st.audioPath)
+				recNote = fmt.Sprintf("recording -> %s", st.getAudioPath())
 				if vp := st.getVideoPath(); vp != "" {
 					recNote += " (+video: " + vp + ")"
 				}
 			}
 		}
+		if call.State() == agentcaller.CallPhaseActive {
+			m.triggerVoIPCallReady(st)
+		}
 		return fmt.Sprintf("Dialing %s (%s call, call_id:%s) | %s", m.displayJIDLabel(canonical), mediaType, call.ID(), recNote), nil
 
 	case "answer":
-		st, err := m.findVoIPCall(req.CallID, m.db.ResolveLID(req.ChatJID), true)
+		st, err := m.findVoIPCall(req.CallID, m.resolveLID(req.ChatJID), true)
 		if err != nil {
 			return "", err
 		}
-		if err := m.checkNotBlocked(st.chatJID); err != nil {
+		if m.isCallBlocked(st) {
 			return "", fmt.Errorf("no active call found")
 		}
 		if fp := strings.TrimSpace(req.FilePath); fp != "" {
-			_, realFP, sErr := m.safeReadUploadFile(fp, maxUploadBytes)
+			realFP, sErr := m.safeValidateUploadPath(fp, maxUploadBytes)
 			if sErr != nil {
 				return "", sErr
 			}
@@ -673,21 +802,34 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 		if req.Record != nil {
 			shouldRecord = *req.Record
 		}
+		st.mu.Lock()
+		st.recordDisabled = !shouldRecord
+		mt := st.mediaType
+		st.mu.Unlock()
+
 		recNote := "recording=off"
+		startedRec := false
 		if shouldRecord {
-			if rErr := m.startCallRecording(st, st.mediaType == "video" || st.call.IsVideo()); rErr != nil {
+			if rErr := m.startCallRecording(st, mt == "video" || st.call.IsVideo()); rErr != nil {
 				recNote = fmt.Sprintf("recording_error=%v", rErr)
 			} else {
-				recNote = fmt.Sprintf("recording -> %s", st.audioPath)
+				startedRec = true
+				recNote = fmt.Sprintf("recording -> %s", st.getAudioPath())
 			}
 		}
 		if err := st.call.Answer(); err != nil {
+			if startedRec {
+				m.stopCallRecording(st, 5*time.Second)
+				if m.db != nil {
+					_ = m.db.DeleteCallRecording(context.Background(), st.callID)
+				}
+			}
 			return "", fmt.Errorf("answer call %s failed: %w", st.callID, err)
 		}
-		return fmt.Sprintf("Answered %s call %s from %s | %s", st.mediaType, st.callID, m.displayJIDLabel(st.chatJID), recNote), nil
+		return fmt.Sprintf("Answered %s call %s from %s | %s", mt, st.callID, m.displayJIDLabel(st.chatJID), recNote), nil
 
 	case "reject":
-		st, err := m.findVoIPCall(req.CallID, m.db.ResolveLID(req.ChatJID), true)
+		st, err := m.findVoIPCall(req.CallID, m.resolveLID(req.ChatJID), true)
 		if err == nil && st != nil && st.call != nil {
 			if err := st.call.Reject(); err != nil {
 				return "", fmt.Errorf("reject call %s failed: %w", st.callID, err)
@@ -699,7 +841,7 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 		return m.ManageChat(ctx, ManageChatReq{Action: "call_reject", ChatJID: req.ChatJID, CallID: req.CallID})
 
 	case "hangup":
-		st, err := m.findVoIPCall(req.CallID, m.db.ResolveLID(req.ChatJID), false)
+		st, err := m.findVoIPCall(req.CallID, m.resolveLID(req.ChatJID), false)
 		if err != nil {
 			return "", err
 		}
@@ -727,7 +869,7 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 			m.autoRecord.Store(*req.AutoRecord)
 			notes = append(notes, fmt.Sprintf("auto_record=%v", *req.AutoRecord))
 		}
-		st, fErr := m.findVoIPCall(req.CallID, m.db.ResolveLID(req.ChatJID), false)
+		st, fErr := m.findVoIPCall(req.CallID, m.resolveLID(req.ChatJID), false)
 		if fErr != nil {
 			if len(notes) > 0 {
 				return "Updated call recording config: " + strings.Join(notes, ", "), nil
@@ -739,19 +881,22 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 			enable = *req.Record
 		}
 		if enable {
-			if err := m.startCallRecording(st, req.Video || st.mediaType == "video" || st.call.IsVideo()); err != nil {
+			if err := m.startCallRecording(st, req.Video || st.getMediaType() == "video" || st.call.IsVideo()); err != nil {
 				return "", err
 			}
-			notes = append(notes, fmt.Sprintf("recording call %s -> %s", st.callID, st.audioPath))
+			notes = append(notes, fmt.Sprintf("recording call %s -> %s", st.callID, st.getAudioPath()))
 		} else {
-			ap, vp, mp := m.stopCallRecording(st)
+			st.mu.Lock()
+			st.recordDisabled = true
+			st.mu.Unlock()
+			ap, vp, mp := m.stopCallRecording(st, 45*time.Second)
 			saved := firstNonEmpty(mp, ap, vp, "(none)")
 			notes = append(notes, fmt.Sprintf("stopped recording call %s (saved: %s)", st.callID, saved))
 		}
 		return strings.Join(notes, " | "), nil
 
 	case "play":
-		st, err := m.findVoIPCall(req.CallID, m.db.ResolveLID(req.ChatJID), false)
+		st, err := m.findVoIPCall(req.CallID, m.resolveLID(req.ChatJID), false)
 		if err != nil {
 			return "", err
 		}
@@ -761,7 +906,7 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 			return "", fmt.Errorf("file_path (.wav/.mp3/.ogg/.opus) or speak text is required for action='play'")
 		}
 		if fp != "" {
-			_, realFP, sErr := m.safeReadUploadFile(fp, maxUploadBytes)
+			realFP, sErr := m.safeValidateUploadPath(fp, maxUploadBytes)
 			if sErr != nil {
 				return "", sErr
 			}
@@ -776,7 +921,7 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 		return fmt.Sprintf("Speaking text into call %s (%d chars)", st.callID, len(sp)), nil
 
 	case "video":
-		st, err := m.findVoIPCall(req.CallID, m.db.ResolveLID(req.ChatJID), false)
+		st, err := m.findVoIPCall(req.CallID, m.resolveLID(req.ChatJID), false)
 		if err != nil {
 			return "", err
 		}
@@ -834,7 +979,7 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 		}
 
 	case "react":
-		st, err := m.findVoIPCall(req.CallID, m.db.ResolveLID(req.ChatJID), false)
+		st, err := m.findVoIPCall(req.CallID, m.resolveLID(req.ChatJID), false)
 		if err != nil {
 			return "", err
 		}
@@ -921,7 +1066,6 @@ func (m *Manager) createCallLink(ctx context.Context, cli *whatsmeow.Client, vid
 	}
 	reqID := cli.GenerateMessageID()
 	respCh := cli.DangerousInternals().WaitResponse(reqID)
-	defer cli.DangerousInternals().CancelResponse(reqID, respCh)
 
 	node := waBinary.Node{
 		Tag: "call",
@@ -935,6 +1079,7 @@ func (m *Manager) createCallLink(ctx context.Context, cli *whatsmeow.Client, vid
 		}},
 	}
 	if err := cli.DangerousInternals().SendNode(ctx, node); err != nil {
+		cli.DangerousInternals().CancelResponse(reqID, respCh)
 		return "", fmt.Errorf("create call link failed: %w", err)
 	}
 
@@ -944,6 +1089,9 @@ func (m *Manager) createCallLink(ctx context.Context, cli *whatsmeow.Client, vid
 	case resp := <-respCh:
 		if resp == nil {
 			return "", fmt.Errorf("empty response creating call link")
+		}
+		if resp.Tag == "xmlstreamend" {
+			return "", fmt.Errorf("WhatsApp disconnected while waiting for call link response")
 		}
 		if lc, ok := resp.GetOptionalChildByTag("link_create"); ok {
 			if tok := strings.TrimSpace(lc.AttrGetter().String("token")); tok != "" {
@@ -973,7 +1121,6 @@ func (m *Manager) queryCallLink(ctx context.Context, cli *whatsmeow.Client, rawL
 	}
 	reqID := cli.GenerateMessageID()
 	respCh := cli.DangerousInternals().WaitResponse(reqID)
-	defer cli.DangerousInternals().CancelResponse(reqID, respCh)
 
 	node := waBinary.Node{
 		Tag: "call",
@@ -987,6 +1134,7 @@ func (m *Manager) queryCallLink(ctx context.Context, cli *whatsmeow.Client, rawL
 		}},
 	}
 	if err := cli.DangerousInternals().SendNode(ctx, node); err != nil {
+		cli.DangerousInternals().CancelResponse(reqID, respCh)
 		return "", fmt.Errorf("query call link failed: %w", err)
 	}
 	timer := time.NewTimer(10 * time.Second)
@@ -995,6 +1143,9 @@ func (m *Manager) queryCallLink(ctx context.Context, cli *whatsmeow.Client, rawL
 	case resp := <-respCh:
 		if resp == nil {
 			return "", fmt.Errorf("empty response querying call link")
+		}
+		if resp.Tag == "xmlstreamend" {
+			return "", fmt.Errorf("WhatsApp disconnected while waiting for call link preview")
 		}
 		if errCode := resp.AttrGetter().String("error"); errCode != "" {
 			return "", fmt.Errorf("call link invalid or expired (error=%s)", errCode)
@@ -1023,30 +1174,53 @@ func (m *Manager) queryCallLink(ctx context.Context, cli *whatsmeow.Client, rawL
 // --- Dual-Track Mixed 16 kHz PCM WAV Call Recorder ---
 
 const maxWAVDataBytes = math.MaxUint32 - 36
+const maxRecorderQueueFrames = 64
 
-// dualTrackWAVRecorder captures peer incoming audio mixed smoothly with any outgoing
-// local audio/TTS played into the call, writing a canonical 16 kHz 16-bit mono PCM WAV.
+// dualTrackWAVRecorder runs a 60 ms ticker-driven mixer that captures peer incoming audio
+// and outgoing local audio/TTS independently into bounded queues, writing a canonical
+// 16 kHz 16-bit mono PCM WAV even when either side is muted or silent.
 type dualTrackWAVRecorder struct {
-	mu       sync.Mutex
-	f        *os.File
-	w        *bufio.Writer
-	dataLen  uint64
-	frames   atomic.Int64
-	txQueue  [][]float32
-	scratch  []byte
-	closed   bool
+	mu        sync.Mutex
+	f         *os.File
+	w         *bufio.Writer
+	dataLen   uint64
+	frames    atomic.Int64
+	rxQueue   [][]float32
+	txQueue   [][]float32
+	scratch   []byte
+	started   bool
+	closed    bool
+	interval  time.Duration
+	done      chan struct{}
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func newDualTrackWAVRecorder(path string) (*dualTrackWAVRecorder, error) {
+	return newDualTrackWAVRecorderWithInterval(path, 60*time.Millisecond)
+}
+
+func newDualTrackWAVRecorderWithInterval(path string, interval time.Duration) (*dualTrackWAVRecorder, error) {
+	if interval <= 0 {
+		interval = 60 * time.Millisecond
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	r := &dualTrackWAVRecorder{f: f, w: bufio.NewWriterSize(f, 32*1024)}
+	r := &dualTrackWAVRecorder{
+		f:        f,
+		w:        bufio.NewWriterSize(f, 32*1024),
+		interval: interval,
+		done:     make(chan struct{}),
+	}
 	if err := r.writeHeader(0); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
+	r.wg.Add(1)
+	go r.mixLoop()
 	return r, nil
 }
 
@@ -1069,7 +1243,30 @@ func (r *dualTrackWAVRecorder) writeHeader(dataLen uint32) error {
 	return err
 }
 
-// PushLocalFrame queues one outgoing 16 kHz frame so WriteFrame mixes both sides of the call.
+func pushBoundedFrame(q *[][]float32, cp []float32) {
+	s := *q
+	if len(s) >= maxRecorderQueueFrames {
+		copy(s, s[1:])
+		s[len(s)-1] = cp
+		*q = s
+		return
+	}
+	*q = append(s, cp)
+}
+
+func popBoundedFrame(q *[][]float32) []float32 {
+	s := *q
+	if len(s) == 0 {
+		return nil
+	}
+	fr := s[0]
+	copy(s, s[1:])
+	s[len(s)-1] = nil
+	*q = s[:len(s)-1]
+	return fr
+}
+
+// PushLocalFrame queues one outgoing 16 kHz frame for real-time dual-track mixing.
 func (r *dualTrackWAVRecorder) PushLocalFrame(frame []float32) {
 	if len(frame) == 0 {
 		return
@@ -1078,32 +1275,70 @@ func (r *dualTrackWAVRecorder) PushLocalFrame(frame []float32) {
 	copy(cp, frame)
 	r.mu.Lock()
 	if !r.closed {
-		if len(r.txQueue) >= 64 {
-			r.txQueue = r.txQueue[1:]
-		}
-		r.txQueue = append(r.txQueue, cp)
+		r.started = true
+		pushBoundedFrame(&r.txQueue, cp)
 	}
 	r.mu.Unlock()
 }
 
-// WriteFrame implements agentcaller.AudioSink, mixing peer + local audio into 16-bit PCM.
+// WriteFrame implements agentcaller.AudioSink, queuing peer audio for ticker-driven mixing.
 func (r *dualTrackWAVRecorder) WriteFrame(peer []float32) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed || len(peer) == 0 {
+	if len(peer) == 0 {
 		return nil
 	}
-	var local []float32
-	if len(r.txQueue) > 0 {
-		local = r.txQueue[0]
-		r.txQueue = r.txQueue[1:]
+	cp := make([]float32, len(peer))
+	copy(cp, peer)
+	r.mu.Lock()
+	if !r.closed {
+		r.started = true
+		pushBoundedFrame(&r.rxQueue, cp)
 	}
-	need := len(peer) * 2
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *dualTrackWAVRecorder) mixLoop() {
+	defer r.wg.Done()
+	ticker := time.NewTicker(r.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.done:
+			return
+		case <-ticker.C:
+			r.mu.Lock()
+			if r.closed {
+				r.mu.Unlock()
+				return
+			}
+			if r.started {
+				peer := popBoundedFrame(&r.rxQueue)
+				local := popBoundedFrame(&r.txQueue)
+				_ = r.writeMixedFrameLocked(peer, local)
+			}
+			r.mu.Unlock()
+		}
+	}
+}
+
+func (r *dualTrackWAVRecorder) writeMixedFrameLocked(peer, local []float32) error {
+	samples := len(peer)
+	if len(local) > samples {
+		samples = len(local)
+	}
+	if samples == 0 {
+		samples = agentcaller.FrameSamples
+	}
+	need := samples * 2
 	if cap(r.scratch) < need {
 		r.scratch = make([]byte, need)
 	}
 	buf := r.scratch[:need]
-	for i, s := range peer {
+	for i := 0; i < samples; i++ {
+		var s float32
+		if i < len(peer) {
+			s += peer[i]
+		}
 		if i < len(local) {
 			s += local[i]
 		}
@@ -1123,42 +1358,62 @@ func (r *dualTrackWAVRecorder) WriteFrame(peer []float32) error {
 
 func (r *dualTrackWAVRecorder) Frames() int64 { return r.frames.Load() }
 
-// Close flushes buffered PCM, patches the RIFF/data lengths in-place, and closes the file.
+// Close stops the mixer goroutine, drains queued rx/tx frames, flushes PCM, patches
+// the RIFF/data header lengths in-place, and closes the WAV file.
 func (r *dualTrackWAVRecorder) Close() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return nil
-	}
-	r.closed = true
-	r.txQueue = nil
-	flushErr := r.w.Flush()
-	dataLen32 := uint32(r.dataLen)
-	if r.dataLen > maxWAVDataBytes {
-		dataLen32 = maxWAVDataBytes
-	}
-	if _, err := r.f.Seek(0, io.SeekStart); err == nil {
-		r.w.Reset(r.f)
-		_ = r.writeHeader(dataLen32)
-		_ = r.w.Flush()
-	}
-	closeErr := r.f.Close()
-	if flushErr != nil {
-		return flushErr
-	}
-	return closeErr
+	r.closeOnce.Do(func() {
+		r.mu.Lock()
+		r.closed = true
+		done := r.done
+		r.mu.Unlock()
+
+		close(done)
+		r.wg.Wait()
+
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for len(r.rxQueue) > 0 || len(r.txQueue) > 0 {
+			_ = r.writeMixedFrameLocked(popBoundedFrame(&r.rxQueue), popBoundedFrame(&r.txQueue))
+		}
+		r.rxQueue = nil
+		r.txQueue = nil
+		flushErr := r.w.Flush()
+		dataLen32 := uint32(r.dataLen)
+		if r.dataLen > maxWAVDataBytes {
+			dataLen32 = maxWAVDataBytes
+		}
+		if _, err := r.f.Seek(0, io.SeekStart); err == nil {
+			r.w.Reset(r.f)
+			_ = r.writeHeader(dataLen32)
+			_ = r.w.Flush()
+		}
+		closeErr := r.f.Close()
+		if flushErr != nil {
+			r.closeErr = flushErr
+		} else {
+			r.closeErr = closeErr
+		}
+	})
+	return r.closeErr
 }
 
 // recordingAudioSource wraps an outbound AudioSource so played frames are mirrored into
 // the active dualTrackWAVRecorder and any temporary TTS WAV file is deleted on Close().
+// A mutex serializes ReadFrame and Close because agentcaller.Player unlocks before calling ReadFrame.
 type recordingAudioSource struct {
+	mu          sync.Mutex
 	inner       agentcaller.AudioSource
 	state       *voipCallState
 	cleanupPath string
-	closedOnce  sync.Once
+	closed      bool
 }
 
 func (s *recordingAudioSource) ReadFrame() ([]float32, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.inner == nil {
+		return nil, io.EOF
+	}
 	frame, err := s.inner.ReadFrame()
 	if err == nil && len(frame) > 0 && s.state != nil {
 		s.state.mu.Lock()
@@ -1172,15 +1427,19 @@ func (s *recordingAudioSource) ReadFrame() ([]float32, error) {
 }
 
 func (s *recordingAudioSource) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
 	var err error
-	s.closedOnce.Do(func() {
-		if s.inner != nil {
-			err = s.inner.Close()
-		}
-		if s.cleanupPath != "" {
-			_ = os.Remove(s.cleanupPath)
-		}
-	})
+	if s.inner != nil {
+		err = s.inner.Close()
+	}
+	if s.cleanupPath != "" {
+		_ = os.Remove(s.cleanupPath)
+	}
 	return err
 }
 
@@ -1220,18 +1479,19 @@ func (v *countingVideoRecorder) Close() error {
 }
 
 // muxCallAVToMP4 combines recorded H.264 Annex-B video + 16 kHz WAV audio into a playable MP4 using ffmpeg.
-func muxCallAVToMP4(ctx context.Context, videoPath, audioPath, outMP4 string) error {
+func muxCallAVToMP4(ctx context.Context, videoPath, audioPath, outMP4 string, fps float64) error {
 	ffmpegPath, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		return err
 	}
-	mCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(mCtx, ffmpegPath,
+	if fps <= 0 || fps > 60 {
+		fps = 15
+	}
+	cmd := exec.CommandContext(ctx, ffmpegPath,
 		"-y", "-loglevel", "error",
-		"-r", "15", "-f", "h264", "-i", videoPath,
+		"-r", fmt.Sprintf("%.2f", fps), "-f", "h264", "-i", videoPath,
 		"-i", audioPath,
-		"-c:v", "copy", "-c:a", "aac", "-b:a", "64k", "-shortest",
+		"-c:v", "copy", "-c:a", "aac", "-b:a", "64k",
 		outMP4,
 	)
 	if err := cmd.Run(); err != nil {
@@ -1295,15 +1555,18 @@ func synthesizeSpeechTo16kWAV(ctx context.Context, text, outDir string) (string,
 	defer cancel()
 
 	if custom := strings.TrimSpace(os.Getenv("WACONNECT_TTS_CMD")); custom != "" {
+		if !strings.Contains(custom, "{out}") || !strings.Contains(custom, "{text}") {
+			_ = os.Remove(outPath)
+			return "", fmt.Errorf("WACONNECT_TTS_CMD must contain both {out} and {text} placeholders")
+		}
 		argv := splitTTSArgs(custom)
 		if len(argv) == 0 {
 			_ = os.Remove(outPath)
 			return "", fmt.Errorf("WACONNECT_TTS_CMD is empty")
 		}
+		repl := strings.NewReplacer("{out}", outPath, "{text}", text)
 		for i, a := range argv {
-			a = strings.ReplaceAll(a, "{out}", outPath)
-			a = strings.ReplaceAll(a, "{text}", text)
-			argv[i] = a
+			argv[i] = repl.Replace(a)
 		}
 		cmd := exec.CommandContext(tCtx, argv[0], argv[1:]...)
 		if err := cmd.Run(); err != nil {

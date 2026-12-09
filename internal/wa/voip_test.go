@@ -79,11 +79,11 @@ func TestDualTrackWAVRecorderMixingAndHeader(t *testing.T) {
 	if err := rec.WriteFrame(fPeer3); err != nil {
 		t.Fatal(err)
 	}
-	if rec.Frames() != 3 {
-		t.Fatalf("expected 3 frames recorded, got %d", rec.Frames())
-	}
 	if err := rec.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if rec.Frames() != 3 {
+		t.Fatalf("expected 3 frames recorded, got %d", rec.Frames())
 	}
 	// Idempotent second Close().
 	if err := rec.Close(); err != nil {
@@ -173,17 +173,113 @@ func TestRecordingAudioSourceMirrorsAndCleansTempFile(t *testing.T) {
 	if err != nil || len(fr) != agentcaller.FrameSamples {
 		t.Fatalf("ReadFrame failed: len=%d err=%v", len(fr), err)
 	}
-	outRec.mu.Lock()
-	qLen := len(outRec.txQueue)
-	outRec.mu.Unlock()
-	if qLen != 1 {
-		t.Fatalf("expected 1 mirrored local frame in txQueue, got %d", qLen)
-	}
 	if err := wrapped.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Calling ReadFrame after Close must return io.EOF cleanly without racing.
+	if _, err := wrapped.ReadFrame(); err != io.EOF {
+		t.Fatalf("expected io.EOF after Close(), got %v", err)
+	}
+	if err := outRec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if outRec.Frames() < 1 {
+		t.Fatalf("expected mirrored local frame written to WAV, got %d frames", outRec.Frames())
+	}
 	if _, err := os.Stat(inPath); !os.IsNotExist(err) {
 		t.Fatalf("expected cleanupPath %s removed on Close(), stat err=%v", inPath, err)
+	}
+}
+
+func TestDualTrackWAVRecorderLocalOnlyWhenPeerMuted(t *testing.T) {
+	dir := t.TempDir()
+	wavPath := filepath.Join(dir, "local_only.wav")
+	rec, err := newDualTrackWAVRecorderWithInterval(wavPath, 10*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Peer sends ZERO frames (completely muted); agent pushes 3 local frames.
+	for n := 0; n < 3; n++ {
+		fr := make([]float32, agentcaller.FrameSamples)
+		for i := range fr {
+			fr[i] = 0.5
+		}
+		rec.PushLocalFrame(fr)
+	}
+	// Wait for ticker ticks to flush frames in real time before Close.
+	time.Sleep(50 * time.Millisecond)
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Frames() < 3 {
+		t.Fatalf("expected >=3 local-only frames recorded while peer muted, got %d", rec.Frames())
+	}
+	raw, err := os.ReadFile(wavPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify first frame contains the local 0.5 PCM sample (~16383), not silence.
+	s0 := int16(binary.LittleEndian.Uint16(raw[44:46]))
+	if math.Abs(float64(s0)-16383) > 2 {
+		t.Fatalf("expected local-only sample ~16383, got %d", s0)
+	}
+}
+
+func TestVoIPMidCallFirewallZeroFrameCleanupAndTTSValidation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	appDB, err := db.Open(filepath.Join(dir, "waconnect.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = appDB.Close() }()
+
+	mgr := NewManager(filepath.Join(dir, "whatsapp_session.db"), appDB, nil)
+	peerJID := "919876001234@s.whatsapp.net"
+
+	// Register an active call with a 0-frame WAV recorder, then block the peer mid-call.
+	zeroWav := filepath.Join(dir, "zero.wav")
+	rec, err := newDualTrackWAVRecorder(zeroWav)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &voipCallState{
+		callID:    "live_call_1",
+		chatJID:   peerJID,
+		direction: "inbound",
+		mediaType: "voice",
+		startedAt: time.Now(),
+		recording: true,
+		audioRec:  rec,
+		audioPath: zeroWav,
+	}
+	mgr.registerVoIPCall(st)
+
+	// Block the peer dynamically while call is active.
+	if err := appDB.SetChatBlocked(ctx, peerJID, true); err != nil {
+		t.Fatal(err)
+	}
+	out, err := mgr.ManageCall(ctx, CallReq{Action: "status"})
+	if err != nil || strings.Contains(out, "live_call_1") {
+		t.Fatalf("expected mid-call blocked peer hidden from status, got out=%q err=%v", out, err)
+	}
+	if _, err := mgr.findVoIPCall("live_call_1", "", false); err == nil {
+		t.Fatal("expected findVoIPCall to refuse mid-call blocked peer")
+	}
+
+	// Stopping a 0-frame recording removes the empty 44-byte WAV file.
+	ap, _, _ := mgr.stopCallRecording(st, 5*time.Second)
+	if ap != "" {
+		t.Fatalf("expected empty audioPath for 0-frame recording, got %q", ap)
+	}
+	if _, err := os.Stat(zeroWav); !os.IsNotExist(err) {
+		t.Fatalf("expected 0-frame WAV %s deleted, stat err=%v", zeroWav, err)
+	}
+
+	// WACONNECT_TTS_CMD missing placeholders must fail cleanly.
+	t.Setenv("WACONNECT_TTS_CMD", "echo hello")
+	if _, err := synthesizeSpeechTo16kWAV(ctx, "hi", dir); err == nil || !strings.Contains(err.Error(), "{out}") {
+		t.Fatalf("expected placeholder error for invalid WACONNECT_TTS_CMD, got %v", err)
 	}
 }
 

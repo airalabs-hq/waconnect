@@ -2006,6 +2006,9 @@ func (s *Service) regCall(srv *sdkmcp.Server) {
 			if rec == nil {
 				return errResult(fmt.Sprintf("Call recording %q not found.", cid)), nil
 			}
+			if rec.Status == "recording" {
+				return errResult(fmt.Sprintf("Call %q is still recording — hang up or stop recording before transcribing.", cid)), nil
+			}
 			audioSrc := strings.TrimSpace(rec.AudioPath)
 			if audioSrc == "" {
 				return errResult(fmt.Sprintf("Call %q has no recorded audio WAV file.", cid)), nil
