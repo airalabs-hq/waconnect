@@ -1061,8 +1061,11 @@ func upsertJSON(path, rootKey, name string, entry map[string]any) error {
 	}
 	doc := map[string]any{}
 	if raw, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("invalid JSON in %s: %w", path, err)
+		cleaned := stripJSONC(raw)
+		if len(strings.TrimSpace(string(cleaned))) > 0 {
+			if err := json.Unmarshal(cleaned, &doc); err != nil {
+				return fmt.Errorf("invalid JSON in %s: %w", path, err)
+			}
 		}
 	}
 	servers, _ := doc[rootKey].(map[string]any)
@@ -1076,6 +1079,93 @@ func upsertJSON(path, rootKey, name string, entry map[string]any) error {
 		return err
 	}
 	return atomicWriteFile(path, append(out, '\n'), 0o600)
+}
+
+// stripJSONC removes // line comments, /* block comments */, and trailing commas
+// outside quoted strings so VS Code / Zed JSONC settings files parse cleanly.
+func stripJSONC(raw []byte) []byte {
+	// Strip UTF-8 BOM if present.
+	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+		raw = raw[3:]
+	}
+	noComments := make([]byte, 0, len(raw))
+	inStr := false
+	esc := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inStr {
+			noComments = append(noComments, c)
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			noComments = append(noComments, c)
+			continue
+		}
+		if c == '/' && i+1 < len(raw) {
+			if raw[i+1] == '/' {
+				i += 2
+				for i < len(raw) && raw[i] != '\n' {
+					i++
+				}
+				if i < len(raw) {
+					noComments = append(noComments, '\n')
+				}
+				continue
+			}
+			if raw[i+1] == '*' {
+				i += 2
+				for i+1 < len(raw) && !(raw[i] == '*' && raw[i+1] == '/') {
+					i++
+				}
+				if i+1 < len(raw) {
+					i++
+				}
+				continue
+			}
+		}
+		noComments = append(noComments, c)
+	}
+	// Second pass: drop trailing commas immediately preceding '}' or ']' (ignoring whitespace).
+	out := make([]byte, 0, len(noComments))
+	inStr, esc = false, false
+	for i := 0; i < len(noComments); i++ {
+		c := noComments[i]
+		if inStr {
+			out = append(out, c)
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			out = append(out, c)
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < len(noComments) && (noComments[j] == ' ' || noComments[j] == '\t' || noComments[j] == '\n' || noComments[j] == '\r') {
+				j++
+			}
+			if j < len(noComments) && (noComments[j] == '}' || noComments[j] == ']') {
+				continue
+			}
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 func findMarkerBlock(doc, beginMarker, endMarker string) (int, int, bool) {

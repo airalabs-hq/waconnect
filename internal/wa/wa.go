@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	qrcode "github.com/skip2/go-qrcode"
@@ -172,7 +173,11 @@ type Manager struct {
 	updatedAt   int64
 	pairCancel  context.CancelFunc
 	closed      bool
-	activeCalls map[string]activeCall
+	baseCtx             context.Context
+	baseCancel          context.CancelFunc
+	syncContactsRunning atomic.Bool
+	syncGroupsRunning   atomic.Bool
+	activeCalls         map[string]activeCall
 	histWaiters map[chan struct{}]struct{}
 	evSubs      map[chan LiveEvent]struct{}
 	presences   map[string]presenceState
@@ -183,14 +188,24 @@ func NewManager(sessionDBPath string, database *db.DB, logger *log.Logger) *Mana
 	if logger == nil {
 		logger = log.Default()
 	}
+	bCtx, bCancel := context.WithCancel(context.Background())
 	return &Manager{
 		sessionDBPath: sessionDBPath,
 		db:            database,
 		logger:        logger,
 		state:         "disconnected",
 		updatedAt:     time.Now().Unix(),
+		baseCtx:       bCtx,
+		baseCancel:    bCancel,
 		activeCalls:   make(map[string]activeCall),
 	}
+}
+
+func (m *Manager) lifecycleCtx() context.Context {
+	if m.baseCtx != nil {
+		return m.baseCtx
+	}
+	return context.Background()
 }
 
 func (m *Manager) Start(ctx context.Context) error {
@@ -684,6 +699,9 @@ func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.closed = true
+	if m.baseCancel != nil {
+		m.baseCancel()
+	}
 	if m.pairCancel != nil {
 		m.pairCancel()
 		m.pairCancel = nil
@@ -1204,8 +1222,8 @@ func (m *Manager) EmitEvent(ev LiveEvent) {
 			return
 		}
 		if ev.ChatName == "" && ev.ChatJID != "" {
-			if ch, _ := m.db.ResolveChat(ev.ChatJID); ch != nil && ch.Name != "" {
-				ev.ChatName = ch.Name
+			if name := m.db.ChatName(ev.ChatJID); name != "" {
+				ev.ChatName = name
 			}
 		}
 	}
@@ -1227,7 +1245,11 @@ func (m *Manager) syncContacts(cli *whatsmeow.Client) {
 	if cli == nil || cli.Store == nil || cli.Store.Contacts == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	if !m.syncContactsRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer m.syncContactsRunning.Store(false)
+	ctx, cancel := context.WithTimeout(m.lifecycleCtx(), 20*time.Second)
 	defer cancel()
 	all, err := cli.Store.Contacts.GetAllContacts(ctx)
 	if err != nil || len(all) == 0 {
@@ -1271,7 +1293,11 @@ func (m *Manager) syncGroups(cli *whatsmeow.Client) {
 	if cli == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	if !m.syncGroupsRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer m.syncGroupsRunning.Store(false)
+	ctx, cancel := context.WithTimeout(m.lifecycleCtx(), 20*time.Second)
 	defer cancel()
 	groups, err := cli.GetJoinedGroups(ctx)
 	if err != nil {
@@ -1324,7 +1350,6 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	m.mu.RUnlock()
 
 	var protoEvts []*events.Message
-	var reactionEvts []*events.Message
 	var pollVoteEvts []*events.Message
 	for _, conv := range evt.Data.GetConversations() {
 		rawID := strings.TrimSpace(conv.GetID())
@@ -1347,7 +1372,7 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 			JID: resolvedChat, Name: firstNonEmpty(conv.GetDisplayName(), conv.GetName()),
 			Phone: phoneOf(resolvedChat), LID: conv.GetLidJID(),
 			IsGroup: chatJID.Server == types.GroupServer, IsBusiness: conv.GetIsMarketingMessageThread(),
-			UnreadCount: unread, Archived: conv.GetArchived(),
+			UnreadCount: unread, Archived: conv.GetArchived(), ArchivedSet: true,
 			Pinned: conv.GetPinned() > 0, MutedUntil: normalizeMuteEnd(int64(conv.GetMuteEndTime())),
 			LastMessageAt: int64(conv.GetLastMsgTimestamp()),
 		})
@@ -1361,8 +1386,10 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 						protoEvts = append(protoEvts, parsed)
 						continue
 					}
-					if extractReactionMessage(parsed.Message) != nil {
-						reactionEvts = append(reactionEvts, parsed)
+					if rx, ok := m.parseReactionEvent(ctx, parsed, localLIDs); ok {
+						if rx.TargetMsgID != "" && rx.ChatJID != "" {
+							batch.Reactions = append(batch.Reactions, rx)
+						}
 						continue
 					}
 					if extractPollUpdateMessage(parsed.Message) != nil {
@@ -1385,9 +1412,6 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	_ = m.db.UpsertBatch(ctx, batch)
 	for _, pe := range protoEvts {
 		m.applyProtocolEvent(ctx, pe, localLIDs)
-	}
-	for _, re := range reactionEvts {
-		m.applyReactionEvent(ctx, re, localLIDs)
 	}
 	for _, ve := range pollVoteEvts {
 		m.applyPollVoteEvent(ctx, ve, localLIDs)
@@ -1574,10 +1598,11 @@ func extractReactionMessage(msg *waE2E.Message) *waE2E.ReactionMessage {
 	return nil
 }
 
-// applyReactionEvent persists incoming/synced emoji reactions (and removals when emoji == "").
-func (m *Manager) applyReactionEvent(ctx context.Context, evt *events.Message, localLIDs map[string]string) bool {
+// parseReactionEvent parses a live or synced reaction message (plain or encrypted).
+// Returns (reaction, true) if evt was a reaction event (even if undecryptable/empty).
+func (m *Manager) parseReactionEvent(ctx context.Context, evt *events.Message, localLIDs map[string]string) (db.Reaction, bool) {
 	if evt == nil || evt.Message == nil {
-		return false
+		return db.Reaction{}, false
 	}
 	rm := extractReactionMessage(evt.Message)
 	var targetID string
@@ -1597,14 +1622,14 @@ func (m *Manager) applyReactionEvent(ctx context.Context, evt *events.Message, l
 			}
 		}
 		if rm == nil {
-			return true
+			return db.Reaction{}, true
 		}
 	} else {
-		return false
+		return db.Reaction{}, false
 	}
 	chatJID := m.normalizeJID(ctx, evt.Info.Chat, localLIDs)
-	if targetID == "" || chatJID == "" || m.db == nil {
-		return true
+	if targetID == "" || chatJID == "" {
+		return db.Reaction{}, true
 	}
 	senderJID := m.normalizeJID(ctx, evt.Info.Sender, localLIDs)
 	if senderJID == "" && evt.Info.IsFromMe {
@@ -1625,16 +1650,27 @@ func (m *Manager) applyReactionEvent(ctx context.Context, evt *events.Message, l
 	if ts <= 0 {
 		ts = time.Now().Unix()
 	}
-	emoji := strings.TrimSpace(rm.GetText())
-	_ = m.db.UpsertReaction(ctx, db.Reaction{
+	return db.Reaction{
 		ChatJID: chatJID, TargetMsgID: targetID, SenderJID: senderJID,
-		SenderName: senderName, Emoji: emoji, Timestamp: ts,
-	})
+		SenderName: senderName, Emoji: strings.TrimSpace(rm.GetText()), Timestamp: ts,
+	}, true
+}
+
+// applyReactionEvent persists incoming/synced emoji reactions (and removals when emoji == "").
+func (m *Manager) applyReactionEvent(ctx context.Context, evt *events.Message, localLIDs map[string]string) bool {
+	rx, ok := m.parseReactionEvent(ctx, evt, localLIDs)
+	if !ok {
+		return false
+	}
+	if rx.TargetMsgID == "" || rx.ChatJID == "" || m.db == nil {
+		return true
+	}
+	_ = m.db.UpsertReaction(ctx, rx)
 	if localLIDs == nil {
 		m.EmitEvent(LiveEvent{
-			Type: "reaction", ChatJID: chatJID, SenderJID: senderJID, SenderName: senderName,
-			FromMe: evt.Info.IsFromMe, MessageID: targetID, MsgType: "reaction",
-			Body: emoji, Timestamp: ts,
+			Type: "reaction", ChatJID: rx.ChatJID, SenderJID: rx.SenderJID, SenderName: rx.SenderName,
+			FromMe: evt.Info.IsFromMe, MessageID: rx.TargetMsgID, MsgType: "reaction",
+			Body: rx.Emoji, Timestamp: rx.Timestamp,
 		})
 	}
 	return true

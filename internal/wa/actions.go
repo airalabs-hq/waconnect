@@ -442,9 +442,16 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatJID, msgID, toChat
 
 	switch orig.MsgType {
 	case "image", "video", "audio", "voice_note", "document", "sticker":
-		_, data, dErr := m.DownloadMedia(ctx, *orig, mediaDir)
+		dlPath, data, dErr := m.DownloadMedia(ctx, *orig, mediaDir)
 		if dErr != nil {
 			return "", fmt.Errorf("download source media for forward: %w", dErr)
+		}
+		if len(data) == 0 && dlPath != "" {
+			var rErr error
+			data, rErr = os.ReadFile(dlPath)
+			if rErr != nil {
+				return "", fmt.Errorf("read downloaded source media for forward: %w", rErr)
+			}
 		}
 		var wmType whatsmeow.MediaType
 		switch orig.MsgType {
@@ -801,13 +808,20 @@ func (m *Manager) RevokeMessage(ctx context.Context, chatJID, msgID string) (str
 	return resp.ID, nil
 }
 
+const maxInlineDownloadBytes = 512 * 1024
+
 // DownloadMedia decrypts and downloads an attachment from WhatsApp CDN into destDir,
-// reusing cached files on disk and writing atomically via a temporary file.
+// streaming straight to disk without buffering large media in RAM and only returning
+// inline bytes for small attachments (<=512 KiB).
 func (m *Manager) DownloadMedia(ctx context.Context, msg db.Message, destDir string) (string, []byte, error) {
 	outPath := mediaFilePath(destDir, msg.ChatJID, msg.ID, msg.MediaFilename, msg.MediaMime, msg.MsgType)
 	if info, err := os.Stat(outPath); err == nil && !info.IsDir() && info.Size() > 0 {
-		if cached, err := os.ReadFile(outPath); err == nil {
-			return outPath, cached, nil
+		if info.Size() <= maxInlineDownloadBytes {
+			if cached, err := os.ReadFile(outPath); err == nil {
+				return outPath, cached, nil
+			}
+		} else {
+			return outPath, nil, nil
 		}
 	}
 
@@ -844,10 +858,6 @@ func (m *Manager) DownloadMedia(ctx context.Context, msg db.Message, destDir str
 	default:
 		mt, mms = whatsmeow.MediaDocument, "document"
 	}
-	data, err := cli.DownloadMediaWithPath(ctx, msg.MediaDirectPath, msg.MediaEncSHA256, msg.MediaSHA256, msg.MediaKey, mt, mms, len(msg.MediaSHA256) == 0)
-	if err != nil {
-		return "", nil, fmt.Errorf("whatsapp media download failed: %w", err)
-	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		return "", nil, err
 	}
@@ -856,21 +866,32 @@ func (m *Manager) DownloadMedia(ctx context.Context, msg db.Message, destDir str
 		return "", nil, err
 	}
 	tmpPath := tf.Name()
-	if _, err := tf.Write(data); err != nil {
+	dlErr := cli.DownloadMediaWithPathToFile(ctx, msg.MediaDirectPath, msg.MediaEncSHA256, msg.MediaSHA256, msg.MediaKey, mt, mms, len(msg.MediaSHA256) == 0, tf)
+	if dlErr != nil {
 		_ = tf.Close()
 		_ = os.Remove(tmpPath)
-		return "", nil, err
+		return "", nil, fmt.Errorf("whatsapp media download failed: %w", dlErr)
 	}
+	fi, statErr := tf.Stat()
 	if err := tf.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return "", nil, err
+	}
+	if statErr == nil && fi.Size() > maxUploadBytes {
+		_ = os.Remove(tmpPath)
+		return "", nil, fmt.Errorf("media attachment %q exceeds 64 MiB download limit (%d bytes)", msg.ID, fi.Size())
 	}
 	_ = os.Chmod(tmpPath, 0o600)
 	if err := os.Rename(tmpPath, outPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return "", nil, err
 	}
-	return outPath, data, nil
+	if statErr == nil && fi.Size() <= maxInlineDownloadBytes {
+		if data, rErr := os.ReadFile(outPath); rErr == nil {
+			return outPath, data, nil
+		}
+	}
+	return outPath, nil, nil
 }
 
 // ManageChat handles chat state, account & call controls (mark read/unread, archive, mute, pin, star, disappearing, typing, profile_pic, check_whatsapp, blocklist, block_contact, unblock_contact, set_about, call_reject).

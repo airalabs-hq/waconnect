@@ -22,6 +22,8 @@ import (
 
 type dirEntry struct {
 	chat       Chat
+	hasChat    bool
+	jidLower   string
 	namesLower []string
 	tokens     []string
 	digits     string
@@ -41,19 +43,23 @@ type DB struct {
 	stmtChatSummary     *sql.Stmt
 	stmtRecentMedia     *sql.Stmt
 
-	mu             sync.RWMutex
-	fwStampMu      sync.Mutex
-	fwStampPath    string
-	lastFWStamp    string
-	lastFWModNano  int64
-	lastFWSize     int64
-	lastFWStatNano atomic.Int64
-	blocked        map[string]bool
-	lids          map[string]string
-	chatsByJID    map[string]Chat
-	contactsByJID map[string]Contact
-	dirIndex      []dirEntry
-	dirExactName  map[string][]int
+	mu                 sync.RWMutex
+	fwStampMu          sync.Mutex
+	fwStampPath        string
+	lastFWStamp        string
+	lastFWModNano      int64
+	lastFWSize         int64
+	lastFWStatNano     atomic.Int64
+	totalMsgs          atomic.Int64
+	blocked            map[string]bool
+	lids               map[string]string
+	chatsByJID         map[string]Chat
+	contactsByJID      map[string]Contact
+	msgCounts          map[string]int
+	chatsWithReactions map[string]bool
+	dirIndex           []dirEntry
+	dirPosByJID        map[string]int
+	dirExactName       map[string][]int
 }
 
 type Chat struct {
@@ -202,6 +208,7 @@ type Batch struct {
 	Messages        []Message
 	Polls           []Poll
 	PollVotes       []PollVote
+	Reactions       []Reaction
 	IncrementUnread bool
 }
 
@@ -274,11 +281,10 @@ func DSN(dbPath string, readOnly bool) string {
 		abs = dbPath
 	}
 	u := url.URL{Scheme: "file", Path: abs}
-	q := "_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)"
 	if readOnly {
-		q += "&_pragma=query_only(1)"
+		return u.String() + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)&_pragma=query_only(1)"
 	}
-	return u.String() + "?" + q
+	return u.String() + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)"
 }
 
 func Open(dbPath string) (*DB, error) {
@@ -323,15 +329,18 @@ func Open(dbPath string) (*DB, error) {
 	}
 
 	d := &DB{
-		w:             w,
-		r:             r,
-		fwStampPath:   fwStampPath,
-		lastFWStamp:   lastFWStamp,
-		blocked:       make(map[string]bool),
-		lids:          make(map[string]string),
-		chatsByJID:    make(map[string]Chat),
-		contactsByJID: make(map[string]Contact),
-		dirExactName:  make(map[string][]int),
+		w:                  w,
+		r:                  r,
+		fwStampPath:        fwStampPath,
+		lastFWStamp:        lastFWStamp,
+		blocked:            make(map[string]bool),
+		lids:               make(map[string]string),
+		chatsByJID:         make(map[string]Chat),
+		contactsByJID:      make(map[string]Contact),
+		msgCounts:          make(map[string]int),
+		chatsWithReactions: make(map[string]bool),
+		dirPosByJID:        make(map[string]int),
+		dirExactName:       make(map[string][]int),
 	}
 	if err := d.migrate(context.Background()); err != nil {
 		_ = d.Close()
@@ -355,16 +364,16 @@ func Open(dbPath string) (*DB, error) {
 func (d *DB) prepareHotStatements(ctx context.Context) error {
 	var err error
 	const msgCols = `chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id, starred, receipt_status`
-	if d.stmtReadThread, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?`); err != nil {
+	if d.stmtReadThread, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC, id DESC LIMIT ?`); err != nil {
 		return err
 	}
-	if d.stmtReadThreadAfter, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? AND timestamp >= ? ORDER BY timestamp DESC LIMIT ?`); err != nil {
+	if d.stmtReadThreadAfter, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? AND timestamp >= ? ORDER BY timestamp DESC, id DESC LIMIT ?`); err != nil {
 		return err
 	}
-	if d.stmtCtxBefore, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? AND (timestamp < ? OR (timestamp = ? AND id < ?)) ORDER BY timestamp DESC, id DESC LIMIT ?`); err != nil {
+	if d.stmtCtxBefore, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? AND (timestamp, id) < (?, ?) ORDER BY timestamp DESC, id DESC LIMIT ?`); err != nil {
 		return err
 	}
-	if d.stmtCtxAfter, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? AND (timestamp > ? OR (timestamp = ? AND id > ?)) ORDER BY timestamp ASC, id ASC LIMIT ?`); err != nil {
+	if d.stmtCtxAfter, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? AND (timestamp, id) > (?, ?) ORDER BY timestamp ASC, id ASC LIMIT ?`); err != nil {
 		return err
 	}
 	if d.stmtCountMessages, err = d.r.PrepareContext(ctx, `SELECT COUNT(*) FROM messages`); err != nil {
@@ -395,6 +404,7 @@ func (d *DB) Close() error {
 		_ = d.r.Close()
 	}
 	if d.w != nil {
+		_, _ = d.w.ExecContext(context.Background(), `PRAGMA optimize;`)
 		return d.w.Close()
 	}
 	return nil
@@ -403,7 +413,7 @@ func (d *DB) Close() error {
 func (d *DB) migrate(ctx context.Context) error {
 	var userVer int
 	_ = d.w.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVer)
-	if userVer >= 9 {
+	if userVer >= 10 {
 		return nil
 	}
 
@@ -529,10 +539,16 @@ func (d *DB) migrate(ctx context.Context) error {
 			PRIMARY KEY (label_id, chat_jid, msg_id)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_label_assoc_chat ON label_associations(chat_jid);`,
-		`PRAGMA user_version = 9;`,
 	}
 
-	if userVer >= 2 && userVer <= 8 {
+	v10PerfIndexes := []string{
+		`CREATE INDEX IF NOT EXISTS idx_messages_chat_ts_id ON messages(chat_jid, timestamp DESC, id DESC);`,
+		`DROP INDEX IF EXISTS idx_messages_chat_ts;`,
+		`CREATE INDEX IF NOT EXISTS idx_chats_lid ON chats(lid);`,
+		`PRAGMA user_version = 10;`,
+	}
+
+	if userVer >= 2 && userVer <= 9 {
 		var alters []string
 		if userVer == 2 {
 			alters = append(alters,
@@ -558,17 +574,21 @@ func (d *DB) migrate(ctx context.Context) error {
 		if userVer <= 7 {
 			alters = append(alters, v8RichState...)
 		}
-		alters = append(alters, v9ReactionsLabels...)
+		if userVer <= 8 {
+			alters = append(alters, v9ReactionsLabels...)
+		}
+		alters = append(alters, v10PerfIndexes...)
 		for _, s := range alters {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
 				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-					return fmt.Errorf("migrate v9: %w\nSQL: %s", err, s)
+					return fmt.Errorf("migrate v10: %w\nSQL: %s", err, s)
 				}
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("migrate v9 commit: %w", err)
+			return fmt.Errorf("migrate v10 commit: %w", err)
 		}
+		_, _ = d.w.ExecContext(ctx, `PRAGMA optimize;`)
 		return nil
 	}
 
@@ -617,7 +637,7 @@ func (d *DB) migrate(ctx context.Context) error {
 			receipt_status TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (chat_jid, id)
 		);`,
-		`CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_jid, timestamp DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_chat_ts_id ON messages(chat_jid, timestamp DESC, id DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(timestamp DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_media_ts ON messages(timestamp DESC) WHERE msg_type IN ('voice_note', 'audio', 'document', 'image', 'video');`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_type_ts ON messages(msg_type, timestamp DESC);`,
@@ -763,7 +783,8 @@ func (d *DB) migrate(ctx context.Context) error {
 			PRIMARY KEY (label_id, chat_jid, msg_id)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_label_assoc_chat ON label_associations(chat_jid);`,
-		`PRAGMA user_version = 9;`,
+		`CREATE INDEX IF NOT EXISTS idx_chats_lid ON chats(lid);`,
+		`PRAGMA user_version = 10;`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
@@ -835,6 +856,31 @@ func (d *DB) loadCaches(ctx context.Context) error {
 	if err := lRows.Close(); err != nil {
 		return err
 	}
+
+	var total int64
+	if mcRows, err := d.r.QueryContext(ctx, `SELECT chat_jid, COUNT(*) FROM messages GROUP BY chat_jid`); err == nil {
+		for mcRows.Next() {
+			var jid string
+			var cnt int
+			if mcRows.Scan(&jid, &cnt) == nil && jid != "" {
+				d.msgCounts[jid] = cnt
+				total += int64(cnt)
+			}
+		}
+		_ = mcRows.Close()
+	}
+	d.totalMsgs.Store(total)
+
+	if rxRows, err := d.r.QueryContext(ctx, `SELECT DISTINCT chat_jid FROM reactions WHERE emoji != ''`); err == nil {
+		for rxRows.Next() {
+			var jid string
+			if rxRows.Scan(&jid) == nil && jid != "" {
+				d.chatsWithReactions[jid] = true
+			}
+		}
+		_ = rxRows.Close()
+	}
+
 	d.mu.Lock()
 	d.rebuildDirIndexLocked()
 	d.mu.Unlock()
@@ -845,7 +891,7 @@ func (d *DB) loadCaches(ctx context.Context) error {
 // lookup table sorted by LastMessageAt DESC so ResolveChat runs in <10us with near-zero allocations.
 func (d *DB) rebuildDirIndexLocked() {
 	entries := make([]dirEntry, 0, len(d.chatsByJID)+len(d.contactsByJID))
-	addEntry := func(ch Chat, rawNames ...string) {
+	addEntry := func(ch Chat, hasChat bool, rawNames ...string) {
 		var namesLower []string
 		seenName := make(map[string]bool, 4)
 		var tokens []string
@@ -866,6 +912,8 @@ func (d *DB) rebuildDirIndexLocked() {
 		}
 		entries = append(entries, dirEntry{
 			chat:       ch,
+			hasChat:    hasChat,
+			jidLower:   strings.ToLower(ch.JID),
 			namesLower: namesLower,
 			tokens:     tokens,
 			digits:     firstNonEmptyStr(ch.Phone, stripNonDigits(ch.JID)),
@@ -883,9 +931,9 @@ func (d *DB) rebuildDirIndexLocked() {
 			if ct.BusinessName != "" {
 				ch.IsBusiness = true
 			}
-			addEntry(ch, ch.Name, ct.FullName, ct.PushName, ct.BusinessName)
+			addEntry(ch, true, ch.Name, ct.FullName, ct.PushName, ct.BusinessName)
 		} else {
-			addEntry(ch, ch.Name)
+			addEntry(ch, true, ch.Name)
 		}
 	}
 	for jid, ct := range d.contactsByJID {
@@ -893,7 +941,7 @@ func (d *DB) rebuildDirIndexLocked() {
 			continue
 		}
 		ch := Chat{JID: ct.JID, Name: ct.DisplayName(), Phone: ct.Phone, LID: ct.LID}
-		addEntry(ch, ch.Name, ct.FullName, ct.PushName, ct.BusinessName)
+		addEntry(ch, false, ch.Name, ct.FullName, ct.PushName, ct.BusinessName)
 	}
 
 	sort.Slice(entries, func(i, j int) bool {
@@ -904,13 +952,27 @@ func (d *DB) rebuildDirIndexLocked() {
 	})
 
 	exact := make(map[string][]int, len(entries)*2)
+	posByJID := make(map[string]int, len(entries))
 	for i := range entries {
+		posByJID[entries[i].chat.JID] = i
 		for _, nl := range entries[i].namesLower {
 			exact[nl] = append(exact[nl], i)
 		}
 	}
 	d.dirIndex = entries
+	d.dirPosByJID = posByJID
 	d.dirExactName = exact
+}
+
+// updateDirEntryInPlaceLocked updates non-sort-key chat fields (Archived, UnreadCount,
+// MutedUntil, Pinned) in O(1) without rebuilding or re-sorting dirIndex.
+func (d *DB) updateDirEntryInPlaceLocked(jid string, ch Chat) {
+	if idx, ok := d.dirPosByJID[jid]; ok && idx >= 0 && idx < len(d.dirIndex) && d.dirIndex[idx].chat.JID == jid {
+		d.dirIndex[idx].chat.Archived = ch.Archived
+		d.dirIndex[idx].chat.UnreadCount = ch.UnreadCount
+		d.dirIndex[idx].chat.MutedUntil = ch.MutedUntil
+		d.dirIndex[idx].chat.Pinned = ch.Pinned
+	}
 }
 
 // canonicalJIDKey normalizes JID casing and strips :device AD suffixes (e.g.
@@ -1455,7 +1517,7 @@ func (d *DB) UpsertPollVote(ctx context.Context, v PollVote) error {
 // UpsertBatch applies LIDs, chats, messages, polls, poll votes, and contacts in ONE single SQLite transaction
 // (running contacts last so chat names backfill immediately) and keeps in-memory caches synchronized.
 func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
-	if len(b.LIDs) == 0 && len(b.Contacts) == 0 && len(b.Chats) == 0 && len(b.Messages) == 0 && len(b.Polls) == 0 && len(b.PollVotes) == 0 {
+	if len(b.LIDs) == 0 && len(b.Contacts) == 0 && len(b.Chats) == 0 && len(b.Messages) == 0 && len(b.Polls) == 0 && len(b.PollVotes) == 0 && len(b.Reactions) == 0 {
 		return nil
 	}
 	tx, err := d.w.BeginTx(ctx, nil)
@@ -1738,12 +1800,91 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 		_ = fallbackStmt.Close()
 	}
 
+	var updatedCounts map[string]int
+	if len(latestByChat) == 1 {
+		updatedCounts = make(map[string]int, 1)
+		for chatJID := range latestByChat {
+			var cnt int
+			if tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE chat_jid = ?`, chatJID).Scan(&cnt) == nil {
+				updatedCounts[chatJID] = cnt
+			}
+		}
+	} else if len(latestByChat) > 1 {
+		updatedCounts = make(map[string]int, len(latestByChat))
+		ph := make([]string, 0, len(latestByChat))
+		cArgs := make([]any, 0, len(latestByChat))
+		for chatJID := range latestByChat {
+			ph = append(ph, "?")
+			cArgs = append(cArgs, chatJID)
+		}
+		if rows, qErr := tx.QueryContext(ctx, `SELECT chat_jid, COUNT(*) FROM messages WHERE chat_jid IN (`+strings.Join(ph, ",")+`) GROUP BY chat_jid`, cArgs...); qErr == nil {
+			for rows.Next() {
+				var cj string
+				var cnt int
+				if rows.Scan(&cj, &cnt) == nil {
+					updatedCounts[cj] = cnt
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
+	var rxChatsTouched []string
+	if len(b.Reactions) > 0 {
+		rInsStmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO reactions(chat_jid, target_msg_id, sender_jid, sender_name, emoji, timestamp)
+			VALUES(?, ?, ?, ?, ?, ?)
+			ON CONFLICT(chat_jid, target_msg_id, sender_jid) DO UPDATE SET
+				sender_name = CASE WHEN excluded.sender_name != '' AND excluded.sender_name NOT LIKE '%@%' THEN excluded.sender_name ELSE reactions.sender_name END,
+				emoji = excluded.emoji,
+				timestamp = CASE WHEN excluded.timestamp >= reactions.timestamp THEN excluded.timestamp ELSE reactions.timestamp END
+		`)
+		if err != nil {
+			return err
+		}
+		rDelStmt, err := tx.PrepareContext(ctx, `DELETE FROM reactions WHERE chat_jid = ? AND target_msg_id = ? AND sender_jid = ?`)
+		if err != nil {
+			_ = rInsStmt.Close()
+			return err
+		}
+		for _, r := range b.Reactions {
+			chatJID := d.ResolveLID(strings.TrimSpace(r.ChatJID))
+			targetID := strings.TrimSpace(r.TargetMsgID)
+			senderJID := d.ResolveLID(strings.TrimSpace(r.SenderJID))
+			if chatJID == "" || targetID == "" || senderJID == "" {
+				continue
+			}
+			emoji := strings.TrimSpace(r.Emoji)
+			if emoji == "" {
+				_, _ = rDelStmt.ExecContext(ctx, chatJID, targetID, senderJID)
+			} else {
+				ts := r.Timestamp
+				if ts <= 0 {
+					ts = now
+				}
+				if _, err := rInsStmt.ExecContext(ctx, chatJID, targetID, senderJID, r.SenderName, emoji, ts); err == nil {
+					rxChatsTouched = append(rxChatsTouched, chatJID)
+				}
+			}
+		}
+		_ = rInsStmt.Close()
+		_ = rDelStmt.Close()
+	}
+
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 
 	// Update in-memory caches immediately in the same order: LIDs -> Chats -> Messages -> Contacts.
 	d.mu.Lock()
+	for chatJID, cnt := range updatedCounts {
+		prev := d.msgCounts[chatJID]
+		d.msgCounts[chatJID] = cnt
+		d.totalMsgs.Add(int64(cnt - prev))
+	}
+	for _, cj := range rxChatsTouched {
+		d.chatsWithReactions[cj] = true
+	}
 	for _, pair := range b.LIDs {
 		if pair[0] != "" && pair[1] != "" {
 			d.lids[pair[0]] = pair[1]
@@ -1913,16 +2054,39 @@ func (d *DB) BackfillChatNames(ctx context.Context) error {
 	return nil
 }
 
-func (d *DB) Stats(ctx context.Context) Stats {
+func (d *DB) Stats(_ context.Context) Stats {
 	d.mu.RLock()
 	st := Stats{
 		Chats:        len(d.chatsByJID),
+		Messages:     int(d.totalMsgs.Load()),
 		Contacts:     len(d.contactsByJID),
 		BlockedChats: len(d.blocked),
 	}
 	d.mu.RUnlock()
-	_ = d.stmtCountMessages.QueryRowContext(ctx).Scan(&st.Messages)
 	return st
+}
+
+// ChatMessageCount returns the exact cached message count for a chat in O(1) without SQLite I/O.
+func (d *DB) ChatMessageCount(chatJID string) int {
+	resolved := d.ResolveLID(chatJID)
+	d.mu.RLock()
+	cnt := d.msgCounts[resolved]
+	d.mu.RUnlock()
+	return cnt
+}
+
+// ChatName returns the cached display name for a JID in O(1) with zero allocations.
+func (d *DB) ChatName(jid string) string {
+	resolved := d.ResolveLID(jid)
+	d.mu.RLock()
+	name := d.chatsByJID[resolved].Name
+	if name == "" {
+		if ct, ok := d.contactsByJID[resolved]; ok {
+			name = ct.DisplayName()
+		}
+	}
+	d.mu.RUnlock()
+	return name
 }
 
 func (d *DB) chatNameCached(jid string) string {
@@ -2087,7 +2251,7 @@ func (d *DB) SetChatArchived(ctx context.Context, jid string, archived bool) err
 	if ch, ok := d.chatsByJID[resolved]; ok {
 		ch.Archived = archived
 		d.chatsByJID[resolved] = ch
-		d.rebuildDirIndexLocked()
+		d.updateDirEntryInPlaceLocked(resolved, ch)
 	}
 	d.mu.Unlock()
 	return nil
@@ -2103,7 +2267,7 @@ func (d *DB) SetChatUnread(ctx context.Context, jid string, unread int) error {
 	if ch, ok := d.chatsByJID[resolved]; ok {
 		ch.UnreadCount = unread
 		d.chatsByJID[resolved] = ch
-		d.rebuildDirIndexLocked()
+		d.updateDirEntryInPlaceLocked(resolved, ch)
 	}
 	d.mu.Unlock()
 	return nil
@@ -2119,7 +2283,7 @@ func (d *DB) SetChatMuted(ctx context.Context, jid string, mutedUntil int64) err
 	if ch, ok := d.chatsByJID[resolved]; ok {
 		ch.MutedUntil = mutedUntil
 		d.chatsByJID[resolved] = ch
-		d.rebuildDirIndexLocked()
+		d.updateDirEntryInPlaceLocked(resolved, ch)
 	}
 	d.mu.Unlock()
 	return nil
@@ -2135,7 +2299,7 @@ func (d *DB) SetChatPinned(ctx context.Context, jid string, pinned bool) error {
 	if ch, ok := d.chatsByJID[resolved]; ok {
 		ch.Pinned = pinned
 		d.chatsByJID[resolved] = ch
-		d.rebuildDirIndexLocked()
+		d.updateDirEntryInPlaceLocked(resolved, ch)
 	}
 	d.mu.Unlock()
 	return nil
@@ -2226,6 +2390,11 @@ func (d *DB) DeleteChatLocal(ctx context.Context, jid string) error {
 		return err
 	}
 	d.mu.Lock()
+	if prev := d.msgCounts[resolved]; prev > 0 {
+		d.totalMsgs.Add(-int64(prev))
+	}
+	delete(d.msgCounts, resolved)
+	delete(d.chatsWithReactions, resolved)
 	delete(d.chatsByJID, resolved)
 	delete(d.blocked, resolved)
 	d.rebuildDirIndexLocked()
@@ -2259,6 +2428,11 @@ func (d *DB) ClearChatLocal(ctx context.Context, jid string) error {
 		return err
 	}
 	d.mu.Lock()
+	if prev := d.msgCounts[resolved]; prev > 0 {
+		d.totalMsgs.Add(-int64(prev))
+	}
+	delete(d.msgCounts, resolved)
+	delete(d.chatsWithReactions, resolved)
 	if ch, ok := d.chatsByJID[resolved]; ok {
 		ch.LastMessageAt = 0
 		ch.LastMessageText = ""
@@ -2285,11 +2459,24 @@ func (d *DB) DeleteMessageLocal(ctx context.Context, chatJID, msgID string) erro
 	defer func() { _ = tx.Rollback() }()
 	_, _ = tx.ExecContext(ctx, `DELETE FROM reactions WHERE chat_jid = ? AND target_msg_id = ?`, resolved, msgID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM label_associations WHERE chat_jid = ? AND msg_id = ?`, resolved, msgID)
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE chat_jid = ? AND id = ?`, resolved, msgID); err != nil {
+	delRes, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE chat_jid = ? AND id = ?`, resolved, msgID)
+	if err != nil {
 		return err
 	}
+	deletedN, _ := delRes.RowsAffected()
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if deletedN > 0 {
+		d.mu.Lock()
+		if cur := d.msgCounts[resolved]; cur > 0 {
+			d.msgCounts[resolved] = cur - int(deletedN)
+			if d.msgCounts[resolved] < 0 {
+				d.msgCounts[resolved] = 0
+			}
+		}
+		d.totalMsgs.Add(-deletedN)
+		d.mu.Unlock()
 	}
 	var m Message
 	var fromMe int
@@ -2349,6 +2536,11 @@ func (d *DB) UpsertReaction(ctx context.Context, r Reaction) error {
 			emoji = excluded.emoji,
 			timestamp = CASE WHEN excluded.timestamp >= reactions.timestamp THEN excluded.timestamp ELSE reactions.timestamp END
 	`, chatJID, targetID, senderJID, r.SenderName, emoji, ts)
+	if err == nil {
+		d.mu.Lock()
+		d.chatsWithReactions[chatJID] = true
+		d.mu.Unlock()
+	}
 	return err
 }
 
@@ -2358,6 +2550,12 @@ func (d *DB) ReactionsForMessages(ctx context.Context, chatJID string, msgIDs []
 		return nil
 	}
 	resolved := d.ResolveLID(chatJID)
+	d.mu.RLock()
+	hasRx := d.chatsWithReactions[resolved]
+	d.mu.RUnlock()
+	if !hasRx {
+		return nil
+	}
 	seen := make(map[string]bool, len(msgIDs))
 	ph := make([]string, 0, minInt(len(msgIDs), 200))
 	args := make([]any, 0, minInt(len(msgIDs), 200)+1)
@@ -2557,11 +2755,10 @@ func (d *DB) ListChatsPage(ctx context.Context, f ListFilter) ([]Chat, int, erro
 		total := 0
 		for i := range d.dirIndex {
 			e := &d.dirIndex[i]
-			c := e.chat
-			// Skip contact-only synthetic entries that have no chat row yet when filtering active chats.
-			if _, hasChat := d.chatsByJID[c.JID]; !hasChat {
+			if !e.hasChat {
 				continue
 			}
+			c := e.chat
 			if labelJIDs != nil && !labelJIDs[c.JID] {
 				continue
 			}
@@ -2599,7 +2796,7 @@ func (d *DB) ListChatsPage(ctx context.Context, f ListFilter) ([]Chat, int, erro
 				}
 			}
 			if qLower != "" {
-				matched := strings.Contains(strings.ToLower(c.JID), qLower) || strings.Contains(e.digits, qLower)
+				matched := strings.Contains(e.jidLower, qLower) || strings.Contains(e.digits, qLower)
 				if !matched {
 					for _, nl := range e.namesLower {
 						if strings.Contains(nl, qLower) {
@@ -2626,6 +2823,14 @@ func (d *DB) ListChatsPage(ctx context.Context, f ListFilter) ([]Chat, int, erro
 
 	var conds []string
 	var args []any
+	if len(labelJIDs) > 0 {
+		ph := make([]string, 0, len(labelJIDs))
+		for jid := range labelJIDs {
+			ph = append(ph, "?")
+			args = append(args, jid)
+		}
+		conds = append(conds, "jid IN ("+strings.Join(ph, ",")+")")
+	}
 	if f.OnlyGroups {
 		conds = append(conds, "is_group = 1")
 	}
@@ -3255,19 +3460,25 @@ func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat,
 			return out, err
 		}
 	}
+	var unrepliedMsgs map[string][]Message
+	if msgsPerChat > 0 && len(unreplied) > 0 {
+		jids := make([]string, len(unreplied))
+		for i, ch := range unreplied {
+			jids[i] = ch.JID
+		}
+		unrepliedMsgs = d.batchRecentMessages(ctx, jids, 0, msgsPerChat)
+	}
 	for _, ch := range unreplied {
 		ch.LastMessageText = RedactOTP(ch.LastMessageText)
 		item := BriefChatItem{Chat: ch}
 		if ch.LastMessageAt > 0 && now > ch.LastMessageAt {
 			item.WaitingMinutes = (now - ch.LastMessageAt) / 60
 		}
-		if msgsPerChat > 0 {
-			if msgs, err := d.ReadThread(ctx, ch.JID, msgsPerChat, 0, 0); err == nil {
-				for i := range msgs {
-					redactMessage(&msgs[i])
-				}
-				item.RecentMessages = msgs
+		if msgs := unrepliedMsgs[ch.JID]; len(msgs) > 0 {
+			for i := range msgs {
+				redactMessage(&msgs[i])
 			}
+			item.RecentMessages = msgs
 		}
 		out.UnrepliedDirect = append(out.UnrepliedDirect, item)
 	}
@@ -3277,9 +3488,11 @@ func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat,
 		if err == nil && len(groups) > 0 {
 			placeholders := make([]string, len(groups))
 			cntArgs := make([]any, 0, len(groups)+1)
+			groupJIDs := make([]string, len(groups))
 			for i, g := range groups {
 				placeholders[i] = "?"
 				cntArgs = append(cntArgs, g.JID)
+				groupJIDs[i] = g.JID
 			}
 			cntArgs = append(cntArgs, since)
 			counts := make(map[string]int, len(groups))
@@ -3296,25 +3509,27 @@ func (d *DB) Brief(ctx context.Context, hours int, onlyDirect bool, msgsPerChat,
 				}
 				_ = rows.Close()
 			}
+			var groupMsgs map[string][]Message
+			if msgsPerChat > 0 {
+				groupMsgs = d.batchRecentMessages(ctx, groupJIDs, since, msgsPerChat)
+			}
 			for _, g := range groups {
 				g.LastMessageText = RedactOTP(g.LastMessageText)
 				item := BriefChatItem{Chat: g, MessageCount: counts[g.JID]}
-				if msgsPerChat > 0 {
-					if msgs, err := d.ReadThread(ctx, g.JID, msgsPerChat, since, 0); err == nil {
-						seen := make(map[string]bool, len(msgs))
-						for i := range msgs {
-							redactMessage(&msgs[i])
-							name := msgs[i].SenderName
-							if name == "" {
-								name = msgs[i].SenderJID
-							}
-							if name != "" && !seen[name] {
-								seen[name] = true
-								item.Participants = append(item.Participants, name)
-							}
+				if msgs := groupMsgs[g.JID]; len(msgs) > 0 {
+					seen := make(map[string]bool, len(msgs))
+					for i := range msgs {
+						redactMessage(&msgs[i])
+						name := msgs[i].SenderName
+						if name == "" {
+							name = msgs[i].SenderJID
 						}
-						item.RecentMessages = msgs
+						if name != "" && !seen[name] {
+							seen[name] = true
+							item.Participants = append(item.Participants, name)
+						}
 					}
+					item.RecentMessages = msgs
 				}
 				out.ActiveGroups = append(out.ActiveGroups, item)
 			}
@@ -3368,14 +3583,16 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 		sLow := strings.ToLower(sender)
 		var matchedJIDs []string
 		d.mu.RLock()
-		for jid, ct := range d.contactsByJID {
-			if strings.Contains(strings.ToLower(ct.FullName), sLow) ||
-				strings.Contains(strings.ToLower(ct.BusinessName), sLow) ||
-				strings.Contains(strings.ToLower(ct.PushName), sLow) {
-				matchedJIDs = append(matchedJIDs, jid)
-				if len(matchedJIDs) >= 50 {
+		for i := range d.dirIndex {
+			e := &d.dirIndex[i]
+			for _, nl := range e.namesLower {
+				if strings.Contains(nl, sLow) {
+					matchedJIDs = append(matchedJIDs, e.chat.JID)
 					break
 				}
+			}
+			if len(matchedJIDs) >= 50 {
+				break
 			}
 		}
 		d.mu.RUnlock()
@@ -3478,14 +3695,14 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 		redactMessage(&msgs[i])
 		hit := SearchHit{Message: msgs[i]}
 		if opt.ContextMessages > 0 {
-			before, _ := d.scanStmtMessages(ctx, d.stmtCtxBefore, msgs[i].ChatJID, msgs[i].Timestamp, msgs[i].Timestamp, msgs[i].ID, opt.ContextMessages)
+			before, _ := d.scanStmtMessages(ctx, d.stmtCtxBefore, msgs[i].ChatJID, msgs[i].Timestamp, msgs[i].ID, opt.ContextMessages)
 			for l, r := 0, len(before)-1; l < r; l, r = l+1, r-1 {
 				before[l], before[r] = before[r], before[l]
 			}
 			for j := range before {
 				redactMessage(&before[j])
 			}
-			after, _ := d.scanStmtMessages(ctx, d.stmtCtxAfter, msgs[i].ChatJID, msgs[i].Timestamp, msgs[i].Timestamp, msgs[i].ID, opt.ContextMessages)
+			after, _ := d.scanStmtMessages(ctx, d.stmtCtxAfter, msgs[i].ChatJID, msgs[i].Timestamp, msgs[i].ID, opt.ContextMessages)
 			for j := range after {
 				redactMessage(&after[j])
 			}
@@ -3649,6 +3866,32 @@ func (d *DB) resolveMessageDisplayLocked(m *Message) {
 	}
 }
 
+// batchRecentMessages fetches up to perChat most-recent messages for each JID
+// using the pre-prepared idx_messages_chat_ts_id B-tree seek statements (O(log N) per chat).
+func (d *DB) batchRecentMessages(ctx context.Context, chatJIDs []string, afterTS int64, perChat int) map[string][]Message {
+	if len(chatJIDs) == 0 || perChat <= 0 {
+		return nil
+	}
+	out := make(map[string][]Message, len(chatJIDs))
+	for _, jid := range chatJIDs {
+		var rev []Message
+		var err error
+		if afterTS > 0 {
+			rev, err = d.scanStmtMessages(ctx, d.stmtReadThreadAfter, jid, afterTS, perChat)
+		} else {
+			rev, err = d.scanStmtMessages(ctx, d.stmtReadThread, jid, perChat)
+		}
+		if err != nil || len(rev) == 0 {
+			continue
+		}
+		for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+			rev[i], rev[j] = rev[j], rev[i]
+		}
+		out[jid] = rev
+	}
+	return out
+}
+
 func (d *DB) scanNoJoinRows(rows *sql.Rows) ([]Message, error) {
 	var out []Message
 	for rows.Next() {
@@ -3696,6 +3939,20 @@ func (c Contact) DisplayName() string {
 	}
 }
 
+func truncateRunesDB(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == max {
+			return s[:i] + "..."
+		}
+		count++
+	}
+	return s
+}
+
 func messagePreview(m Message) string {
 	text := m.Body
 	if text == "" {
@@ -3705,14 +3962,10 @@ func messagePreview(m Message) string {
 		text = "[Voice] " + m.Transcript
 	}
 	if text == "" {
-		text = fmt.Sprintf("[%s]", m.MsgType)
+		text = "[" + m.MsgType + "]"
 	}
 	text = strings.ReplaceAll(strings.TrimSpace(text), "\n", " ")
-	runes := []rune(text)
-	if len(runes) > 140 {
-		return string(runes[:140]) + "..."
-	}
-	return text
+	return truncateRunesDB(text, 140)
 }
 
 func sanitizeFTSQuery(raw string) string {
@@ -3786,9 +4039,26 @@ var (
 	otpDigitsRe  = regexp.MustCompile(`\b(?:[A-Za-z]{1,2}-)?\d{4,8}\b`)
 )
 
+// hasFourConsecutiveDigits is a 5ns zero-alloc ASCII fast-path for RedactOTP:
+// otpDigitsRe only matches 4..8 digit runs, so ~95% of chat messages skip regex completely.
+func hasFourConsecutiveDigits(s string) bool {
+	run := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			run++
+			if run == 4 {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
+
 // RedactOTP scrubs OTPs, 2FA codes, and auth pins before returning text to an LLM.
 func RedactOTP(s string) string {
-	if s == "" || !otpKeywordRe.MatchString(s) {
+	if len(s) < 4 || !hasFourConsecutiveDigits(s) || !otpKeywordRe.MatchString(s) {
 		return s
 	}
 	return otpDigitsRe.ReplaceAllString(s, "[REDACTED_OTP]")

@@ -359,3 +359,35 @@ func TestMultiProfileMarkerNonCollisionGooseAndCodex(t *testing.T) {
 		t.Fatalf("Goose multi-profile config corrupted:\n%s", gs)
 	}
 }
+
+func TestUpsertJSONCSupport(t *testing.T) {
+	home := t.TempDir()
+	zedPath := filepath.Join(home, ".config", "zed", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(zedPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// JSONC with UTF-8 BOM, // line comments, /* block comments */, URL with // inside string, and trailing commas.
+	jsonc := "\xef\xbb\xbf{\n  // User Zed settings\n  \"theme\": \"One Dark\", /* keep this */\n  \"homepage\": \"https://example.com//keep\",\n  \"context_servers\": {\n    \"existing\": { \"command\": \"echo\", },\n  },\n}\n"
+	if err := os.WriteFile(zedPath, []byte(jsonc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := setup.ConfigureTarget("zed", home, "/usr/local/bin/waconnect", "http://127.0.0.1:18742/mcp", "tok_jsonc", false)
+	if !res.Applied || res.Error != "" {
+		t.Fatalf("expected JSONC config to succeed, got %+v", res)
+	}
+	raw, err := os.ReadFile(res.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("output not valid JSON: %v\n%s", err, string(raw))
+	}
+	if doc["homepage"] != "https://example.com//keep" {
+		t.Fatalf("URL inside string mangled by comment stripper: %v", doc["homepage"])
+	}
+	cs, _ := doc["context_servers"].(map[string]any)
+	if cs["existing"] == nil || cs["whatsapp"] == nil {
+		t.Fatalf("expected both existing and whatsapp context_servers, got %#v", cs)
+	}
+}

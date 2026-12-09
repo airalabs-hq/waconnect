@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -146,6 +147,25 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 		_, _ = fmt.Fprintf(bw, "# %s\n\n_Exported %s_\n\n", title, time.Now().Format(time.RFC3339))
 	}
 
+	// Snapshot blocked/chat/contact lookup maps once before streaming rows to avoid
+	// 2x RLock acquisitions per exported message row.
+	d.mu.RLock()
+	chatNames := make(map[string]string, len(d.chatsByJID))
+	for jid, ch := range d.chatsByJID {
+		chatNames[jid] = ch.Name
+	}
+	contactNames := make(map[string]string, len(d.contactsByJID))
+	for jid, ct := range d.contactsByJID {
+		if n := firstNonEmptyStr(ct.FullName, ct.BusinessName, ct.PushName); n != "" {
+			contactNames[jid] = n
+		}
+	}
+	blockedSnap := make(map[string]bool, len(d.blocked))
+	for jid := range d.blocked {
+		blockedSnap[jid] = true
+	}
+	d.mu.RUnlock()
+
 	chatsSeen := make(map[string]bool)
 	msgCount := 0
 	lastChat := ""
@@ -158,28 +178,33 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 			&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID, &starred, &m.ReceiptStatus); err != nil {
 			return ExportResult{}, err
 		}
-		if d.IsBlocked(m.ChatJID) {
+		if blockedSnap[m.ChatJID] {
 			continue
 		}
 		m.FromMe = fromMe != 0
 		m.Starred = starred != 0
-		d.resolveMessageDisplay(&m)
+		m.ChatName = chatNames[m.ChatJID]
+		if m.FromMe {
+			m.SenderName = "Me"
+		} else if cn := contactNames[m.SenderJID]; cn != "" {
+			m.SenderName = cn
+		} else if m.ChatName != "" && !strings.HasSuffix(m.ChatJID, "@g.us") &&
+			(m.SenderName == "" || m.SenderName == m.SenderJID || strings.Contains(m.SenderName, "@")) {
+			m.SenderName = m.ChatName
+		} else if m.SenderName == "" {
+			m.SenderName = m.SenderJID
+		}
 		redactMessage(&m)
 		sender := m.SenderName
-		if m.FromMe {
-			sender = "Me"
-		} else if sender == "" {
-			sender = m.SenderJID
-		}
 		chatsSeen[m.ChatJID] = true
-		tsStr := time.Unix(m.Timestamp, 0).Format(time.RFC3339)
 
 		switch format {
 		case "csv":
 			_ = csvW.Write([]string{
-				fmt.Sprintf("%d", m.Timestamp), tsStr, m.ChatJID, m.ChatName, m.ID,
-				sender, fmt.Sprintf("%v", m.FromMe), m.MsgType, m.Body, m.MediaCaption, m.MediaFilename, m.ReplyToID,
-				fmt.Sprintf("%v", m.Starred), m.ReceiptStatus,
+				strconv.FormatInt(m.Timestamp, 10), time.Unix(m.Timestamp, 0).Format(time.RFC3339),
+				m.ChatJID, m.ChatName, m.ID, sender, strconv.FormatBool(m.FromMe),
+				m.MsgType, m.Body, m.MediaCaption, m.MediaFilename, m.ReplyToID,
+				strconv.FormatBool(m.Starred), m.ReceiptStatus,
 			})
 		case "jsonl":
 			b, _ := json.Marshal(m)

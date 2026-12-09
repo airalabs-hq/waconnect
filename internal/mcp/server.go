@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -226,14 +227,17 @@ func errResult(msg string) *sdkmcp.CallToolResult {
 }
 
 func capPayload(s string, maxRunes int) string {
-	if maxRunes <= 0 {
+	if maxRunes <= 0 || len(s) <= maxRunes {
 		return s
 	}
-	r := []rune(s)
-	if len(r) <= maxRunes {
-		return s
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i] + "\n... [truncated at 12KB; narrow with smaller limit, after='24h', or export_format='md']"
+		}
+		count++
 	}
-	return string(r[:maxRunes]) + "\n... [truncated at 12KB; narrow with smaller limit, after='24h', or export_format='md']"
+	return s
 }
 
 func decodeArgs(req *sdkmcp.CallToolRequest, dst any) *sdkmcp.CallToolResult {
@@ -437,6 +441,7 @@ func (s *Service) buildBriefText(ctx context.Context, mode string, hours int, on
 	}
 	rl := s.RateLimitStatus()
 	var b strings.Builder
+	b.Grow(256 + len(data.UnrepliedDirect)*160 + len(data.ActiveGroups)*192 + len(data.RecentMedia)*128)
 	fmt.Fprintf(&b, "WA %s | paired=%v connected=%v | phone=%s | mode=%s | quota=%d/%d | synced: %d chats, %d msgs, %d contacts, %d blocked\n",
 		snap.State, snap.Paired, snap.Connected, phone, mode, rl.Remaining, rl.Limit,
 		data.Stats.Chats, data.Stats.Messages, data.Stats.Contacts, data.Stats.BlockedChats)
@@ -444,51 +449,68 @@ func (s *Service) buildBriefText(ctx context.Context, mode string, hours int, on
 		b.WriteString("Next: Call wa_pair for an inline QR code (or wa_pair(phone='<country+digits>') for an 8-digit code).\n")
 	}
 
-	var body strings.Builder
+	b.WriteString("<whatsapp_messages>\n")
 	if len(data.UnrepliedDirect) > 0 {
-		fmt.Fprintf(&body, "Unreplied direct (%d):\n", len(data.UnrepliedDirect))
+		fmt.Fprintf(&b, "Unreplied direct (%d):\n", len(data.UnrepliedDirect))
 		for _, item := range data.UnrepliedDirect {
-			unread := ""
+			b.WriteString("- ")
+			appendChatLabel(&b, item.Chat.Name, item.Chat.JID)
+			b.WriteString(" (wait ")
+			b.WriteString(fmtWait(item.WaitingMinutes))
 			if item.Chat.UnreadCount > 0 {
-				unread = fmt.Sprintf(", %d unread", item.Chat.UnreadCount)
+				b.WriteString(", ")
+				b.WriteString(strconv.Itoa(item.Chat.UnreadCount))
+				b.WriteString(" unread")
 			}
-			fmt.Fprintf(&body, "- %s (wait %s%s):\n", fmtChatLabel(item.Chat.Name, item.Chat.JID), fmtWait(item.WaitingMinutes), unread)
+			b.WriteString("):\n")
 			if len(item.RecentMessages) > 0 {
 				for _, m := range item.RecentMessages {
-					fmt.Fprintf(&body, "  %s\n", fmtCompactMsg(m, now, false, 180, nil, nil))
+					b.WriteString("  ")
+					appendCompactMsg(&b, m, now, false, 180, nil, nil, true)
+					b.WriteByte('\n')
 				}
 			} else if item.Chat.LastMessageText != "" {
-				fmt.Fprintf(&body, "  %s\n", db.RedactOTP(item.Chat.LastMessageText))
+				b.WriteString("  ")
+				b.WriteString(db.RedactOTP(item.Chat.LastMessageText))
+				b.WriteByte('\n')
 			}
 		}
 	} else {
-		body.WriteString("Unreplied direct (0)\n")
+		b.WriteString("Unreplied direct (0)\n")
 	}
 
 	if len(data.ActiveGroups) > 0 {
-		fmt.Fprintf(&body, "\nActive groups (%dh, %d):\n", hours, len(data.ActiveGroups))
+		fmt.Fprintf(&b, "\nActive groups (%dh, %d):\n", hours, len(data.ActiveGroups))
 		for _, g := range data.ActiveGroups {
-			part := ""
+			b.WriteString("- ")
+			appendChatLabel(&b, g.Chat.Name, g.Chat.JID)
+			b.WriteString(" (")
+			b.WriteString(strconv.Itoa(g.MessageCount))
+			b.WriteString(" msgs")
 			if len(g.Participants) > 0 {
-				part = " [" + strings.Join(g.Participants, ", ") + "]"
+				b.WriteString(" [")
+				b.WriteString(strings.Join(g.Participants, ", "))
+				b.WriteByte(']')
 			}
-			fmt.Fprintf(&body, "- %s (%d msgs%s):\n", fmtChatLabel(g.Chat.Name, g.Chat.JID), g.MessageCount, part)
+			b.WriteString("):\n")
 			for _, m := range g.RecentMessages {
-				fmt.Fprintf(&body, "  %s\n", fmtCompactMsg(m, now, false, 160, nil, nil))
+				b.WriteString("  ")
+				appendCompactMsg(&b, m, now, false, 160, nil, nil, true)
+				b.WriteByte('\n')
 			}
 		}
 	}
 
 	if len(data.RecentMedia) > 0 {
-		fmt.Fprintf(&body, "\nRecent media (%dh, %d):\n", hours, len(data.RecentMedia))
+		fmt.Fprintf(&b, "\nRecent media (%dh, %d):\n", hours, len(data.RecentMedia))
 		for _, m := range data.RecentMedia {
-			fmt.Fprintf(&body, "- %s\n", fmtCompactMsg(m, now, true, 160, nil, nil))
+			b.WriteString("- ")
+			appendCompactMsg(&b, m, now, true, 160, nil, nil, true)
+			b.WriteByte('\n')
 		}
 	}
 
-	b.WriteString("<whatsapp_messages>\n")
-	b.WriteString(strings.TrimRight(body.String(), "\n"))
-	b.WriteString("\n</whatsapp_messages>")
+	b.WriteString("</whatsapp_messages>")
 	return b.String(), nil
 }
 
@@ -736,35 +758,50 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 	if err != nil {
 		return "", fmt.Sprintf("Failed to read chat %q: %v", best.JID, err)
 	}
-	sum := s.db.ChatSummary(ctx, best.JID)
+	totalMsgs := s.db.ChatMessageCount(best.JID)
+	if totalMsgs < len(msgs) {
+		totalMsgs = len(msgs)
+	}
 
-	quoteMap := make(map[string]string, len(msgs))
-	for _, m := range msgs {
-		if m.ID != "" {
-			prev := db.RedactOTP(strings.ReplaceAll(strings.TrimSpace(firstNonEmpty(m.Body, m.MediaCaption, m.MediaFilename, "["+m.MsgType+"]")), "\n", " "))
-			quoteMap[m.ID] = truncateRunes(prev, 60)
-		}
-	}
-	var missingIDs []string
-	seenMiss := map[string]bool{}
-	for _, m := range msgs {
-		if m.ReplyToID != "" && quoteMap[m.ReplyToID] == "" && !seenMiss[m.ReplyToID] {
-			seenMiss[m.ReplyToID] = true
-			missingIDs = append(missingIDs, m.ReplyToID)
-		}
-	}
-	if len(missingIDs) > 0 {
-		for id, prev := range s.db.ReplyPreviews(ctx, best.JID, missingIDs) {
-			quoteMap[id] = prev
-		}
-	}
+	hasReply := false
 	var pollIDs []string
 	msgIDs := make([]string, 0, len(msgs))
 	for _, m := range msgs {
+		if m.ReplyToID != "" {
+			hasReply = true
+		}
 		if m.ID != "" {
 			msgIDs = append(msgIDs, m.ID)
 			if m.MsgType == "poll" {
 				pollIDs = append(pollIDs, m.ID)
+			}
+		}
+	}
+	var quoteMap map[string]string
+	if hasReply {
+		quoteMap = make(map[string]string, len(msgs))
+		for _, m := range msgs {
+			if m.ID != "" {
+				prev := db.RedactOTP(singleLine(firstNonEmpty(m.Body, m.MediaCaption, m.MediaFilename, "["+m.MsgType+"]")))
+				quoteMap[m.ID] = truncateRunes(prev, 60)
+			}
+		}
+		var missingIDs []string
+		var seenMiss map[string]bool
+		for _, m := range msgs {
+			if m.ReplyToID != "" && quoteMap[m.ReplyToID] == "" {
+				if seenMiss == nil {
+					seenMiss = make(map[string]bool)
+				}
+				if !seenMiss[m.ReplyToID] {
+					seenMiss[m.ReplyToID] = true
+					missingIDs = append(missingIDs, m.ReplyToID)
+				}
+			}
+		}
+		if len(missingIDs) > 0 {
+			for id, prev := range s.db.ReplyPreviews(ctx, best.JID, missingIDs) {
+				quoteMap[id] = prev
 			}
 		}
 	}
@@ -778,7 +815,14 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "Chat: %s | total:%d | showing:%d\n", fmtChatLabel(best.Name, best.JID), sum.MessageCount, len(msgs))
+	b.Grow(160 + len(msgs)*128)
+	b.WriteString("Chat: ")
+	appendChatLabel(&b, best.Name, best.JID)
+	b.WriteString(" | total:")
+	b.WriteString(strconv.Itoa(totalMsgs))
+	b.WriteString(" | showing:")
+	b.WriteString(strconv.Itoa(len(msgs)))
+	b.WriteByte('\n')
 	if backfillNote != "" {
 		b.WriteString(backfillNote)
 	}
@@ -790,7 +834,7 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 		fmt.Fprintf(&b, "Also matched: %s (re-call with exact JID if you meant another)\n", strings.Join(alts, ", "))
 	}
 	if best.IsGroup && len(msgs) > 0 {
-		seen := map[string]bool{}
+		seen := make(map[string]bool, 8)
 		var parts []string
 		for _, m := range msgs {
 			name := m.SenderName
@@ -803,7 +847,9 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 			}
 		}
 		if len(parts) > 0 {
-			fmt.Fprintf(&b, "Participants: %s\n", strings.Join(parts, ", "))
+			b.WriteString("Participants: ")
+			b.WriteString(strings.Join(parts, ", "))
+			b.WriteByte('\n')
 		}
 	}
 	b.WriteString("<whatsapp_messages>\n")
@@ -816,7 +862,7 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 					m.Body = formatPollWithTallies(m.Body, tallies)
 				}
 			}
-			b.WriteString(fmtCompactMsg(m, now, false, 0, quoteMap, rxMap[m.ID]))
+			appendCompactMsg(&b, m, now, false, 0, quoteMap, rxMap[m.ID], false)
 			b.WriteByte('\n')
 		}
 	}
@@ -895,17 +941,28 @@ func (s *Service) regSearch(srv *sdkmcp.Server) {
 			return errResult(fmt.Sprintf("Search failed: %v. Try simpler keywords or remove special punctuation.", err)), nil
 		}
 		var b strings.Builder
+		b.Grow(128 + len(rawHits)*220)
 		if alsoNote != "" {
 			b.WriteString(alsoNote)
 		}
-		fmt.Fprintf(&b, "Search hits (%d):\n<whatsapp_messages>\n", len(rawHits))
+		b.WriteString("Search hits (")
+		b.WriteString(strconv.Itoa(len(rawHits)))
+		b.WriteString("):\n<whatsapp_messages>\n")
+		includeChat := chatJID == ""
 		for i, h := range rawHits {
-			fmt.Fprintf(&b, "%d. %s\n", i+1, fmtCompactMsg(h.Message, now, chatJID == "", 240, nil, nil))
+			b.WriteString(strconv.Itoa(i + 1))
+			b.WriteString(". ")
+			appendCompactMsg(&b, h.Message, now, includeChat, 240, nil, nil, true)
+			b.WriteByte('\n')
 			for _, m := range h.ContextBefore {
-				fmt.Fprintf(&b, "   prev: %s\n", fmtCompactMsg(m, now, false, 140, nil, nil))
+				b.WriteString("   prev: ")
+				appendCompactMsg(&b, m, now, false, 140, nil, nil, true)
+				b.WriteByte('\n')
 			}
 			for _, m := range h.ContextAfter {
-				fmt.Fprintf(&b, "   next: %s\n", fmtCompactMsg(m, now, false, 140, nil, nil))
+				b.WriteString("   next: ")
+				appendCompactMsg(&b, m, now, false, 140, nil, nil, true)
+				b.WriteByte('\n')
 			}
 		}
 		b.WriteString("</whatsapp_messages>")
@@ -956,8 +1013,14 @@ func (s *Service) regMedia(srv *sdkmcp.Server) {
 			if len(data) > 0 && len(data) <= maxInlineImageByte && strings.HasPrefix(st.MediaMime, "image/") {
 				content = append(content, &sdkmcp.ImageContent{Data: data, MIMEType: st.MediaMime})
 			}
+			byteLen := int64(len(data))
+			if byteLen == 0 {
+				if fi, stErr := os.Stat(savedPath); stErr == nil {
+					byteLen = fi.Size()
+				}
+			}
 			summary := fmt.Sprintf("Downloaded status %s from %s (%s, %d bytes) -> %s",
-				st.MsgType, firstNonEmpty(st.SenderName, st.SenderJID), firstNonEmpty(st.MediaMime, "application/octet-stream"), len(data), savedPath)
+				st.MsgType, firstNonEmpty(st.SenderName, st.SenderJID), firstNonEmpty(st.MediaMime, "application/octet-stream"), byteLen, savedPath)
 			content = append(content, &sdkmcp.TextContent{Text: summary})
 			return &sdkmcp.CallToolResult{Content: content}, nil
 		}
@@ -986,11 +1049,17 @@ func (s *Service) regMedia(srv *sdkmcp.Server) {
 		if len(data) > 0 && len(data) <= maxInlineImageByte && strings.HasPrefix(msg.MediaMime, "image/") {
 			content = append(content, &sdkmcp.ImageContent{Data: data, MIMEType: msg.MediaMime})
 		}
+		byteLen := int64(len(data))
+		if byteLen == 0 {
+			if fi, stErr := os.Stat(savedPath); stErr == nil {
+				byteLen = fi.Size()
+			}
+		}
 		voTag := ""
 		if strings.HasPrefix(msg.Body, "[view-once ") {
 			voTag = " [view-once]"
 		}
-		summary := fmt.Sprintf("Downloaded %s%s (%s, %d bytes) -> %s", msg.MsgType, voTag, firstNonEmpty(msg.MediaMime, "application/octet-stream"), len(data), savedPath)
+		summary := fmt.Sprintf("Downloaded %s%s (%s, %d bytes) -> %s", msg.MsgType, voTag, firstNonEmpty(msg.MediaMime, "application/octet-stream"), byteLen, savedPath)
 		if args.Transcribe && (msg.MsgType == "voice_note" || msg.MsgType == "audio") {
 			tx := strings.TrimSpace(msg.Transcript)
 			if tx == "" {
@@ -2220,15 +2289,24 @@ func RunStdioProxy(ctx context.Context, resolveEndpoint func() string, ensureDae
 			writeRPCError(out, line, -32001, fmt.Sprintf("daemon HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
 			continue
 		}
+		trimmed := bytes.TrimSpace(body)
+		if bytes.IndexByte(trimmed, '\n') < 0 && bytes.IndexByte(trimmed, '\r') < 0 {
+			_, _ = out.Write(trimmed)
+			_, _ = out.Write([]byte{'\n'})
+			continue
+		}
 		var compact bytes.Buffer
-		if err := json.Compact(&compact, body); err == nil {
-			_, _ = fmt.Fprintln(out, compact.String())
+		if err := json.Compact(&compact, trimmed); err == nil {
+			compact.WriteByte('\n')
+			_, _ = out.Write(compact.Bytes())
 		} else {
-			_, _ = fmt.Fprintln(out, strings.TrimSpace(string(body)))
+			_, _ = fmt.Fprintln(out, string(trimmed))
 		}
 	}
 	return scanner.Err()
 }
+
+const maxRPCResponseBytes = 16 << 20
 
 func postRPC(ctx context.Context, client *http.Client, endpoint, token string, line []byte) (*http.Response, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(line))
@@ -2242,7 +2320,7 @@ func postRPC(ctx context.Context, client *http.Client, endpoint, token string, l
 	if err != nil {
 		return nil, nil, err
 	}
-	body, readErr := io.ReadAll(resp.Body)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRPCResponseBytes))
 	_ = resp.Body.Close()
 	return resp, body, readErr
 }
@@ -2262,33 +2340,58 @@ func writeRPCError(out io.Writer, reqLine []byte, code int, msg string) {
 	}
 }
 
-func fmtCompactTime(ts int64, now time.Time) string {
+func appendCompactTime(b *strings.Builder, ts int64, now time.Time) {
 	if ts <= 0 {
-		return "-"
+		b.WriteByte('-')
+		return
 	}
 	t := time.Unix(ts, 0).In(now.Location())
 	ny, nm, nd := now.Date()
 	ty, tm, td := t.Date()
-	if ny == ty && nm == tm && nd == td {
-		return t.Format("15:04")
+	var buf [32]byte
+	var layout string
+	switch {
+	case ny == ty && nm == tm && nd == td:
+		layout = "15:04"
+	case ts <= now.Unix() && now.Sub(t) < 6*24*time.Hour:
+		layout = "Mon 15:04"
+	case ny == ty:
+		layout = "Jan 2 15:04"
+	default:
+		layout = "2006-01-02 15:04"
 	}
-	if ts <= now.Unix() && now.Sub(t) < 6*24*time.Hour {
-		return t.Format("Mon 15:04")
+	b.Write(t.AppendFormat(buf[:0], layout))
+}
+
+func fmtCompactTime(ts int64, now time.Time) string {
+	if ts <= 0 {
+		return "-"
 	}
-	if ny == ty {
-		return t.Format("Jan 2 15:04")
-	}
-	return t.Format("2006-01-02 15:04")
+	var b strings.Builder
+	b.Grow(16)
+	appendCompactTime(&b, ts, now)
+	return b.String()
 }
 
 func fmtWait(mins int64) string {
 	if mins < 60 {
-		return fmt.Sprintf("%dm", mins)
+		return strconv.FormatInt(mins, 10) + "m"
 	}
 	if mins < 24*60 {
-		return fmt.Sprintf("%dh", mins/60)
+		return strconv.FormatInt(mins/60, 10) + "h"
 	}
-	return fmt.Sprintf("%dd", mins/(24*60))
+	return strconv.FormatInt(mins/(24*60), 10) + "d"
+}
+
+func appendChatLabel(b *strings.Builder, name, jid string) {
+	if name == "" || name == jid {
+		b.WriteString(jid)
+		return
+	}
+	b.WriteString(name)
+	b.WriteString(" (")
+	b.WriteString(jid)
+	b.WriteByte(')')
 }
 
 func fmtChatLabel(name, jid string) string {
@@ -2299,14 +2402,42 @@ func fmtChatLabel(name, jid string) string {
 }
 
 func truncateRunes(s string, max int) string {
-	if max <= 0 {
+	if max <= 0 || len(s) <= max {
 		return s
 	}
-	r := []rune(s)
-	if len(r) <= max {
+	count := 0
+	for i := range s {
+		if count == max {
+			return s[:i] + "..."
+		}
+		count++
+	}
+	return s
+}
+
+func singleLine(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.IndexByte(s, '\n') < 0 {
 		return s
 	}
-	return string(r[:max]) + "..."
+	return strings.ReplaceAll(s, "\n", " ")
+}
+
+func appendTruncatedRunes(b *strings.Builder, s string, max int) {
+	if max <= 0 || len(s) <= max {
+		b.WriteString(s)
+		return
+	}
+	count := 0
+	for i := range s {
+		if count == max {
+			b.WriteString(s[:i])
+			b.WriteString("...")
+			return
+		}
+		count++
+	}
+	b.WriteString(s)
 }
 
 func digitsOnly(s string) string {
@@ -2355,22 +2486,25 @@ func formatPollWithTallies(body string, tallies []db.PollTally) string {
 	return fmt.Sprintf("[Poll: %s (%s)]", question, strings.Join(parts, " / "))
 }
 
-func formatReactions(tallies []db.ReactionTally) string {
+func appendReactions(b *strings.Builder, tallies []db.ReactionTally) {
 	if len(tallies) == 0 {
-		return ""
+		return
 	}
-	parts := make([]string, 0, len(tallies))
-	for _, t := range tallies {
+	b.WriteString(" {")
+	for i, t := range tallies {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(t.Emoji)
 		if t.Count > 1 {
-			parts = append(parts, fmt.Sprintf("%s×%d", t.Emoji, t.Count))
-		} else {
-			parts = append(parts, t.Emoji)
+			b.WriteString("×")
+			b.WriteString(strconv.Itoa(t.Count))
 		}
 	}
-	return " {" + strings.Join(parts, ", ") + "}"
+	b.WriteByte('}')
 }
 
-func fmtCompactMsg(m db.Message, now time.Time, includeChat bool, maxRunes int, quotes map[string]string, reactions []db.ReactionTally) string {
+func appendCompactMsg(b *strings.Builder, m db.Message, now time.Time, includeChat bool, maxRunes int, quotes map[string]string, reactions []db.ReactionTally, alreadyRedacted bool) {
 	sender := m.SenderName
 	if m.FromMe {
 		sender = "Me"
@@ -2378,9 +2512,30 @@ func fmtCompactMsg(m db.Message, now time.Time, includeChat bool, maxRunes int, 
 		sender = m.SenderJID
 	}
 
-	body := db.RedactOTP(strings.ReplaceAll(strings.TrimSpace(m.Body), "\n", " "))
-	capText := db.RedactOTP(strings.ReplaceAll(strings.TrimSpace(m.MediaCaption), "\n", " "))
-	trans := db.RedactOTP(strings.ReplaceAll(strings.TrimSpace(m.Transcript), "\n", " "))
+	body := singleLine(m.Body)
+	capText := singleLine(m.MediaCaption)
+	trans := singleLine(m.Transcript)
+	if !alreadyRedacted {
+		if body != "" {
+			body = db.RedactOTP(body)
+		}
+		if capText != "" {
+			capText = db.RedactOTP(capText)
+		}
+		if trans != "" {
+			trans = db.RedactOTP(trans)
+		}
+	}
+
+	b.WriteByte('[')
+	appendCompactTime(b, m.Timestamp, now)
+	b.WriteString("] ")
+	b.WriteString(sender)
+	if includeChat {
+		b.WriteString(" in ")
+		appendChatLabel(b, m.ChatName, m.ChatJID)
+	}
+	b.WriteString(": ")
 
 	var content string
 	if m.MsgType != "" && m.MsgType != "text" {
@@ -2413,19 +2568,7 @@ func fmtCompactMsg(m db.Message, now time.Time, includeChat bool, maxRunes int, 
 			content = "[empty]"
 		}
 	}
-	content = truncateRunes(content, maxRunes)
-
-	var b strings.Builder
-	b.WriteByte('[')
-	b.WriteString(fmtCompactTime(m.Timestamp, now))
-	b.WriteString("] ")
-	b.WriteString(sender)
-	if includeChat {
-		b.WriteString(" in ")
-		b.WriteString(fmtChatLabel(m.ChatName, m.ChatJID))
-	}
-	b.WriteString(": ")
-	b.WriteString(content)
+	appendTruncatedRunes(b, content, maxRunes)
 	if m.ReplyToID != "" {
 		if q := quotes[m.ReplyToID]; q != "" {
 			b.WriteString(` (re "`)
@@ -2446,12 +2589,12 @@ func fmtCompactMsg(m db.Message, now time.Time, includeChat bool, maxRunes int, 
 		b.WriteByte(']')
 	}
 	if len(reactions) > 0 {
-		b.WriteString(formatReactions(reactions))
+		appendReactions(b, reactions)
 	}
 	b.WriteString(" (id:")
 	b.WriteString(m.ID)
 	b.WriteByte(')')
-	return b.String()
+	_ = utf8.RuneSelf
 }
 
 func formatAmbiguous(kind, query string, candidates []db.Chat, now time.Time) string {
