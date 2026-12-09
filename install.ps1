@@ -82,13 +82,26 @@ try {
         }
         Write-Host "Building waconnect from source (CGO_ENABLED=0)..."
         $env:CGO_ENABLED = "0"
-        $env:GOBIN = $InstallDir
-        go install "github.com/$Repo/cmd/waconnect@latest"
+        $env:GOBIN = $TmpDir
+        go install -trimpath -ldflags="-s -w" "github.com/$Repo/cmd/waconnect@latest"
+        $BuiltExe = Join-Path $TmpDir "waconnect.exe"
+        if (-not (Test-Path $BuiltExe)) {
+            throw "Source build succeeded but waconnect.exe was not found in $TmpDir."
+        }
+        Install-BinaryAtomic $BuiltExe $DestExe
         Write-Host "Installed: $DestExe"
     }
 
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if ($UserPath -notlike "*$InstallDir*") {
+    $NormInstallDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+    $PathEntries = @()
+    if (-not [string]::IsNullOrWhiteSpace($UserPath)) {
+        $PathEntries = $UserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
+            try { [System.IO.Path]::GetFullPath($_.Trim()).TrimEnd('\') } catch { $_.Trim().TrimEnd('\') }
+        }
+    }
+    $InPath = ($PathEntries | Where-Object { $_.Equals($NormInstallDir, [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+    if (-not $InPath) {
         $NewPath = if ([string]::IsNullOrWhiteSpace($UserPath)) { $InstallDir } else { "$UserPath;$InstallDir" }
         [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
         $env:Path = "$env:Path;$InstallDir"

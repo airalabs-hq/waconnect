@@ -8,6 +8,7 @@ INSTALL_DIR="${WACONNECT_INSTALL_DIR:-$HOME/.local/bin}"
 BIN_NAME="waconnect"
 
 mkdir -p "$INSTALL_DIR"
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
@@ -39,8 +40,8 @@ ASSET="${BIN_NAME}_${OS}_${ARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/latest/download"
 RELEASE_URL="${BASE_URL}/${ASSET}"
 CHECKSUMS_URL="${BASE_URL}/checksums.txt"
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
 verify_sha256() {
   file="$1"
@@ -57,26 +58,26 @@ verify_sha256() {
 }
 
 if command -v curl >/dev/null 2>&1; then
-  if curl -fsSL "$RELEASE_URL" -o "$TMPDIR/$ASSET" 2>/dev/null; then
+  if curl -fsSL "$RELEASE_URL" -o "$WORK_DIR/$ASSET" 2>/dev/null; then
     if [ "${WACONNECT_SKIP_VERIFY:-0}" != "1" ]; then
-      if ! curl -fsSL "$CHECKSUMS_URL" -o "$TMPDIR/checksums.txt" 2>/dev/null; then
+      if ! curl -fsSL "$CHECKSUMS_URL" -o "$WORK_DIR/checksums.txt" 2>/dev/null; then
         echo "Failed to download checksums.txt — aborting install (set WACONNECT_SKIP_VERIFY=1 to override)." >&2
         exit 1
       fi
-      EXPECTED_SHA="$(awk -v a="$ASSET" '$2 == a || $2 == ("*" a) {print $1; exit}' "$TMPDIR/checksums.txt")"
+      EXPECTED_SHA="$(awk -v a="$ASSET" '$2 == a || $2 == ("*" a) {print $1; exit}' "$WORK_DIR/checksums.txt")"
       if [ -z "$EXPECTED_SHA" ]; then
         echo "No checksum entry found for $ASSET in checksums.txt — aborting install." >&2
         exit 1
       fi
-      if ! verify_sha256 "$TMPDIR/$ASSET" "$EXPECTED_SHA"; then
+      if ! verify_sha256 "$WORK_DIR/$ASSET" "$EXPECTED_SHA"; then
         echo "Checksum mismatch for $ASSET — aborting install." >&2
         exit 1
       fi
     fi
-    tar -xzf "$TMPDIR/$ASSET" -C "$TMPDIR"
-    if [ -f "$TMPDIR/$BIN_NAME" ]; then
-      chmod +x "$TMPDIR/$BIN_NAME"
-      mv -f "$TMPDIR/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
+    tar -xzf "$WORK_DIR/$ASSET" -C "$WORK_DIR"
+    if [ -f "$WORK_DIR/$BIN_NAME" ]; then
+      chmod +x "$WORK_DIR/$BIN_NAME"
+      mv -f "$WORK_DIR/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
       echo "Installed prebuilt binary: $INSTALL_DIR/$BIN_NAME"
       print_path_hint
       exit 0
@@ -93,10 +94,10 @@ fi
 
 echo "Building $BIN_NAME from https://github.com/${REPO} (pure Go, CGO_ENABLED=0)..."
 if command -v git >/dev/null 2>&1; then
-  git clone --depth 1 "https://github.com/${REPO}.git" "$TMPDIR/src" >/dev/null 2>&1
-  (cd "$TMPDIR/src" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$INSTALL_DIR/$BIN_NAME" ./cmd/waconnect)
+  git clone --depth 1 "https://github.com/${REPO}.git" "$WORK_DIR/src" >/dev/null 2>&1
+  (cd "$WORK_DIR/src" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$INSTALL_DIR/$BIN_NAME" ./cmd/waconnect)
 else
-  GOBIN="$INSTALL_DIR" CGO_ENABLED=0 go install "github.com/${REPO}/cmd/waconnect@latest"
+  GOBIN="$INSTALL_DIR" CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" "github.com/${REPO}/cmd/waconnect@latest"
 fi
 chmod +x "$INSTALL_DIR/$BIN_NAME"
 echo "Installed: $INSTALL_DIR/$BIN_NAME"

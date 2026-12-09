@@ -10,6 +10,11 @@ VER="${1#v}"
 SUMS="$2"
 OUT="$3"
 
+if ! printf '%s' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+  echo "invalid semver version: $VER" >&2
+  exit 2
+fi
+
 sha_for() {
   awk -v f="$1" '$2 == f || $2 == "*" f { print $1; exit }' "$SUMS"
 }
