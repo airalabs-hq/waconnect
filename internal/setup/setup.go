@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"net"
 	"net/http"
 	"os"
@@ -39,6 +40,7 @@ type Health struct {
 	OK        bool   `json:"ok"`
 	Service   string `json:"service"`
 	Version   string `json:"version"`
+	DataDir   string `json:"data_dir,omitempty"`
 	State     string `json:"state"`
 	Paired    bool   `json:"paired"`
 	Connected bool   `json:"connected"`
@@ -147,7 +149,7 @@ func ListProfiles(ctx context.Context, baseDir string) ([]ProfileInfo, error) {
 		pi := ProfileInfo{Name: name, DataDir: dir, State: "stopped"}
 		if m, err := ReadDaemonMeta(dir); err == nil && strings.TrimSpace(m.BindAddr) != "" {
 			pi.BindAddr = strings.TrimSpace(m.BindAddr)
-			if h, hErr := CheckHealth(ctx, "http://"+pi.BindAddr); hErr == nil {
+			if h, hErr := CheckHealth(ctx, "http://"+pi.BindAddr); hErr == nil && HealthMatchesDataDir(h, dir, true) {
 				pi.Running = true
 				pi.Paired = h.Paired
 				pi.Connected = h.Connected
@@ -177,6 +179,64 @@ func ListProfiles(ctx context.Context, baseDir string) ([]ProfileInfo, error) {
 	return out, nil
 }
 
+func canonicalPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	p = filepath.Clean(p)
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		p = resolved
+	}
+	return filepath.Clean(p)
+}
+
+func sameDataDir(a, b string) bool {
+	ca, cb := canonicalPath(a), canonicalPath(b)
+	if ca == "" || cb == "" {
+		return false
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+// HealthMatchesDataDir reports whether a /healthz response belongs to dataDir.
+// Daemons running v0.8.1+ include data_dir in /healthz; for legacy daemons that
+// omit data_dir, trustLegacy controls whether ownership is accepted (e.g. when
+// dataDir's own daemon.json pointed to that address or the caller passed --addr).
+func HealthMatchesDataDir(h *Health, dataDir string, trustLegacy bool) bool {
+	if h == nil || !h.OK || h.Service != "waconnect" {
+		return false
+	}
+	if strings.TrimSpace(h.DataDir) != "" {
+		return sameDataDir(h.DataDir, dataDir)
+	}
+	return trustLegacy
+}
+
+// PreferredBindAddr returns DefaultBindAddr for the default profile directory,
+// and a stable deterministic loopback port (18743..19742) for named profiles so
+// isolated accounts never collide with default or shift ports across reboots.
+func PreferredBindAddr(dataDir string) string {
+	defDir, err := DefaultDataDir()
+	if err == nil && sameDataDir(dataDir, defDir) {
+		return DefaultBindAddr
+	}
+	key := canonicalPath(dataDir)
+	if key == "" {
+		key = filepath.Clean(dataDir)
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	port := 18743 + int(h.Sum32()%1000)
+	return fmt.Sprintf("127.0.0.1:%d", port)
+}
+
 func LoadConfig(dataDir, bindAddr string) (*Config, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		var err error
@@ -185,16 +245,16 @@ func LoadConfig(dataDir, bindAddr string) (*Config, error) {
 			return nil, err
 		}
 	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, err
+	}
 	explicit := strings.TrimSpace(bindAddr) != "" || strings.TrimSpace(os.Getenv("WACONNECT_ADDR")) != ""
 	if strings.TrimSpace(bindAddr) == "" {
 		if env := strings.TrimSpace(os.Getenv("WACONNECT_ADDR")); env != "" {
 			bindAddr = env
 		} else {
-			bindAddr = DefaultBindAddr
+			bindAddr = PreferredBindAddr(dataDir)
 		}
-	}
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return nil, err
 	}
 	cfg := &Config{DataDir: dataDir, BindAddr: bindAddr, ExplicitAddr: explicit}
 	if !explicit {
@@ -333,25 +393,52 @@ func isAddrFree(addr string) bool {
 }
 
 func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Health, bool, error) {
-	if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
-		if h.Version == "" || h.Version == mcp.Version {
-			return h, false, nil
-		}
-		if m, mErr := ReadDaemonMeta(cfg.DataDir); mErr == nil && m.PID > 0 {
-			if proc, pErr := os.FindProcess(m.PID); pErr == nil {
-				_ = proc.Signal(syscall.SIGTERM)
-				stopDeadline := time.Now().Add(2500 * time.Millisecond)
-				for time.Now().Before(stopDeadline) {
-					if _, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil {
-						break
+	meta, metaErr := ReadDaemonMeta(cfg.DataDir)
+	hasMeta := metaErr == nil && strings.TrimSpace(meta.BindAddr) != ""
+
+	probeAddr := cfg.BindAddr
+	trustLegacy := cfg.ExplicitAddr
+	if !cfg.ExplicitAddr && hasMeta {
+		probeAddr = strings.TrimSpace(meta.BindAddr)
+		trustLegacy = true
+	}
+
+	if h, err := CheckHealth(ctx, "http://"+probeAddr); err == nil {
+		if HealthMatchesDataDir(h, cfg.DataDir, trustLegacy) {
+			cfg.BindAddr = probeAddr
+			if h.Version == "" || h.Version == mcp.Version {
+				return h, false, nil
+			}
+			if hasMeta && meta.PID > 0 {
+				if proc, pErr := os.FindProcess(meta.PID); pErr == nil {
+					_ = proc.Signal(syscall.SIGTERM)
+					stopDeadline := time.Now().Add(2500 * time.Millisecond)
+					for time.Now().Before(stopDeadline) {
+						if nh, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil || !HealthMatchesDataDir(nh, cfg.DataDir, true) {
+							break
+						}
+						time.Sleep(40 * time.Millisecond)
 					}
-					time.Sleep(40 * time.Millisecond)
 				}
 			}
+		} else if cfg.ExplicitAddr {
+			owner := strings.TrimSpace(h.DataDir)
+			if owner == "" {
+				owner = "another waconnect instance"
+			}
+			return nil, false, fmt.Errorf("address %s is already in use by %s", cfg.BindAddr, owner)
 		}
 	}
+
 	if !cfg.ExplicitAddr {
-		if picked, err := PickAvailableLoopbackAddr(cfg.BindAddr); err == nil {
+		startAddr := cfg.BindAddr
+		if !isAddrFree(startAddr) {
+			pref := PreferredBindAddr(cfg.DataDir)
+			if isAddrFree(pref) {
+				startAddr = pref
+			}
+		}
+		if picked, err := PickAvailableLoopbackAddr(startAddr); err == nil {
 			cfg.BindAddr = picked
 		}
 	} else if !isAddrFree(cfg.BindAddr) {
@@ -389,7 +476,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 		if ctx.Err() != nil {
 			return nil, true, ctx.Err()
 		}
-		if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil {
+		if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil && HealthMatchesDataDir(h, cfg.DataDir, true) {
 			return h, true, nil
 		}
 		time.Sleep(40 * time.Millisecond)

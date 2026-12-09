@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/airalabs-hq/waconnect/internal/mcp"
 	"github.com/airalabs-hq/waconnect/internal/setup"
 )
 
@@ -211,5 +214,107 @@ func TestMultiAccountProfilesIsolationAndConfigKeys(t *testing.T) {
 	profiles, err := setup.ListProfiles(context.Background(), base)
 	if err != nil || len(profiles) != 2 || profiles[0].Name != "default" || profiles[1].Name != "work" {
 		t.Fatalf("unexpected ListProfiles: %+v err=%v", profiles, err)
+	}
+}
+
+func TestMultiProfileDaemonOwnershipAndPreferredPorts(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("WACONNECT_DIR", base)
+
+	workDir, _, err := setup.ProfileDataDir("", "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	salesDir, _, err := setup.ProfileDataDir("", "sales")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(workDir, 0o700)
+	_ = os.MkdirAll(salesDir, 0o700)
+
+	// 1. Default profile keeps DefaultBindAddr; named profiles get stable non-default ports.
+	if got := setup.PreferredBindAddr(base); got != setup.DefaultBindAddr {
+		t.Fatalf("expected default preferred addr %s, got %s", setup.DefaultBindAddr, got)
+	}
+	workAddr := setup.PreferredBindAddr(workDir)
+	if workAddr == setup.DefaultBindAddr || !strings.HasPrefix(workAddr, "127.0.0.1:") {
+		t.Fatalf("expected non-default loopback port for work profile, got %s", workAddr)
+	}
+	if workAddr2 := setup.PreferredBindAddr(workDir); workAddr2 != workAddr {
+		t.Fatalf("expected deterministic preferred addr, got %s then %s", workAddr, workAddr2)
+	}
+	salesAddr := setup.PreferredBindAddr(salesDir)
+	if salesAddr == setup.DefaultBindAddr || salesAddr == workAddr {
+		t.Fatalf("expected distinct preferred addr for sales profile, got %s (work=%s)", salesAddr, workAddr)
+	}
+
+	// 2. HealthMatchesDataDir enforces profile data_dir ownership and legacy fallback rules.
+	if !setup.HealthMatchesDataDir(&setup.Health{OK: true, Service: "waconnect", DataDir: workDir}, workDir, false) {
+		t.Fatal("expected matching data_dir to verify ownership")
+	}
+	if setup.HealthMatchesDataDir(&setup.Health{OK: true, Service: "waconnect", DataDir: base}, workDir, true) {
+		t.Fatal("must reject another profile's data_dir even when trustLegacy=true")
+	}
+	if setup.HealthMatchesDataDir(&setup.Health{OK: true, Service: "waconnect"}, workDir, false) {
+		t.Fatal("must reject legacy empty data_dir when trustLegacy=false")
+	}
+	if !setup.HealthMatchesDataDir(&setup.Health{OK: true, Service: "waconnect"}, workDir, true) {
+		t.Fatal("expected legacy empty data_dir accepted when trustLegacy=true")
+	}
+
+	// 3. Mock default daemon running with data_dir=base; stale work daemon.json pointing to
+	// default's address must NOT mark work as running in ListProfiles, and EnsureDaemonRunning
+	// must NOT hijack default's daemon for work.
+	mockDefault := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true, "service": "waconnect", "version": mcp.Version,
+			"data_dir": base, "state": "connected", "paired": true, "connected": true,
+		})
+	}))
+	defer mockDefault.Close()
+	mockAddr := strings.TrimPrefix(mockDefault.URL, "http://")
+
+	_ = setup.WriteDaemonMeta(base, setup.DaemonMeta{PID: os.Getpid(), BindAddr: mockAddr, Version: mcp.Version})
+	_ = setup.WriteDaemonMeta(workDir, setup.DaemonMeta{PID: 999999, BindAddr: mockAddr, Version: mcp.Version})
+
+	profiles, err := setup.ListProfiles(context.Background(), base)
+	if err != nil || len(profiles) != 3 {
+		t.Fatalf("unexpected profiles: %+v err=%v", profiles, err)
+	}
+	byName := map[string]setup.ProfileInfo{}
+	for _, p := range profiles {
+		byName[p.Name] = p
+	}
+	if !byName["default"].Running || byName["default"].State != "connected" {
+		t.Fatalf("expected default profile running, got %+v", byName["default"])
+	}
+	if byName["work"].Running || byName["work"].State != "stopped" {
+		t.Fatalf("expected work profile with stale default addr to report stopped, got %+v", byName["work"])
+	}
+	if byName["sales"].Running || byName["sales"].State != "stopped" {
+		t.Fatalf("expected sales profile to report stopped, got %+v", byName["sales"])
+	}
+
+	// EnsureDaemonRunning for default reuses mockDefault without spawning.
+	defCfg, err := setup.LoadConfig(base, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, started, err := setup.EnsureDaemonRunning(context.Background(), defCfg, "/nonexistent-binary")
+	if err != nil || started || h == nil || !h.Paired {
+		t.Fatalf("expected default EnsureDaemonRunning to reuse own daemon, h=%+v started=%v err=%v", h, started, err)
+	}
+
+	// EnsureDaemonRunning for work with explicit addr pointing to default must fail instead of hijacking.
+	workExplicitCfg, err := setup.LoadConfig(workDir, mockAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := setup.EnsureDaemonRunning(context.Background(), workExplicitCfg, "/nonexistent-binary"); err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("expected explicit addr collision error for work on default's port, got err=%v", err)
 	}
 }

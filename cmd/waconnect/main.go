@@ -248,14 +248,19 @@ func cmdConnect(args []string) error {
 	wg.Wait()
 
 	status := "connected"
+	profFlag := ""
+	if normProfile != "" {
+		profFlag = " --profile " + normProfile
+	}
 	nextStep := "WhatsApp MCP is connected and verified. Use wa_brief, wa_chat, wa_search, wa_send, and wa_firewall directly in chat."
 	if !health.Paired {
 		status = "awaiting_qr_scan"
-		nextStep = "MCP is wired and verified, but WhatsApp is not linked yet. Call `wa_pair` in chat to display the inline PNG/text QR code (or if your agent hasn't reloaded MCP tools yet, run `waconnect pair` or `waconnect pair --phone <country+digits>`), then confirm with `wa_brief` or `waconnect status --wait 120s --json`."
+		nextStep = fmt.Sprintf("MCP is wired and verified, but WhatsApp is not linked yet. Call `wa_pair` in chat to display the inline PNG/text QR code (or if your agent hasn't reloaded MCP tools yet, run `waconnect pair%s` or `waconnect pair%s --phone <country+digits>`), then confirm with `wa_brief` or `waconnect status%s --wait 120s --json`.", profFlag, profFlag, profFlag)
 	}
 
 	summary := map[string]any{
 		"status":            status,
+		"profile":           profileLabel(normProfile),
 		"daemon_started":    startedDaemon,
 		"whatsapp_paired":   health.Paired,
 		"whatsapp_state":    health.State,
@@ -315,10 +320,16 @@ func cmdStdio(args []string) error {
 		if ep := strings.TrimSpace(*endpoint); ep != "" {
 			return ep
 		}
-		if cfg, err := setup.LoadConfig(resolvedDir, *addr); err == nil {
-			return cfg.MCPURL()
+		if a := strings.TrimSpace(*addr); a != "" {
+			return "http://" + a + "/mcp"
 		}
-		return "http://" + setup.DefaultBindAddr + "/mcp"
+		if a := strings.TrimSpace(os.Getenv("WACONNECT_ADDR")); a != "" {
+			return "http://" + a + "/mcp"
+		}
+		if m, err := setup.ReadDaemonMeta(resolvedDir); err == nil && strings.TrimSpace(m.BindAddr) != "" {
+			return "http://" + strings.TrimSpace(m.BindAddr) + "/mcp"
+		}
+		return ""
 	}
 	ensureDaemon := func() (string, error) {
 		if ep := strings.TrimSpace(*endpoint); ep != "" && !strings.HasPrefix(ep, "http://127.0.0.1") && !strings.HasPrefix(ep, "http://localhost") {
@@ -360,12 +371,15 @@ func cmdStatus(args []string) error {
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 	_ = fs.Parse(args)
 
-	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	dataDir, normProfile, err := setup.ProfileDataDir(*dir, *profile)
 	if err != nil {
 		return err
 	}
 	cfg, err := setup.LoadConfig(dataDir, *addr)
 	if err != nil {
+		return err
+	}
+	if err := ensureProfileDaemonReachable(context.Background(), cfg, normProfile); err != nil {
 		return err
 	}
 	tokens, err := setup.LoadOrCreateTokens(cfg.DataDir)
@@ -466,6 +480,13 @@ func cmdStop(args []string) error {
 	if err != nil {
 		return fmt.Errorf("no running daemon metadata at %s", cfg.MetaPath())
 	}
+	if strings.TrimSpace(m.BindAddr) != "" {
+		if h, hErr := setup.CheckHealth(context.Background(), "http://"+strings.TrimSpace(m.BindAddr)); hErr == nil && !setup.HealthMatchesDataDir(h, cfg.DataDir, true) {
+			setup.RemoveDaemonMetaIfSelf(cfg.DataDir, m.PID)
+			fmt.Printf("Cleaned up stale daemon metadata (%s is now owned by another profile)\n", m.BindAddr)
+			return nil
+		}
+	}
 	proc, err := os.FindProcess(m.PID)
 	if err != nil {
 		return err
@@ -480,7 +501,7 @@ func cmdStop(args []string) error {
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, hErr := setup.CheckHealth(context.Background(), cfg.BaseURL()); hErr != nil {
+		if h, hErr := setup.CheckHealth(context.Background(), cfg.BaseURL()); hErr != nil || !setup.HealthMatchesDataDir(h, cfg.DataDir, true) {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -865,12 +886,15 @@ func cmdEvents(args []string) error {
 	addr := fs.String("addr", "", "Daemon address")
 	_ = fs.Parse(args)
 
-	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	dataDir, normProfile, err := setup.ProfileDataDir(*dir, *profile)
 	if err != nil {
 		return err
 	}
 	cfg, err := setup.LoadConfig(dataDir, *addr)
 	if err != nil {
+		return err
+	}
+	if err := ensureProfileDaemonReachable(context.Background(), cfg, normProfile); err != nil {
 		return err
 	}
 	tokens, err := setup.LoadOrCreateTokens(cfg.DataDir)
@@ -937,6 +961,30 @@ func cmdProfiles(args []string) error {
 			addr = "-"
 		}
 		fmt.Printf("  - %-12s state=%-12s paired=%-5v addr=%-18s dir=%s\n", p.Name, p.State, p.Paired, addr, p.DataDir)
+	}
+	return nil
+}
+
+func profileLabel(normProfile string) string {
+	if normProfile == "" {
+		return "default"
+	}
+	return normProfile
+}
+
+func ensureProfileDaemonReachable(ctx context.Context, cfg *setup.Config, normProfile string) error {
+	if cfg.ExplicitAddr {
+		return nil
+	}
+	profFlag := ""
+	if normProfile != "" {
+		profFlag = " --profile " + normProfile
+	}
+	m, mErr := setup.ReadDaemonMeta(cfg.DataDir)
+	hasMeta := mErr == nil && strings.TrimSpace(m.BindAddr) != ""
+	h, hErr := setup.CheckHealth(ctx, cfg.BaseURL())
+	if hErr != nil || !setup.HealthMatchesDataDir(h, cfg.DataDir, hasMeta) {
+		return fmt.Errorf("daemon not running for profile %q (run `waconnect connect%s` first)", profileLabel(normProfile), profFlag)
 	}
 	return nil
 }

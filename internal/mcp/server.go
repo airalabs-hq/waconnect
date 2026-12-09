@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	Version            = "0.8.0"
+	Version            = "0.8.1"
 	maxPayloadRunes    = 12000
 	maxBatchChatsRead  = 5
 	maxInlineImageByte = 512 * 1024
@@ -86,6 +86,7 @@ func (s *Service) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok": true, "service": "waconnect", "version": Version,
+			"data_dir": filepath.Clean(s.dataDir),
 			"state": snap.State, "paired": snap.Paired, "connected": snap.Connected,
 		})
 	})
@@ -1778,11 +1779,19 @@ func RunStdioProxy(ctx context.Context, resolveEndpoint func() string, ensureDae
 		if len(line) == 0 {
 			continue
 		}
-		ep := resolveEndpoint()
+		ep := strings.TrimSpace(resolveEndpoint())
+		if ep == "" && ensureDaemon != nil {
+			newEp, startErr := ensureDaemon()
+			if startErr != nil {
+				writeRPCError(out, line, -32000, fmt.Sprintf("waconnect daemon unavailable: %v", startErr))
+				continue
+			}
+			ep = strings.TrimSpace(newEp)
+		}
 		resp, body, err := postRPC(ctx, client, ep, token, line)
 		if err != nil && ensureDaemon != nil {
-			if newEp, startErr := ensureDaemon(); startErr == nil && newEp != "" {
-				ep = newEp
+			if newEp, startErr := ensureDaemon(); startErr == nil && strings.TrimSpace(newEp) != "" {
+				ep = strings.TrimSpace(newEp)
 				resp, body, err = postRPC(ctx, client, ep, token, line)
 			}
 		}
@@ -1790,6 +1799,18 @@ func RunStdioProxy(ctx context.Context, resolveEndpoint func() string, ensureDae
 			if newTok := strings.TrimSpace(refreshToken()); newTok != "" && newTok != token {
 				token = newTok
 				resp, body, err = postRPC(ctx, client, ep, token, line)
+			}
+		}
+		if err == nil && resp.StatusCode == http.StatusUnauthorized && ensureDaemon != nil {
+			if newEp, startErr := ensureDaemon(); startErr == nil && strings.TrimSpace(newEp) != "" && strings.TrimSpace(newEp) != ep {
+				ep = strings.TrimSpace(newEp)
+				resp, body, err = postRPC(ctx, client, ep, token, line)
+				if err == nil && resp.StatusCode == http.StatusUnauthorized && refreshToken != nil {
+					if newTok := strings.TrimSpace(refreshToken()); newTok != "" && newTok != token {
+						token = newTok
+						resp, body, err = postRPC(ctx, client, ep, token, line)
+					}
+				}
 			}
 		}
 		if err != nil {

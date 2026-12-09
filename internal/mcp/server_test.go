@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -967,6 +968,84 @@ func TestPrivacyPhotoMarkPlayedViewOnceAndAutoReply(t *testing.T) {
 	})
 	if err != nil || delRes.IsError {
 		t.Fatalf("autoreply_delete failed: err=%v body=%s", err, extractText(delRes))
+	}
+}
+
+func TestHealthzDataDirAndStdioMultiProfileRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	// Create two isolated MCP servers representing two separate profiles.
+	dirA := t.TempDir()
+	dbA, err := db.Open(filepath.Join(dirA, "waconnect.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dbA.Close() })
+	tokA := mcp.Tokens{Full: "wac_profile_a_full_token_123456", ReadOnly: "wac_profile_a_ro_token_12345678"}
+	tsA := httptest.NewServer(mcp.New(dbA, &mockWA{paired: true}, tokA, dirA).Handler())
+	t.Cleanup(tsA.Close)
+
+	dirB := t.TempDir()
+	dbB, err := db.Open(filepath.Join(dirB, "waconnect.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dbB.Close() })
+	tokB := mcp.Tokens{Full: "wac_profile_b_full_token_123456", ReadOnly: "wac_profile_b_ro_token_12345678"}
+	tsB := httptest.NewServer(mcp.New(dbB, &mockWA{paired: true}, tokB, dirB).Handler())
+	t.Cleanup(tsB.Close)
+
+	// 1. /healthz reports data_dir so callers can verify daemon ownership across profiles.
+	resp, err := http.Get(tsA.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hz map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&hz); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if hz["data_dir"] != filepath.Clean(dirA) {
+		t.Fatalf("expected /healthz data_dir=%q, got %#v", filepath.Clean(dirA), hz["data_dir"])
+	}
+
+	reqLine := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}` + "\n"
+
+	// 2. When resolveEndpoint returns "" (profile daemon stopped, no daemon.json),
+	// RunStdioProxy calls ensureDaemon before issuing the HTTP request.
+	ensuredEmpty := 0
+	var outEmpty bytes.Buffer
+	if err := mcp.RunStdioProxy(ctx,
+		func() string { return "" },
+		func() (string, error) {
+			ensuredEmpty++
+			return tsB.URL + "/mcp", nil
+		},
+		nil, tokB.Full, strings.NewReader(reqLine), &outEmpty,
+	); err != nil {
+		t.Fatalf("stdio empty-endpoint recovery failed: %v", err)
+	}
+	if ensuredEmpty != 1 || !strings.Contains(outEmpty.String(), "wa_brief") {
+		t.Fatalf("expected ensureDaemon called once with tools/list result, count=%d out=%s", ensuredEmpty, outEmpty.String())
+	}
+
+	// 3. When stale daemon.json resolves to profile A's port (HTTP 401 for profile B's token),
+	// RunStdioProxy falls back to ensureDaemon and succeeds against profile B's real endpoint.
+	ensuredMismatch := 0
+	var outMismatch bytes.Buffer
+	if err := mcp.RunStdioProxy(ctx,
+		func() string { return tsA.URL + "/mcp" },
+		func() (string, error) {
+			ensuredMismatch++
+			return tsB.URL + "/mcp", nil
+		},
+		func() string { return tokB.Full },
+		tokB.Full, strings.NewReader(reqLine), &outMismatch,
+	); err != nil {
+		t.Fatalf("stdio cross-profile 401 recovery failed: %v", err)
+	}
+	if ensuredMismatch != 1 || !strings.Contains(outMismatch.String(), "wa_brief") {
+		t.Fatalf("expected ensureDaemon recovery on cross-profile 401, count=%d out=%s", ensuredMismatch, outMismatch.String())
 	}
 }
 
