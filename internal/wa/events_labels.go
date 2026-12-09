@@ -295,10 +295,18 @@ func (m *Manager) GetStatusPrivacy(ctx context.Context) (string, error) {
 		if sp.IsDefault {
 			def = " [active]"
 		}
-		fmt.Fprintf(&b, "\n- %s%s (%d JID(s))", sp.Type, def, len(sp.List))
-		for i, j := range sp.List {
+		visible := make([]string, 0, len(sp.List))
+		for _, j := range sp.List {
+			jidStr := m.normalizeJID(ctx, j, nil)
+			if m.db != nil && (m.db.IsBlocked(jidStr) || m.db.IsBlocked(j.ToNonAD().String())) {
+				continue
+			}
+			visible = append(visible, jidStr)
+		}
+		fmt.Fprintf(&b, "\n- %s%s (%d JID(s))", sp.Type, def, len(visible))
+		for i, jidStr := range visible {
 			if i >= 10 {
-				fmt.Fprintf(&b, ", +%d more", len(sp.List)-10)
+				fmt.Fprintf(&b, ", +%d more", len(visible)-10)
 				break
 			}
 			if i == 0 {
@@ -306,7 +314,7 @@ func (m *Manager) GetStatusPrivacy(ctx context.Context) (string, error) {
 			} else {
 				b.WriteString(", ")
 			}
-			b.WriteString(m.normalizeJID(ctx, j, nil))
+			b.WriteString(jidStr)
 		}
 	}
 	return b.String(), nil

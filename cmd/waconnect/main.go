@@ -267,7 +267,7 @@ func cmdConnect(args []string) error {
 	if normProfile != "" {
 		profFlag = " --profile " + normProfile
 	}
-	nextStep := "WhatsApp MCP is connected and verified. Use wa_brief, wa_chat, wa_search, wa_send, and wa_firewall directly in chat."
+	nextStep := "WhatsApp MCP is connected and verified. Use wa_brief, wa_chat, wa_search, wa_media, wa_send, wa_manage, wa_call, and wa_firewall directly in chat."
 	if !health.Paired {
 		status = "awaiting_qr_scan"
 		nextStep = fmt.Sprintf("MCP is wired and verified, but WhatsApp is not linked yet. Call `wa_pair` in chat to display the inline PNG/text QR code (or if your agent hasn't reloaded MCP tools yet, run `waconnect pair%s` or `waconnect pair%s --phone <country+digits>`), then confirm with `wa_brief` or `waconnect status%s --wait 120s --json`.", profFlag, profFlag, profFlag)
@@ -1003,6 +1003,7 @@ func cmdCalls(args []string) error {
 	dir := fs.String("dir", "", "Data directory")
 	profile := fs.String("profile", "", "Account profile name")
 	chat := fs.String("chat", "", "Optional contact name, phone, or JID filter")
+	callID := fs.String("call-id", "", "Show full details and transcript for a specific call ID")
 	limit := fs.Int("limit", 25, "Max recordings to show")
 	jsonOut := fs.Bool("json", false, "Output JSON")
 	_ = fs.Parse(args)
@@ -1021,6 +1022,42 @@ func cmdCalls(args []string) error {
 	}
 	defer func() { _ = database.Close() }()
 
+	if cid := strings.TrimSpace(*callID); cid != "" {
+		rec, err := database.GetCallRecording(context.Background(), cid)
+		if err != nil {
+			return err
+		}
+		if rec == nil {
+			return fmt.Errorf("call recording %q not found", cid)
+		}
+		if *jsonOut {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(rec)
+		}
+		label := rec.ChatJID
+		if rec.ChatName != "" && rec.ChatName != rec.ChatJID {
+			label = rec.ChatName + " (" + rec.ChatJID + ")"
+		}
+		fmt.Printf("Call %s [%s] | %s %s | %s | %ds\n", rec.CallID, rec.Status, rec.Direction, rec.MediaType, label, rec.DurationSec)
+		if rec.StartedAt > 0 {
+			fmt.Printf("Started: %s\n", time.Unix(rec.StartedAt, 0).Local().Format(time.RFC3339))
+		}
+		if rec.AudioPath != "" {
+			fmt.Printf("Audio WAV: %s\n", rec.AudioPath)
+		}
+		if rec.VideoPath != "" {
+			fmt.Printf("Video H.264: %s\n", rec.VideoPath)
+		}
+		if rec.MuxedPath != "" {
+			fmt.Printf("Muxed MP4: %s\n", rec.MuxedPath)
+		}
+		if strings.TrimSpace(rec.Transcript) != "" {
+			fmt.Printf("Transcript:\n%s\n", rec.Transcript)
+		}
+		return nil
+	}
+
 	var filterJID string
 	if c := strings.TrimSpace(*chat); c != "" {
 		exact, cands := database.ResolveChat(c)
@@ -1035,6 +1072,9 @@ func cmdCalls(args []string) error {
 	recs, err := database.ListCallRecordings(context.Background(), filterJID, *limit)
 	if err != nil {
 		return err
+	}
+	if recs == nil {
+		recs = []db.CallRecording{}
 	}
 	if *jsonOut {
 		return json.NewEncoder(os.Stdout).Encode(recs)

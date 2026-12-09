@@ -797,4 +797,14 @@ func TestV20ParityParsersPinKeepEventCryptoAndPatches(t *testing.T) {
 	if p := buildLockChatPatch(chatJID, true); len(p.Mutations) != 1 || !p.Mutations[0].Value.GetLockChatAction().GetLocked() {
 		t.Fatalf("unexpected lock chat patch: %+v", p)
 	}
+
+	// 5. Contact appstate deletion event with empty names removes contact locally.
+	_ = d.UpsertContact(ctx, db.Contact{JID: chatJID.String(), Phone: "919988776655", FullName: "Temp Contact"})
+	if len(d.ListContacts(ctx, "Temp", 10)) != 1 {
+		t.Fatal("expected Temp Contact present before delete event")
+	}
+	mgr.handleEvent(&events.Contact{JID: chatJID, Action: &waSyncAction.ContactAction{FullName: proto.String(""), FirstName: proto.String("")}})
+	if len(d.ListContacts(ctx, "Temp", 10)) != 0 {
+		t.Fatal("expected Temp Contact deleted on empty ContactAction")
+	}
 }

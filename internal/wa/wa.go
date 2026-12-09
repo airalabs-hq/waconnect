@@ -969,11 +969,15 @@ func (m *Manager) handleEvent(rawEvt any) {
 	case *events.Contact:
 		if !evt.JID.IsEmpty() {
 			jidStr := m.normalizeJID(ctx, evt.JID, nil)
-			if evt.Action == nil {
+			fullName := ""
+			if evt.Action != nil {
+				fullName = firstNonEmpty(evt.Action.GetFullName(), evt.Action.GetFirstName())
+			}
+			if evt.Action == nil || fullName == "" {
 				_ = m.db.DeleteContactLocal(ctx, jidStr)
 			} else {
 				_ = m.db.UpsertContact(ctx, db.Contact{
-					JID: jidStr, Phone: phoneOf(jidStr), FullName: firstNonEmpty(evt.Action.GetFullName(), evt.Action.GetFirstName()),
+					JID: jidStr, Phone: phoneOf(jidStr), FullName: fullName,
 				})
 			}
 		}

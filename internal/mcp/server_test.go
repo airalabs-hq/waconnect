@@ -33,8 +33,9 @@ type mockWA struct {
 	sendErr error
 	sent    []struct{ JID, Text string }
 	reacted []struct{ JID, MsgID, Emoji string }
-	actions []string
-	evSubs  map[chan wa.LiveEvent]struct{}
+	actions    []string
+	manageReqs []wa.ManageChatReq
+	evSubs     map[chan wa.LiveEvent]struct{}
 }
 
 func (m *mockWA) SubscribeEvents() (<-chan wa.LiveEvent, func()) {
@@ -168,6 +169,7 @@ func (m *mockWA) ManageChat(_ context.Context, req wa.ManageChatReq) (string, er
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.actions = append(m.actions, "manage_chat:"+req.Action)
+	m.manageReqs = append(m.manageReqs, req)
 	return "ok:" + req.Action, nil
 }
 
@@ -364,7 +366,7 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	ts, d, mwa, tokens := setupTestServer(t, false)
 	ctx := context.Background()
 
-	// 1. Scoped tool counts (read_only=4, full=8), compact tools/list (<4500B), and native whatsapp://status resource.
+	// 1. Scoped tool counts (read_only=4, full=9), compact tools/list (<8400B), and native whatsapp://status resource.
 	roTools, err := mcp.ListTools(ctx, ts.URL+"/mcp", tokens.ReadOnly)
 	if err != nil || len(roTools) != 4 {
 		t.Fatalf("expected 4 tools for read_only, got %d (err=%v): %v", len(roTools), err, roTools)
@@ -1586,6 +1588,56 @@ func TestV20CallToolFirewallRateLimitAndTranscription(t *testing.T) {
 	txBody := extractText(txRes)
 	if !strings.Contains(txBody, "Meeting confirmed") || !strings.Contains(txBody, "[REDACTED_OTP]") || strings.Contains(txBody, "445566") {
 		t.Fatalf("expected OTP-redacted transcript, got: %s", txBody)
+	}
+
+	// 5. Refusing transcription while a call is still actively recording.
+	_ = d.UpsertCallRecording(ctx, db.CallRecording{
+		CallID: "call_live_rec", ChatJID: peer, Direction: "outbound", MediaType: "voice",
+		StartedAt: now, AudioPath: wavPath, Status: "recording",
+	})
+	recBusy, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_call", map[string]any{
+		"action": "recordings", "call_id": "call_live_rec", "transcribe": true,
+	})
+	if err != nil || recBusy == nil || !recBusy.IsError || !strings.Contains(extractText(recBusy), "still recording") {
+		t.Fatalf("expected error transcribing active recording, got err=%v body=%s", err, extractText(recBusy))
+	}
+
+	// 6. Batch wa_manage rejects status_reply and forwards Name + looked-up SenderJID/FromMe.
+	srBatch, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "status_reply", "chats": []string{peer}, "message_id": "st1", "text": "nice!",
+	})
+	if err != nil || srBatch == nil || !srBatch.IsError || !strings.Contains(extractText(srBatch), "cannot be run in batch") {
+		t.Fatalf("expected status_reply rejected in batch chats[], got err=%v body=%s", err, extractText(srBatch))
+	}
+	_ = d.UpsertMessage(ctx, db.Message{
+		ChatJID: peer, ID: "m_star_1", SenderJID: "me@s.whatsapp.net", FromMe: true, Timestamp: now, MsgType: "text", Body: "important",
+	})
+	batchSave, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "contact_save", "chats": []string{peer}, "name": "Karthik R",
+	})
+	if err != nil || batchSave.IsError {
+		t.Fatalf("batch contact_save failed: err=%v body=%s", err, extractText(batchSave))
+	}
+	batchStar, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "star", "chats": []string{peer}, "message_id": "m_star_1",
+	})
+	if err != nil || batchStar.IsError {
+		t.Fatalf("batch star failed: err=%v body=%s", err, extractText(batchStar))
+	}
+	mock.mu.Lock()
+	reqs := append([]wa.ManageChatReq(nil), mock.manageReqs...)
+	mock.mu.Unlock()
+	var sawName, sawFromMe bool
+	for _, r := range reqs {
+		if r.Action == "contact_save" && r.Name == "Karthik R" {
+			sawName = true
+		}
+		if r.Action == "star" && r.MessageID == "m_star_1" && r.FromMe && r.SenderJID == "me@s.whatsapp.net" {
+			sawFromMe = true
+		}
+	}
+	if !sawName || !sawFromMe {
+		t.Fatalf("expected batch dispatch to forward Name and looked-up SenderJID/FromMe, got reqs=%+v", reqs)
 	}
 }
 

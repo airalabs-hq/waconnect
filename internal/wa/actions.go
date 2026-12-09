@@ -81,7 +81,7 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 			kind = "image"
 		case strings.HasPrefix(mimeType, "video/"):
 			kind = "video"
-		case strings.HasPrefix(mimeType, "audio/"):
+		case strings.HasPrefix(mimeType, "audio/") || mimeType == "application/ogg" || ext == ".ogg" || ext == ".opus":
 			kind = "audio"
 		default:
 			kind = "document"
@@ -125,8 +125,12 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	var ctxInfo *waE2E.ContextInfo
 	var mentionJIDs []string
 	for _, raw := range mentions {
-		if j, pErr := parseTargetJID(m.db.ResolveLID(raw)); pErr == nil && !j.IsEmpty() {
-			mentionJIDs = append(mentionJIDs, j.ToNonAD().String())
+		if j, pErr := parseTargetJID(m.resolveLID(raw)); pErr == nil && !j.IsEmpty() {
+			canon := j.ToNonAD().String()
+			if err := m.checkNotBlocked(raw, canon); err != nil {
+				return "", err
+			}
+			mentionJIDs = append(mentionJIDs, canon)
 		}
 	}
 	if rt := strings.TrimSpace(replyToID); rt != "" {
@@ -1000,8 +1004,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		if bl == nil || len(bl.Items) == 0 {
 			return "WhatsApp blocklist is empty (0 contacts).", nil
 		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "WhatsApp blocklist (%d):", len(bl.Items))
+		var visible []string
 		for _, item := range bl.Items {
 			jid := item.PN
 			if jid.IsEmpty() {
@@ -1011,7 +1014,18 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			if jidStr == "" {
 				jidStr = jid.String()
 			}
-			fmt.Fprintf(&b, "\n- %s", m.displayJIDLabel(jidStr))
+			if m.db != nil && (m.db.IsBlocked(jidStr) || m.db.IsBlocked(jid.ToNonAD().String())) {
+				continue
+			}
+			visible = append(visible, m.displayJIDLabel(jidStr))
+		}
+		if len(visible) == 0 {
+			return "WhatsApp blocklist is empty (0 visible contacts).", nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "WhatsApp blocklist (%d):", len(visible))
+		for _, lbl := range visible {
+			fmt.Fprintf(&b, "\n- %s", lbl)
 		}
 		return b.String(), nil
 
@@ -1086,9 +1100,6 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		}
 		m.mu.Lock()
 		m.pushName = pushName
-		if cli.Store != nil {
-			cli.Store.PushName = pushName
-		}
 		m.mu.Unlock()
 		return fmt.Sprintf("Updated your WhatsApp display name to %q", pushName), nil
 
@@ -1121,8 +1132,12 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			if bErr != nil {
 				return "", fmt.Errorf("resolve business link failed: %w", bErr)
 			}
+			targetJID := m.normalizeJID(ctx, biz.JID, nil)
+			if err := m.checkNotBlocked(targetJID, biz.JID.ToNonAD().String()); err != nil {
+				return "", err
+			}
 			var b strings.Builder
-			fmt.Fprintf(&b, "Business link target: %s", m.normalizeJID(ctx, biz.JID, nil))
+			fmt.Fprintf(&b, "Business link target: %s", targetJID)
 			if biz.VerifiedName != "" {
 				fmt.Fprintf(&b, "\n- Verified business: %s (%s)", biz.VerifiedName, biz.VerifiedLevel)
 			}
@@ -1135,13 +1150,21 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			return b.String(), nil
 		}
 		if qr, qErr := cli.ResolveContactQRLink(ctx, code); qErr == nil && qr != nil {
-			return fmt.Sprintf("Contact QR link target: %s (name: %s, type: %s)", m.normalizeJID(ctx, qr.JID, nil), firstNonEmpty(qr.PushName, "-"), firstNonEmpty(qr.Type, "contact")), nil
+			targetJID := m.normalizeJID(ctx, qr.JID, nil)
+			if err := m.checkNotBlocked(targetJID, qr.JID.ToNonAD().String()); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("Contact QR link target: %s (name: %s, type: %s)", targetJID, firstNonEmpty(qr.PushName, "-"), firstNonEmpty(qr.Type, "contact")), nil
 		}
 		biz, bErr := cli.ResolveBusinessMessageLink(ctx, code)
 		if bErr != nil {
 			return "", fmt.Errorf("resolve_link failed for %q: %w", raw, bErr)
 		}
-		return fmt.Sprintf("Business link target: %s (business: %s, text: %s)", m.normalizeJID(ctx, biz.JID, nil), firstNonEmpty(biz.VerifiedName, biz.PushName, "-"), db.RedactOTP(biz.Message)), nil
+		targetJID := m.normalizeJID(ctx, biz.JID, nil)
+		if err := m.checkNotBlocked(targetJID, biz.JID.ToNonAD().String()); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Business link target: %s (business: %s, text: %s)", targetJID, firstNonEmpty(biz.VerifiedName, biz.PushName, "-"), db.RedactOTP(biz.Message)), nil
 
 	case "label_list":
 		if m.db == nil {
@@ -1165,7 +1188,22 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		id := strings.TrimSpace(req.Label)
 		name := firstNonEmpty(req.Name, req.Text)
 		if id == "" {
-			id = fmt.Sprintf("%d", time.Now().Unix()%100000)
+			nextID := 1
+			used := make(map[string]bool)
+			if m.db != nil {
+				if existing, lErr := m.db.ListLabels(ctx); lErr == nil {
+					for _, l := range existing {
+						used[l.ID] = true
+						if n, pErr := strconv.Atoi(l.ID); pErr == nil && n >= nextID {
+							nextID = n + 1
+						}
+					}
+				}
+			}
+			for used[strconv.Itoa(nextID)] {
+				nextID++
+			}
+			id = strconv.Itoa(nextID)
 		}
 		deleted := req.Enabled != nil && !*req.Enabled
 		if !deleted && name == "" {
@@ -2033,10 +2071,16 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 			fmt.Fprintf(&b, "Description: %s\n", strings.TrimSpace(gi.Topic))
 		}
 		b.WriteString("Members:")
-		for i, p := range gi.Participants {
-			if i >= 50 {
-				fmt.Fprintf(&b, "\n- ... (+%d more)", len(gi.Participants)-50)
-				break
+		shown := 0
+		totalVisible := 0
+		for _, p := range gi.Participants {
+			jidStr := m.normalizeJID(ctx, p.JID, nil)
+			if m.db != nil && (m.db.IsBlocked(jidStr) || m.db.IsBlocked(p.JID.ToNonAD().String())) {
+				continue
+			}
+			totalVisible++
+			if shown >= 50 {
+				continue
 			}
 			role := ""
 			if p.IsSuperAdmin {
@@ -2044,8 +2088,11 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 			} else if p.IsAdmin {
 				role = " [admin]"
 			}
-			jidStr := m.normalizeJID(ctx, p.JID, nil)
 			fmt.Fprintf(&b, "\n- %s%s", m.displayJIDLabel(jidStr), role)
+			shown++
+		}
+		if totalVisible > shown {
+			fmt.Fprintf(&b, "\n- ... (+%d more)", totalVisible-shown)
 		}
 		return b.String(), nil
 
@@ -2163,14 +2210,25 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 		if err != nil {
 			return "", fmt.Errorf("group_requests failed: %w", err)
 		}
-		if len(reqs) == 0 {
+		type visReq struct {
+			label string
+			at    time.Time
+		}
+		var visible []visReq
+		for _, r := range reqs {
+			jidStr := m.normalizeJID(ctx, r.JID, nil)
+			if m.db != nil && (m.db.IsBlocked(jidStr) || m.db.IsBlocked(r.JID.ToNonAD().String())) {
+				continue
+			}
+			visible = append(visible, visReq{label: m.displayJIDLabel(jidStr), at: r.RequestedAt})
+		}
+		if len(visible) == 0 {
 			return fmt.Sprintf("No pending join requests for %s", target.ToNonAD().String()), nil
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "Pending join requests for %s (%d):", target.ToNonAD().String(), len(reqs))
-		for _, r := range reqs {
-			jidStr := m.normalizeJID(ctx, r.JID, nil)
-			fmt.Fprintf(&b, "\n- %s (requested %s)", m.displayJIDLabel(jidStr), r.RequestedAt.UTC().Format(time.RFC3339))
+		fmt.Fprintf(&b, "Pending join requests for %s (%d):", target.ToNonAD().String(), len(visible))
+		for _, r := range visible {
+			fmt.Fprintf(&b, "\n- %s (requested %s)", r.label, r.at.UTC().Format(time.RFC3339))
 		}
 		return b.String(), nil
 
@@ -2194,20 +2252,27 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 		if err != nil {
 			return "", fmt.Errorf("community_subgroups failed: %w", err)
 		}
-		if len(subs) == 0 {
-			return fmt.Sprintf("No linked subgroups in community %s", target.ToNonAD().String()), nil
-		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "Community subgroups in %s (%d):", target.ToNonAD().String(), len(subs))
+		var lines []string
 		for _, sg := range subs {
 			if sg == nil {
+				continue
+			}
+			if m.db != nil && m.db.IsBlocked(sg.JID.ToNonAD().String()) {
 				continue
 			}
 			tag := ""
 			if sg.IsDefaultSubGroup {
 				tag = " [announcements]"
 			}
-			fmt.Fprintf(&b, "\n- %s (%s)%s", firstNonEmpty(sg.Name, sg.JID.ToNonAD().String()), sg.JID.ToNonAD().String(), tag)
+			lines = append(lines, fmt.Sprintf("\n- %s (%s)%s", firstNonEmpty(sg.Name, sg.JID.ToNonAD().String()), sg.JID.ToNonAD().String(), tag))
+		}
+		if len(lines) == 0 {
+			return fmt.Sprintf("No linked subgroups in community %s", target.ToNonAD().String()), nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Community subgroups in %s (%d):", target.ToNonAD().String(), len(lines))
+		for _, ln := range lines {
+			b.WriteString(ln)
 		}
 		return b.String(), nil
 
@@ -2216,27 +2281,38 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 		if err != nil {
 			return "", fmt.Errorf("community_participants failed: %w", err)
 		}
-		if len(members) == 0 {
+		var visible []string
+		for _, j := range members {
+			jidStr := m.normalizeJID(ctx, j, nil)
+			if m.db != nil && (m.db.IsBlocked(jidStr) || m.db.IsBlocked(j.ToNonAD().String())) {
+				continue
+			}
+			visible = append(visible, m.displayJIDLabel(jidStr))
+		}
+		if len(visible) == 0 {
 			return fmt.Sprintf("No participants found in community %s", target.ToNonAD().String()), nil
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "Community participants in %s (%d):", target.ToNonAD().String(), len(members))
-		for i, j := range members {
+		fmt.Fprintf(&b, "Community participants in %s (%d):", target.ToNonAD().String(), len(visible))
+		for i, lbl := range visible {
 			if i >= 100 {
-				fmt.Fprintf(&b, "\n- ... (+%d more)", len(members)-100)
+				fmt.Fprintf(&b, "\n- ... (+%d more)", len(visible)-100)
 				break
 			}
-			fmt.Fprintf(&b, "\n- %s", m.displayJIDLabel(m.normalizeJID(ctx, j, nil)))
+			fmt.Fprintf(&b, "\n- %s", lbl)
 		}
 		return b.String(), nil
 
 	case "community_link", "community_unlink":
-		subTarget, err := parseTargetJID(m.db.ResolveLID(req.SubgroupJID))
+		subTarget, err := parseTargetJID(m.resolveLID(req.SubgroupJID))
 		if err != nil {
 			return "", fmt.Errorf("valid subgroup group JID is required for %s: %w", action, err)
 		}
 		if subTarget.Server != types.GroupServer {
 			return "", fmt.Errorf("subgroup %q is not a WhatsApp group JID (@g.us)", subTarget.String())
+		}
+		if err := m.checkNotBlocked(req.SubgroupJID, subTarget.ToNonAD().String()); err != nil {
+			return "", err
 		}
 		if action == "community_link" {
 			if err := cli.LinkGroup(ctx, target, subTarget); err != nil {
@@ -2294,7 +2370,7 @@ func (m *Manager) PostStatus(ctx context.Context, text, filePath, caption, media
 				kind = "video"
 			case strings.HasPrefix(mimeType, "image/"):
 				kind = "image"
-			case strings.HasPrefix(mimeType, "audio/"):
+			case strings.HasPrefix(mimeType, "audio/") || mimeType == "application/ogg" || ext == ".ogg" || ext == ".opus":
 				kind = "voice_note"
 			default:
 				return "", fmt.Errorf("status media must be an image, video, or audio/voice file (got %s)", mimeType)
@@ -2642,14 +2718,17 @@ func (m *Manager) FetchOlderHistory(ctx context.Context, chatJID string, count i
 	if err != nil {
 		return 0, err
 	}
+	if m.db == nil {
+		return 0, fmt.Errorf("local message store unavailable")
+	}
 	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
 	if err != nil {
 		return 0, err
 	}
-	if m.db == nil {
-		return 0, fmt.Errorf("local message store unavailable")
-	}
 	canonical := target.ToNonAD().String()
+	if err := m.checkNotBlocked(chatJID, canonical); err != nil {
+		return 0, err
+	}
 	oldest, err := m.db.OldestMessage(ctx, canonical)
 	if err != nil {
 		return 0, fmt.Errorf("lookup oldest message: %w", err)

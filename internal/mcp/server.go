@@ -114,7 +114,7 @@ func (s *Service) SetShutdownFunc(fn func()) {
 
 func boolPtr(v bool) *bool { return &v }
 
-// Handler returns the hardened Streamable HTTP handler exposing ONLY `/mcp` and `/healthz`.
+// Handler returns the hardened Streamable HTTP handler exposing /mcp, /healthz, /events, and /shutdown.
 func (s *Service) Handler() http.Handler {
 	streamHandler := sdkmcp.NewStreamableHTTPHandler(func(r *http.Request) *sdkmcp.Server {
 		if r.Header.Get("X-WAC-Scope") == "ro" {
@@ -1014,7 +1014,7 @@ func (s *Service) regMedia(srv *sdkmcp.Server) {
 				return errResult(fmt.Sprintf("Status lookup failed: %v", err)), nil
 			}
 			if st == nil {
-				return errResult(fmt.Sprintf("Status %q not found. Call wa_manage(action='status_list') to list synced statuses.", msgID)), nil
+				return errResult(fmt.Sprintf("Status %q not found (not synced locally yet or expired).", msgID)), nil
 			}
 			if st.SenderJID != "" && s.db.IsBlocked(st.SenderJID) {
 				return errResult(fmt.Sprintf("Status sender %q is blocked by the privacy firewall.", st.SenderJID)), nil
@@ -1766,6 +1766,9 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 
 		// Batch chat actions via chats[] (up to 25 targets in 1 call).
 		if len(args.Chats) > 0 && !strings.HasPrefix(action, "group_") && !strings.HasPrefix(action, "community_") {
+			if action == "status_reply" {
+				return errResult("status_reply targets a single Status update and cannot be run in batch chats[]."), nil
+			}
 			targets := make([]string, 0, len(args.Chats)+1)
 			if t := strings.TrimSpace(args.Chat); t != "" {
 				targets = append(targets, t)
@@ -1783,7 +1786,7 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			var lines []string
 			allowDirectJID := action == "block_contact" || action == "unblock_contact" ||
 				action == "user_info" || action == "business_profile" || action == "presence" || action == "profile_pic" ||
-				action == "contact_save" || action == "contact_delete" || action == "status_mute" || action == "status_unmute" || action == "status_reply"
+				action == "contact_save" || action == "contact_delete" || action == "status_mute" || action == "status_unmute"
 			for _, tgt := range targets {
 				if s.db.IsBlocked(tgt) {
 					errCount++
@@ -1810,11 +1813,19 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 					lines = append(lines, fmt.Sprintf("- %s: error (blocked by privacy firewall)", resolvedJID))
 					continue
 				}
+				var senderJID string
+				fromMe := args.FromMe
+				if msgID := strings.TrimSpace(args.MessageID); msgID != "" {
+					if m, _ := s.db.GetMessage(ctx, resolvedJID, msgID); m != nil {
+						senderJID = m.SenderJID
+						fromMe = m.FromMe
+					}
+				}
 				out, err := s.ctrl.ManageChat(ctx, wa.ManageChatReq{
 					Action: action, ChatJID: resolvedJID, MessageID: args.MessageID,
-					FromMe: args.FromMe, Duration: args.Duration, Text: args.Text,
-					CallID: args.CallID, DeleteMedia: args.DeleteMedia,
-					Label: args.Label, Enabled: args.Enabled,
+					FromMe: fromMe, SenderJID: senderJID, Duration: args.Duration,
+					Name: args.Name, Text: args.Text, CallID: args.CallID, DeleteMedia: args.DeleteMedia,
+					Label: args.Label, Enabled: args.Enabled, Limit: args.Limit,
 				})
 				if err != nil {
 					errCount++
@@ -2151,7 +2162,7 @@ func (s *Service) regPair(srv *sdkmcp.Server) {
 	})
 }
 
-// --- Tool 8: wa_firewall ---
+// --- Tool 9: wa_firewall ---
 
 type firewallArgs struct {
 	Action string `json:"action"`
