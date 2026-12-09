@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v5
         with:
@@ -45,8 +47,17 @@ jobs:
             TAG=$(git describe --tags --abbrev=0)
           fi
           sh ./packaging/render-manifests.sh "${TAG#v}" dist/checksums.txt dist
+          sh ./packaging/generate-release-notes.sh "$TAG" "${GITHUB_REPOSITORY}" dist/RELEASE_NOTES.md dist/RELEASE_TITLE.txt
+          TITLE="$(cat dist/RELEASE_TITLE.txt)"
+          ASSETS=""
+          for f in dist/waconnect_* dist/checksums.txt dist/waconnect.rb dist/waconnect.json; do
+            [ -f "$f" ] && ASSETS="$ASSETS $f"
+          done
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            # shellcheck disable=SC2086
+            gh release upload "$TAG" $ASSETS --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file dist/RELEASE_NOTES.md
           else
-            gh release create "$TAG" dist/* --title "$TAG" --generate-notes
+            # shellcheck disable=SC2086
+            gh release create "$TAG" $ASSETS --title "$TITLE" --notes-file dist/RELEASE_NOTES.md
           fi

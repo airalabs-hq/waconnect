@@ -1,0 +1,81 @@
+# Changelog
+
+All notable changes to `waconnect` are documented in this file.
+
+The release workflow automatically publishes the matching version section below as the GitHub Release notes (and falls back to categorized commit notes if a tag has no entry here yet).
+
+## [v0.8.1] — Multi-Profile Daemon Isolation, Stable Ports & Self-Healing Stdio
+
+### Multi-Account Profile Isolation
+- **Daemon ownership checks (`/healthz`):** Each daemon now reports its `data_dir` on `/healthz`, preventing named profiles (`--profile <name>`) from hijacking or colliding with the `default` daemon on `127.0.0.1:18742`.
+- **Stable per-profile ports:** Named profiles automatically receive deterministic loopback ports (`18743–19742`) while `default` stays on `18742`, so both `stdio` and HTTP MCP clients keep working across restarts and reboots.
+- **Self-healing `stdio` proxy:** `waconnect stdio --profile <name>` automatically starts or recovers the matching profile daemon when stopped or when stale `daemon.json` points to a reassigned port.
+- **Safer CLI commands:** `status`, `events`, `stop`, and `profiles` verify profile ownership before reporting state or signaling a daemon.
+
+### Docs
+- Added autoplaying dual light/dark 6-scene walkthrough GIFs and in-place upgrade instructions to `README.md`.
+
+## [v0.8.0] — Privacy Settings, Profile Photo, Auto-Reply Rules & Homebrew/Scoop
+
+### New Capabilities
+- **Local auto-reply rules:** Manage keyword- and chat-scoped auto-reply rules with per-chat cooldowns via `wa_manage` (`autoreply_list`, `autoreply_add`, `autoreply_toggle`, `autoreply_delete`) and `waconnect autoreply`.
+- **Account privacy & profile controls:** Inspect and update WhatsApp privacy settings (`privacy_get`, `privacy_set`), update profile photo (`set_profile_photo`), and mark voice notes as played (`mark_played`).
+- **Homebrew & Scoop packaging:** Added `packaging/homebrew/waconnect.rb`, `packaging/scoop/waconnect.json`, and automated release manifest rendering in CI.
+
+### Docs & Visuals
+- Added social preview / Open Graph banner and updated tool diagrams, `README.md`, `llms.txt`, and `SKILL.md`.
+
+## [v0.7.0] — Multi-Account Profiles, Channels, Statuses, Schedules, SSE/Webhooks & 18 Agents
+
+### New Capabilities
+- **Multi-account profiles:** Run multiple isolated WhatsApp accounts side by side via `--profile <name>`, `WACONNECT_PROFILE`, and `waconnect profiles`.
+- **18 supported AI agents:** Added auto-wiring for 10 additional MCP hosts (`windsurf`, `opencode`, `zed`, `cline`, `kiro`, `trae`, `roo-code`, `amp`, `goose`, `lmstudio`) alongside Claude Code, Antigravity, Cursor, Claude Desktop, Codex, Gemini CLI, VS Code, and OpenClaw.
+- **Scheduled sends, SSE & HMAC webhooks:** Schedule future messages (`wa_send` + `waconnect schedule`), stream real-time events over local SSE (`waconnect events` / `/events`), and push HMAC-signed webhooks (`--webhook-url`).
+- **Local voice-note transcription:** `wa_media(transcribe=true)` transcribes audio locally via Whisper (`mlx_whisper` / `whisper` / `WACONNECT_TRANSCRIBE_CMD`) and indexes transcripts into SQLite FTS5.
+- **WhatsApp Channels & Statuses:** Browse, follow, mute, react, create, and post to Newsletters/Channels and Stories/Statuses.
+- **Deep history backfill:** Fetch older chat history on demand with `wa_chat(fetch_older=true)`.
+- **Full messaging & admin surface:** Added message forwarding, contact cards, stickers, view-once media, poll voting, group join requests/approval, community subgroup linking, blocklist, About updates, and incoming call rejection.
+
+### Docs & Visuals
+- Refreshed `README.md`, `llms.txt`, `SKILL.md`, dual-theme SVG diagrams, and Apple M4 benchmarks for v0.7.0.
+
+## [v0.6.2] — Security Hardening, SHA-256 Verification & Live Sync Fixes
+
+### Security
+- **SHA-256 installer verification:** Both `install.sh` (macOS/Linux) and `install.ps1` (Windows) verify `checksums.txt` before extracting prebuilt binaries.
+- **IPv6 Host-header hardening:** Closed a loopback Host-header rebinding bypass (`[::1].evil.com`), enforced regular-file upload checks, and added a 64 MiB media download cap.
+- **Atomic writes:** Tokens, daemon metadata, Codex TOML config, and chat exports write atomically via temp-file rename.
+
+### Fixes
+- **Richer live sync:** Sync live message edits (including media captions), revokes/deletes (refreshing latest chat preview), read receipts, group updates, nested message wrappers, and Polls V1–V6.
+- **MCP & daemon reliability:** Added reaction removal (`unreact`), GPS coordinate bounds validation, HTTP write/idle timeouts, and automatic stale PID cleanup on `waconnect stop`.
+
+### Docs
+- Redesigned `README.md` with dual light/dark architecture diagrams, hero artwork, and `waconnect` vector brand mark.
+
+## [v0.6.1] — CLI-Only Firewall Unblock, Antigravity 2.0 Wiring & Quote-Reply Fixes
+
+### Security & Privacy
+- **CLI-only firewall unblock:** Locked `wa_firewall(action="unblock")` to the local terminal (`waconnect firewall list | block | unblock`) so AI agents can never unhide blocked chats on their own.
+- **Env-based token wiring:** Pass `WACONNECT_TOKEN` via environment variables instead of CLI arguments so tokens stay out of process listings.
+
+### Features & Fixes
+- **Antigravity 2.0 support:** Automatically detect and configure `~/.gemini/config/mcp_config.json` (with fallback to legacy `~/.gemini/antigravity/mcp_config.json`).
+- **Accurate send rate-limiting:** Record send timestamps only after WhatsApp accepts a message so failed sends don't consume the send budget.
+- **Reactions & quote-replies:** Resolve original target senders for reactions and attach quote-reply context to media sends with atomic cached downloads.
+- **Group sender & export fidelity:** Resolve group sender display names in memory, handle redacted placeholders cleanly, and sync external firewall updates.
+
+## [v0.6.0] — Complete WhatsApp MCP: Export, Media Upload/Download, Polls, Locations, Edit/Delete & Group Admin
+
+- Packed full WhatsApp capabilities into 8 compact polymorphic tools (4 in `read_only`, `4,393 B` `tools/list`).
+- Added zero-bloat streaming export (`md`/`json`/`jsonl`/`csv`/`txt` via `wa_chat` and `waconnect export`).
+- Added `wa_media` decryption/download with inline image previews, full `wa_send` (media uploads, locations, polls, reactions, edit, delete), and `wa_manage` (read/unread, archive, mute, pin, star, disappearing timers, typing, profile pics, `check_whatsapp`, and group management).
+
+## [v0.5.0] — Reference-Grade MCP Ergonomics, Sub-µs Fuzzy Resolution & OWASP Guardrails
+
+- Explicit compact tool schemas (`2,443 B` `tools/list`), `181 ns` pre-built fuzzy/typo directory index, multi-chat batch reads (`chats[]`), inline quoted reply previews, porter-stemmed + `media_filename` FTS5 search, `whatsapp://chat/{chat}` resource template, and 3 workflow prompts (`catch_up`, `chat_digest`, `draft_reply`).
+- Added self-correcting `isError` guidance, OWASP `<whatsapp_messages>` untrusted-data boundary, `12 KB` payload cap, async WhatsApp startup dial, direct `claude-code` wiring, and a 12-scenario agent eval suite.
+
+## [v0.4.0] — Ultra-Compact LLM Payloads, Full Contact Sync & Prebuilt Binaries
+
+- Stripped `outputSchema` and duplicate JSON (`4.4x` smaller `tools/list`, `33.7x` smaller `wa_brief`), synced full WhatsApp contact store + chat names, added 401 stdio token refresh & daemon auto-upgrade, and shipped prebuilt static binaries.
