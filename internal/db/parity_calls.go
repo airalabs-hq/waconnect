@@ -188,7 +188,7 @@ func (d *DB) ListContacts(_ context.Context, query string, limit int) []Contact 
 	d.mu.RLock()
 	out := make([]Contact, 0, minInt(len(d.contactsByJID), limit))
 	for jid, ct := range d.contactsByJID {
-		if d.blocked[jid] {
+		if d.blocked[jid] || (ct.LID != "" && d.blocked[ct.LID]) || d.blocked[d.resolveLIDLocked(jid)] {
 			continue
 		}
 		if qLower != "" {
@@ -307,7 +307,7 @@ func (d *DB) ListCallRecordings(ctx context.Context, chatJID string, limit int) 
 	if cj := strings.TrimSpace(chatJID); cj != "" {
 		resolved := d.ResolveLID(cj)
 		if d.IsBlocked(resolved) {
-			return nil, nil
+			return []CallRecording{}, nil
 		}
 		rows, err = d.r.QueryContext(ctx, `
 			SELECT call_id, chat_jid, chat_name, direction, media_type, started_at, ended_at, duration_sec, audio_path, video_path, muxed_path, transcript, status
@@ -316,8 +316,8 @@ func (d *DB) ListCallRecordings(ctx context.Context, chatJID string, limit int) 
 	} else {
 		rows, err = d.r.QueryContext(ctx, `
 			SELECT call_id, chat_jid, chat_name, direction, media_type, started_at, ended_at, duration_sec, audio_path, video_path, muxed_path, transcript, status
-			FROM call_recordings ORDER BY started_at DESC LIMIT ?
-		`, limit*2)
+			FROM call_recordings WHERE chat_jid NOT IN (SELECT jid FROM blocked_chats) ORDER BY started_at DESC LIMIT ?
+		`, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -348,5 +348,11 @@ func (d *DB) ListCallRecordings(ctx context.Context, chatJID string, limit int) 
 // UpdateCallRecordingTranscript stores a local transcript for a recorded call.
 func (d *DB) UpdateCallRecordingTranscript(ctx context.Context, callID, transcript string) error {
 	_, err := d.w.ExecContext(ctx, `UPDATE call_recordings SET transcript = ? WHERE call_id = ?`, strings.TrimSpace(transcript), strings.TrimSpace(callID))
+	return err
+}
+
+// DeleteCallRecording removes a call recording row (e.g. rolling back a failed call answer).
+func (d *DB) DeleteCallRecording(ctx context.Context, callID string) error {
+	_, err := d.w.ExecContext(ctx, `DELETE FROM call_recordings WHERE call_id = ?`, strings.TrimSpace(callID))
 	return err
 }

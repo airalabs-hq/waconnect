@@ -619,20 +619,38 @@ func TestV10ReactionsEventRSVPDeleteForMeAndAppStateHandlers(t *testing.T) {
 }
 
 func TestSafeReadUploadFileBlocksSecretsAndAllowsSafeMedia(t *testing.T) {
-	dataDir := t.TempDir()
-	dbFile := filepath.Join(dataDir, "waconnect.db")
-	tokFile := filepath.Join(dataDir, "tokens.json")
-	dlDir := filepath.Join(dataDir, "downloads")
-	_ = os.MkdirAll(dlDir, 0o700)
-	dlFile := filepath.Join(dlDir, "photo.jpg")
-	_ = os.WriteFile(dbFile, []byte("secret-db"), 0o600)
-	_ = os.WriteFile(tokFile, []byte(`{"full":"secret"}`), 0o600)
-	_ = os.WriteFile(dlFile, []byte("jpeg-bytes"), 0o600)
+	rootDir := t.TempDir()
+	workDir := filepath.Join(rootDir, "profiles", "work")
+	personalDir := filepath.Join(rootDir, "profiles", "personal")
+	_ = os.MkdirAll(workDir, 0o700)
+	_ = os.MkdirAll(personalDir, 0o700)
 
-	// Symlink outside dataDir pointing to tokens.json must also be blocked!
+	dbFile := filepath.Join(workDir, "waconnect.db")
+	sessFile := filepath.Join(workDir, "whatsapp_session.db")
+	sessWal := filepath.Join(workDir, "whatsapp_session.db-wal")
+	daemonJSON := filepath.Join(workDir, "daemon.json")
+	tokFile := filepath.Join(workDir, "tokens.json")
+	rootSess := filepath.Join(rootDir, "whatsapp_session.db")
+	siblingDB := filepath.Join(personalDir, "waconnect.db")
+	siblingTok := filepath.Join(personalDir, "tokens.json")
+
+	dlDir := filepath.Join(workDir, "downloads")
+	recDir := filepath.Join(workDir, "recordings")
+	_ = os.MkdirAll(dlDir, 0o700)
+	_ = os.MkdirAll(recDir, 0o700)
+	dlFile := filepath.Join(dlDir, "photo.jpg")
+	recFile := filepath.Join(recDir, "call.wav")
+
+	for _, f := range []string{dbFile, sessFile, sessWal, daemonJSON, tokFile, rootSess, siblingDB, siblingTok} {
+		_ = os.WriteFile(f, []byte("secret"), 0o600)
+	}
+	_ = os.WriteFile(dlFile, []byte("jpeg-bytes"), 0o600)
+	_ = os.WriteFile(recFile, []byte("wav-bytes"), 0o600)
+
+	// Symlink outside dataDir pointing to whatsapp_session.db must also be blocked!
 	extDir := t.TempDir()
 	symLink := filepath.Join(extDir, "innocent.jpg")
-	_ = os.Symlink(tokFile, symLink)
+	_ = os.Symlink(sessFile, symLink)
 
 	// Fake .ssh dir must be blocked.
 	sshDir := filepath.Join(extDir, ".ssh")
@@ -640,19 +658,28 @@ func TestSafeReadUploadFileBlocksSecretsAndAllowsSafeMedia(t *testing.T) {
 	sshKey := filepath.Join(sshDir, "id_ed25519")
 	_ = os.WriteFile(sshKey, []byte("private-key"), 0o600)
 
-	for _, blocked := range []string{dbFile, tokFile, symLink, sshKey} {
-		if _, _, err := SafeReadUploadFile(blocked, dataDir, 1024); err == nil {
+	for _, blocked := range []string{dbFile, sessFile, sessWal, daemonJSON, tokFile, rootSess, siblingDB, siblingTok, symLink, sshKey} {
+		if _, _, err := SafeReadUploadFile(blocked, workDir, 1024); err == nil {
 			t.Fatalf("expected SafeReadUploadFile to block %q, but it succeeded", blocked)
 		}
+		if _, err := SafeValidateUploadPath(blocked, workDir, 1024); err == nil {
+			t.Fatalf("expected SafeValidateUploadPath to block %q, but it succeeded", blocked)
+		}
 	}
-	// Allowed file in downloads/ succeeds.
-	got, _, err := SafeReadUploadFile(dlFile, dataDir, 1024)
+	// Allowed files in downloads/ and recordings/ succeed.
+	got, _, err := SafeReadUploadFile(dlFile, workDir, 1024)
 	if err != nil || string(got) != "jpeg-bytes" {
 		t.Fatalf("expected downloads/photo.jpg allowed, got err=%v data=%q", err, string(got))
 	}
+	if rp, err := SafeValidateUploadPath(recFile, workDir, 1024); err != nil || rp == "" {
+		t.Fatalf("expected recordings/call.wav allowed via SafeValidateUploadPath, got rp=%q err=%v", rp, err)
+	}
 	// Exceeding maxBytes is blocked.
-	if _, _, err := SafeReadUploadFile(dlFile, dataDir, 4); err == nil {
+	if _, _, err := SafeReadUploadFile(dlFile, workDir, 4); err == nil {
 		t.Fatal("expected size limit error")
+	}
+	if _, err := SafeValidateUploadPath(recFile, workDir, 4); err == nil {
+		t.Fatal("expected size limit error on SafeValidateUploadPath")
 	}
 }
 

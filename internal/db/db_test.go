@@ -2,6 +2,7 @@ package db_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/airalabs-hq/waconnect/internal/db"
+	_ "modernc.org/sqlite"
 )
 
 func TestRedactOTPAndParseTimeSpec(t *testing.T) {
@@ -945,5 +947,134 @@ func TestV11ParityPinKeepEventsContactsAndCallRecordings(t *testing.T) {
 	list, err := d.ListCallRecordings(ctx, "", 20)
 	if err != nil || len(list) != 1 || list[0].CallID != "call_ok" {
 		t.Fatalf("expected only 1 visible call recording, got %+v err=%v", list, err)
+	}
+}
+
+func TestV12FirewallPersistencePaginationDuplicateUnreadAndLikeFallback(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := dir + "/waconnect.db"
+	d, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Unix()
+	allowed := "919800001001@s.whatsapp.net"
+	blocked := "919800009999@s.whatsapp.net"
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{
+			{JID: allowed, Name: "Allowed Peer", Phone: "919800001001", LastMessageAt: now - 100},
+			{JID: blocked, Name: "Secret Peer", Phone: "919800009999", LastMessageAt: now},
+		},
+		Messages: []db.Message{
+			{ChatJID: allowed, ID: "ok_1", SenderJID: allowed, SenderName: "Allowed Peer", Timestamp: now - 100, MsgType: "text", Body: "project alpha roadmap"},
+			{ChatJID: blocked, ID: "blk_0", SenderJID: blocked, SenderName: "Secret Peer", Timestamp: now - 50, MsgType: "text", Body: "secret alpha"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetChatBlocked(ctx, blocked, true); err != nil {
+		t.Fatal(err)
+	}
+	// Schedule a pending message and an auto-reply rule for the blocked chat, then delete chat locally.
+	_ = d.CreateScheduledMessage(ctx, db.ScheduledMessage{ID: "sch_blk", ChatJID: blocked, Body: "hi", SendAt: now + 3600})
+	_ = d.CreateAutoReplyRule(ctx, db.AutoReplyRule{ID: "ar_blk", ChatJID: blocked, MatchText: "hi", ReplyBody: "bye", Enabled: true})
+
+	if err := d.DeleteChatLocal(ctx, blocked); err != nil {
+		t.Fatal(err)
+	}
+	// Firewall block MUST survive DeleteChatLocal, AND pending scheduled/auto-reply rows must be cleaned up.
+	if !d.IsBlocked(blocked) {
+		t.Fatal("expected blocked chat to remain blocked after DeleteChatLocal")
+	}
+	bList, err := d.BlockedChats(ctx)
+	if err != nil || len(bList) != 1 || bList[0].JID != blocked {
+		t.Fatalf("expected deleted blocked chat still in BlockedChats, got %+v err=%v", bList, err)
+	}
+	if scheds, _ := d.ListScheduledMessages(ctx, "pending", 20); len(scheds) != 0 {
+		t.Fatalf("expected pending scheduled messages deleted with chat, got %+v", scheds)
+	}
+	if rules, _ := d.ListAutoReplyRules(ctx, false); len(rules) != 0 {
+		t.Fatalf("expected chat auto-reply rules deleted with chat, got %+v", rules)
+	}
+
+	// Re-inserting 30 newer messages/statuses/call recordings for the blocked chat must keep it blocked
+	// AND must NOT truncate pagination for allowed chats!
+	var floodMsgs []db.Message
+	for i := 0; i < 30; i++ {
+		ts := now + int64(i)
+		floodMsgs = append(floodMsgs, db.Message{
+			ChatJID: blocked, ID: fmt.Sprintf("flood_%d", i), SenderJID: blocked, Timestamp: ts,
+			MsgType: "text", Body: "project alpha secret flood",
+		})
+		_ = d.UpsertStatus(ctx, db.StatusUpdate{ID: fmt.Sprintf("st_blk_%d", i), SenderJID: blocked, Timestamp: ts, MsgType: "text", Body: "blocked story"})
+		_ = d.UpsertCallRecording(ctx, db.CallRecording{CallID: fmt.Sprintf("cr_blk_%d", i), ChatJID: blocked, Direction: "inbound", StartedAt: ts, Status: "ended"})
+	}
+	if err := d.UpsertBatch(ctx, db.Batch{Messages: floodMsgs}); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.UpsertStatus(ctx, db.StatusUpdate{ID: "st_ok", SenderJID: allowed, Timestamp: now - 100, MsgType: "text", Body: "visible story"})
+	_ = d.UpsertCallRecording(ctx, db.CallRecording{CallID: "cr_ok", ChatJID: allowed, Direction: "outbound", StartedAt: now - 100, Status: "ended"})
+
+	if !d.IsBlocked(blocked) {
+		t.Fatal("expected blocked chat to stay blocked after new messages arrive")
+	}
+	if ch, _ := d.GetChat(ctx, blocked); ch == nil || !ch.Blocked {
+		t.Fatalf("expected re-created chats row to retain blocked=1 in SQLite, got %+v", ch)
+	}
+	if hits, err := d.SearchMessages(ctx, db.SearchOptions{Query: "alpha", Limit: 5}); err != nil || len(hits) != 1 || hits[0].Message.ID != "ok_1" {
+		t.Fatalf("blocked flood truncated SearchMessages: hits=%+v err=%v", hits, err)
+	}
+	if sts, err := d.ListStatuses(ctx, "", 0, 5); err != nil || len(sts) != 1 || sts[0].ID != "st_ok" {
+		t.Fatalf("blocked flood truncated ListStatuses: sts=%+v err=%v", sts, err)
+	}
+	if recs, err := d.ListCallRecordings(ctx, "", 5); err != nil || len(recs) != 1 || recs[0].CallID != "cr_ok" {
+		t.Fatalf("blocked flood truncated ListCallRecordings: recs=%+v err=%v", recs, err)
+	}
+	// Empty/blocked ListCallRecordings returns non-nil slice.
+	if emptyRecs, err := d.ListCallRecordings(ctx, blocked, 5); err != nil || emptyRecs == nil || len(emptyRecs) != 0 {
+		t.Fatalf("expected non-nil empty slice for blocked ListCallRecordings, got %#v err=%v", emptyRecs, err)
+	}
+
+	// Duplicate incoming message delivery with IncrementUnread=true MUST NOT double-count unread_count.
+	dupMsg := db.Message{ChatJID: allowed, ID: "dup_1", SenderJID: allowed, Timestamp: now + 10, MsgType: "text", Body: "hello once"}
+	_ = d.UpsertBatch(ctx, db.Batch{IncrementUnread: true, Messages: []db.Message{dupMsg}})
+	_ = d.UpsertBatch(ctx, db.Batch{IncrementUnread: true, Messages: []db.Message{dupMsg}})
+	if ch, _ := d.GetChat(ctx, allowed); ch == nil || ch.UnreadCount != 1 {
+		t.Fatalf("expected UnreadCount=1 on redelivered message, got %+v", ch)
+	}
+
+	// Verify LID-aliased contact is hidden from ListContacts.
+	_ = d.UpsertLID(ctx, "777666@lid", blocked)
+	_ = d.UpsertContact(ctx, db.Contact{JID: "777666@lid", LID: "777666@lid", FullName: "Aliased Secret"})
+	if cts := d.ListContacts(ctx, "Aliased", 10); len(cts) != 0 {
+		t.Fatalf("expected LID-blocked contact hidden from ListContacts, got %+v", cts)
+	}
+
+	// Re-open DB from disk and verify block survives restart.
+	_ = d.Close()
+	d2, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d2.Close() }()
+	if !d2.IsBlocked(blocked) {
+		t.Fatal("expected blocked chat to survive DB reopen")
+	}
+
+	// Verify SearchMessages LIKE fallback scans all 17 columns including pinned_until & kept without error.
+	_ = d2.SetMessagePinned(ctx, allowed, "ok_1", now+3600)
+	_ = d2.SetMessageKept(ctx, allowed, "ok_1", true)
+	rawDB, err := sql.Open("sqlite", db.DSN(dbPath, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = rawDB.Exec(`DROP TABLE IF EXISTS messages_fts;`)
+	_ = rawDB.Close()
+
+	fbHits, err := d2.SearchMessages(ctx, db.SearchOptions{Query: "roadmap", Limit: 5})
+	if err != nil || len(fbHits) != 1 || fbHits[0].Message.ID != "ok_1" || !fbHits[0].Message.Kept || fbHits[0].Message.PinnedUntil != now+3600 {
+		t.Fatalf("SearchMessages LIKE fallback failed: hits=%+v err=%v", fbHits, err)
 	}
 }
