@@ -132,6 +132,29 @@ type PollTally struct {
 	Voters []string `json:"voters,omitempty"`
 }
 
+type Reaction struct {
+	ChatJID     string `json:"chat_jid"`
+	TargetMsgID string `json:"target_msg_id"`
+	SenderJID   string `json:"sender_jid"`
+	SenderName  string `json:"sender_name,omitempty"`
+	Emoji       string `json:"emoji"`
+	Timestamp   int64  `json:"timestamp"`
+}
+
+type ReactionTally struct {
+	Emoji   string   `json:"emoji"`
+	Count   int      `json:"count"`
+	Senders []string `json:"senders,omitempty"`
+}
+
+type Label struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Color     int32  `json:"color"`
+	Deleted   bool   `json:"deleted,omitempty"`
+	ChatCount int    `json:"chat_count,omitempty"`
+}
+
 type StatusUpdate struct {
 	ID              string `json:"id"`
 	SenderJID       string `json:"sender_jid"`
@@ -177,6 +200,7 @@ type Batch struct {
 
 type ListFilter struct {
 	Query          string
+	Label          string
 	OnlyGroups     bool
 	OnlyDirect     bool
 	OnlyUnreplied  bool
@@ -372,7 +396,7 @@ func (d *DB) Close() error {
 func (d *DB) migrate(ctx context.Context) error {
 	var userVer int
 	_ = d.w.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVer)
-	if userVer >= 8 {
+	if userVer >= 9 {
 		return nil
 	}
 
@@ -470,10 +494,38 @@ func (d *DB) migrate(ctx context.Context) error {
 		`ALTER TABLE messages ADD COLUMN receipt_status TEXT NOT NULL DEFAULT '';`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_starred ON messages(timestamp DESC) WHERE starred = 1;`,
 		`UPDATE chats SET is_business = 1 WHERE is_group = 0 AND EXISTS (SELECT 1 FROM contacts ct WHERE ct.jid = chats.jid AND ct.business_name != '');`,
-		`PRAGMA user_version = 8;`,
 	}
 
-	if userVer >= 2 && userVer <= 7 {
+	v9ReactionsLabels := []string{
+		`CREATE TABLE IF NOT EXISTS reactions (
+			chat_jid TEXT NOT NULL,
+			target_msg_id TEXT NOT NULL,
+			sender_jid TEXT NOT NULL,
+			sender_name TEXT NOT NULL DEFAULT '',
+			emoji TEXT NOT NULL DEFAULT '',
+			timestamp INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (chat_jid, target_msg_id, sender_jid)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_reactions_chat_msg ON reactions(chat_jid, target_msg_id);`,
+		`CREATE TABLE IF NOT EXISTS labels (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL DEFAULT '',
+			color INTEGER NOT NULL DEFAULT 0,
+			deleted INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS label_associations (
+			label_id TEXT NOT NULL,
+			chat_jid TEXT NOT NULL,
+			msg_id TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (label_id, chat_jid, msg_id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_label_assoc_chat ON label_associations(chat_jid);`,
+		`PRAGMA user_version = 9;`,
+	}
+
+	if userVer >= 2 && userVer <= 8 {
 		var alters []string
 		if userVer == 2 {
 			alters = append(alters,
@@ -496,16 +548,19 @@ func (d *DB) migrate(ctx context.Context) error {
 		if userVer <= 6 {
 			alters = append(alters, v7AutoReply...)
 		}
-		alters = append(alters, v8RichState...)
+		if userVer <= 7 {
+			alters = append(alters, v8RichState...)
+		}
+		alters = append(alters, v9ReactionsLabels...)
 		for _, s := range alters {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
 				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-					return fmt.Errorf("migrate v8: %w\nSQL: %s", err, s)
+					return fmt.Errorf("migrate v9: %w\nSQL: %s", err, s)
 				}
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("migrate v8 commit: %w", err)
+			return fmt.Errorf("migrate v9 commit: %w", err)
 		}
 		return nil
 	}
@@ -676,7 +731,32 @@ func (d *DB) migrate(ctx context.Context) error {
 			updated_at INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_autoreply_enabled ON auto_reply_rules(enabled, created_at ASC);`,
-		`PRAGMA user_version = 8;`,
+		`CREATE TABLE IF NOT EXISTS reactions (
+			chat_jid TEXT NOT NULL,
+			target_msg_id TEXT NOT NULL,
+			sender_jid TEXT NOT NULL,
+			sender_name TEXT NOT NULL DEFAULT '',
+			emoji TEXT NOT NULL DEFAULT '',
+			timestamp INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (chat_jid, target_msg_id, sender_jid)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_reactions_chat_msg ON reactions(chat_jid, target_msg_id);`,
+		`CREATE TABLE IF NOT EXISTS labels (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL DEFAULT '',
+			color INTEGER NOT NULL DEFAULT 0,
+			deleted INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE TABLE IF NOT EXISTS label_associations (
+			label_id TEXT NOT NULL,
+			chat_jid TEXT NOT NULL,
+			msg_id TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (label_id, chat_jid, msg_id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_label_assoc_chat ON label_associations(chat_jid);`,
+		`PRAGMA user_version = 9;`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
@@ -1978,7 +2058,7 @@ func (d *DB) UpdateReceiptStatus(ctx context.Context, chatJID string, msgIDs []s
 	return tx.Commit()
 }
 
-// DeleteChatLocal removes a chat and all of its synced messages/polls from local SQLite and caches.
+// DeleteChatLocal removes a chat and all of its synced messages/polls/reactions/labels from local SQLite and caches.
 func (d *DB) DeleteChatLocal(ctx context.Context, jid string) error {
 	resolved := d.ResolveLID(jid)
 	tx, err := d.w.BeginTx(ctx, nil)
@@ -1987,6 +2067,8 @@ func (d *DB) DeleteChatLocal(ctx context.Context, jid string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, q := range []string{
+		`DELETE FROM reactions WHERE chat_jid = ?`,
+		`DELETE FROM label_associations WHERE chat_jid = ?`,
 		`DELETE FROM poll_votes WHERE chat_jid = ?`,
 		`DELETE FROM polls WHERE chat_jid = ?`,
 		`DELETE FROM messages WHERE chat_jid = ?`,
@@ -2007,7 +2089,7 @@ func (d *DB) DeleteChatLocal(ctx context.Context, jid string) error {
 	return nil
 }
 
-// ClearChatLocal removes all synced messages/polls in a chat while keeping the chat row intact.
+// ClearChatLocal removes all synced messages/polls/reactions in a chat while keeping the chat row intact.
 func (d *DB) ClearChatLocal(ctx context.Context, jid string) error {
 	resolved := d.ResolveLID(jid)
 	now := time.Now().Unix()
@@ -2017,6 +2099,7 @@ func (d *DB) ClearChatLocal(ctx context.Context, jid string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, q := range []string{
+		`DELETE FROM reactions WHERE chat_jid = ?`,
 		`DELETE FROM poll_votes WHERE chat_jid = ?`,
 		`DELETE FROM polls WHERE chat_jid = ?`,
 		`DELETE FROM messages WHERE chat_jid = ?`,
@@ -2042,6 +2125,248 @@ func (d *DB) ClearChatLocal(ctx context.Context, jid string) error {
 	}
 	d.mu.Unlock()
 	return nil
+}
+
+// DeleteMessageLocal removes a single message (e.g. delete-for-me) and refreshes the chat preview.
+func (d *DB) DeleteMessageLocal(ctx context.Context, chatJID, msgID string) error {
+	resolved := d.ResolveLID(chatJID)
+	msgID = strings.TrimSpace(msgID)
+	if resolved == "" || msgID == "" {
+		return nil
+	}
+	tx, err := d.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, _ = tx.ExecContext(ctx, `DELETE FROM reactions WHERE chat_jid = ? AND target_msg_id = ?`, resolved, msgID)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM label_associations WHERE chat_jid = ? AND msg_id = ?`, resolved, msgID)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE chat_jid = ? AND id = ?`, resolved, msgID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	var m Message
+	var fromMe int
+	var lastTS int64
+	if err := d.r.QueryRowContext(ctx, `
+		SELECT timestamp, from_me, msg_type, body, media_caption, transcript
+		FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC, id DESC LIMIT 1
+	`, resolved).Scan(&lastTS, &fromMe, &m.MsgType, &m.Body, &m.MediaCaption, &m.Transcript); err == nil {
+		prev := messagePreview(m)
+		_, _ = d.w.ExecContext(ctx, `UPDATE chats SET last_message_at = ?, last_message_preview = ?, last_message_from_me = ?, updated_at = ? WHERE jid = ?`, lastTS, prev, fromMe, time.Now().Unix(), resolved)
+		d.mu.Lock()
+		if ch, ok := d.chatsByJID[resolved]; ok {
+			ch.LastMessageAt = lastTS
+			ch.LastMessageText = prev
+			ch.LastMessageFromMe = fromMe != 0
+			d.chatsByJID[resolved] = ch
+			d.rebuildDirIndexLocked()
+		}
+		d.mu.Unlock()
+	} else if err == sql.ErrNoRows {
+		_, _ = d.w.ExecContext(ctx, `UPDATE chats SET last_message_at = 0, last_message_preview = '', last_message_from_me = 0, updated_at = ? WHERE jid = ?`, time.Now().Unix(), resolved)
+		d.mu.Lock()
+		if ch, ok := d.chatsByJID[resolved]; ok {
+			ch.LastMessageAt = 0
+			ch.LastMessageText = ""
+			ch.LastMessageFromMe = false
+			d.chatsByJID[resolved] = ch
+			d.rebuildDirIndexLocked()
+		}
+		d.mu.Unlock()
+	}
+	return nil
+}
+
+// UpsertReaction stores or removes (when Emoji == "") a reaction on a message.
+func (d *DB) UpsertReaction(ctx context.Context, r Reaction) error {
+	chatJID := d.ResolveLID(strings.TrimSpace(r.ChatJID))
+	targetID := strings.TrimSpace(r.TargetMsgID)
+	senderJID := d.ResolveLID(strings.TrimSpace(r.SenderJID))
+	if chatJID == "" || targetID == "" || senderJID == "" {
+		return nil
+	}
+	emoji := strings.TrimSpace(r.Emoji)
+	if emoji == "" {
+		_, err := d.w.ExecContext(ctx, `DELETE FROM reactions WHERE chat_jid = ? AND target_msg_id = ? AND sender_jid = ?`, chatJID, targetID, senderJID)
+		return err
+	}
+	ts := r.Timestamp
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	_, err := d.w.ExecContext(ctx, `
+		INSERT INTO reactions(chat_jid, target_msg_id, sender_jid, sender_name, emoji, timestamp)
+		VALUES(?, ?, ?, ?, ?, ?)
+		ON CONFLICT(chat_jid, target_msg_id, sender_jid) DO UPDATE SET
+			sender_name = CASE WHEN excluded.sender_name != '' AND excluded.sender_name NOT LIKE '%@%' THEN excluded.sender_name ELSE reactions.sender_name END,
+			emoji = excluded.emoji,
+			timestamp = CASE WHEN excluded.timestamp >= reactions.timestamp THEN excluded.timestamp ELSE reactions.timestamp END
+	`, chatJID, targetID, senderJID, r.SenderName, emoji, ts)
+	return err
+}
+
+// ReactionsForMessages batch-loads emoji tallies for a set of message IDs in a single chat.
+func (d *DB) ReactionsForMessages(ctx context.Context, chatJID string, msgIDs []string) map[string][]ReactionTally {
+	if len(msgIDs) == 0 {
+		return nil
+	}
+	resolved := d.ResolveLID(chatJID)
+	seen := make(map[string]bool, len(msgIDs))
+	ph := make([]string, 0, minInt(len(msgIDs), 200))
+	args := make([]any, 0, minInt(len(msgIDs), 200)+1)
+	args = append(args, resolved)
+	for _, id := range msgIDs {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ph = append(ph, "?")
+		args = append(args, id)
+		if len(ph) == 200 {
+			break
+		}
+	}
+	if len(ph) == 0 {
+		return nil
+	}
+	rows, err := d.r.QueryContext(ctx, `
+		SELECT target_msg_id, sender_jid, sender_name, emoji
+		FROM reactions
+		WHERE chat_jid = ? AND target_msg_id IN (`+strings.Join(ph, ",")+`) AND emoji != ''
+		ORDER BY timestamp ASC, sender_jid ASC
+	`, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	type emojiAcc struct {
+		order   []string
+		senders map[string][]string
+	}
+	byMsg := make(map[string]*emojiAcc)
+	for rows.Next() {
+		var msgID, senderJID, senderName, emoji string
+		if rows.Scan(&msgID, &senderJID, &senderName, &emoji) != nil || emoji == "" {
+			continue
+		}
+		acc := byMsg[msgID]
+		if acc == nil {
+			acc = &emojiAcc{senders: make(map[string][]string)}
+			byMsg[msgID] = acc
+		}
+		if _, exists := acc.senders[emoji]; !exists {
+			acc.order = append(acc.order, emoji)
+		}
+		acc.senders[emoji] = append(acc.senders[emoji], d.resolveVoterName(senderJID, senderName))
+	}
+	if len(byMsg) == 0 {
+		return nil
+	}
+	out := make(map[string][]ReactionTally, len(byMsg))
+	for msgID, acc := range byMsg {
+		tallies := make([]ReactionTally, 0, len(acc.order))
+		for _, em := range acc.order {
+			s := acc.senders[em]
+			tallies = append(tallies, ReactionTally{Emoji: em, Count: len(s), Senders: s})
+		}
+		out[msgID] = tallies
+	}
+	return out
+}
+
+func (d *DB) UpsertLabel(ctx context.Context, l Label) error {
+	id := strings.TrimSpace(l.ID)
+	if id == "" {
+		return nil
+	}
+	_, err := d.w.ExecContext(ctx, `
+		INSERT INTO labels(id, name, color, deleted, updated_at)
+		VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = CASE WHEN excluded.name != '' THEN excluded.name ELSE labels.name END,
+			color = excluded.color,
+			deleted = excluded.deleted,
+			updated_at = excluded.updated_at
+	`, id, strings.TrimSpace(l.Name), l.Color, boolInt(l.Deleted), time.Now().Unix())
+	return err
+}
+
+func (d *DB) SetLabelAssociation(ctx context.Context, labelID, chatJID, msgID string, labeled bool) error {
+	labelID = strings.TrimSpace(labelID)
+	resolved := d.ResolveLID(strings.TrimSpace(chatJID))
+	msgID = strings.TrimSpace(msgID)
+	if labelID == "" || resolved == "" {
+		return nil
+	}
+	if !labeled {
+		_, err := d.w.ExecContext(ctx, `DELETE FROM label_associations WHERE label_id = ? AND chat_jid = ? AND msg_id = ?`, labelID, resolved, msgID)
+		return err
+	}
+	_, err := d.w.ExecContext(ctx, `
+		INSERT INTO label_associations(label_id, chat_jid, msg_id, updated_at)
+		VALUES(?, ?, ?, ?)
+		ON CONFLICT(label_id, chat_jid, msg_id) DO UPDATE SET updated_at = excluded.updated_at
+	`, labelID, resolved, msgID, time.Now().Unix())
+	return err
+}
+
+func (d *DB) ListLabels(ctx context.Context) ([]Label, error) {
+	rows, err := d.r.QueryContext(ctx, `
+		SELECT l.id, l.name, l.color,
+		       (SELECT COUNT(DISTINCT la.chat_jid) FROM label_associations la WHERE la.label_id = l.id AND la.msg_id = '') AS chat_cnt
+		FROM labels l
+		WHERE l.deleted = 0
+		ORDER BY l.name ASC, l.id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Label
+	for rows.Next() {
+		var l Label
+		if rows.Scan(&l.ID, &l.Name, &l.Color, &l.ChatCount) == nil {
+			out = append(out, l)
+		}
+	}
+	return out, rows.Err()
+}
+
+// ResolveLabelID resolves a label ID or case-insensitive label name to (id, name).
+func (d *DB) ResolveLabelID(ctx context.Context, nameOrID string) (string, string, error) {
+	q := strings.TrimSpace(nameOrID)
+	if q == "" {
+		return "", "", fmt.Errorf("label is required")
+	}
+	var id, name string
+	if err := d.r.QueryRowContext(ctx, `SELECT id, name FROM labels WHERE deleted = 0 AND (id = ? OR lower(name) = lower(?)) LIMIT 1`, q, q).Scan(&id, &name); err == nil {
+		return id, name, nil
+	}
+	return q, q, nil
+}
+
+func (d *DB) ChatJIDsForLabel(ctx context.Context, nameOrID string) (map[string]bool, error) {
+	id, _, err := d.ResolveLabelID(ctx, nameOrID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.r.QueryContext(ctx, `SELECT DISTINCT chat_jid FROM label_associations WHERE label_id = ?`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var jid string
+		if rows.Scan(&jid) == nil && jid != "" {
+			out[jid] = true
+		}
+	}
+	return out, rows.Err()
 }
 
 func (d *DB) ChatSummary(ctx context.Context, chatJID string) ChatSummary {
@@ -2070,6 +2395,17 @@ func (d *DB) ListChatsPage(ctx context.Context, f ListFilter) ([]Chat, int, erro
 		f.Offset = 0
 	}
 	nowUnix := time.Now().Unix()
+	var labelJIDs map[string]bool
+	if lbl := strings.TrimSpace(f.Label); lbl != "" {
+		var lErr error
+		labelJIDs, lErr = d.ChatJIDsForLabel(ctx, lbl)
+		if lErr != nil {
+			return nil, 0, lErr
+		}
+		if len(labelJIDs) == 0 {
+			return []Chat{}, 0, nil
+		}
+	}
 	if !f.IncludeBlocked {
 		qLower := strings.ToLower(strings.TrimSpace(f.Query))
 		d.mu.RLock()
@@ -2080,6 +2416,9 @@ func (d *DB) ListChatsPage(ctx context.Context, f ListFilter) ([]Chat, int, erro
 			c := e.chat
 			// Skip contact-only synthetic entries that have no chat row yet when filtering active chats.
 			if _, hasChat := d.chatsByJID[c.JID]; !hasChat {
+				continue
+			}
+			if labelJIDs != nil && !labelJIDs[c.JID] {
 				continue
 			}
 			if f.OnlyGroups && !c.IsGroup {
@@ -2106,7 +2445,7 @@ func (d *DB) ListChatsPage(ctx context.Context, f ListFilter) ([]Chat, int, erro
 			if f.OnlyUnreplied && (c.LastMessageFromMe || c.LastMessageAt <= 0 || c.Archived) {
 				continue
 			}
-			if f.OnlyNonEmpty && !f.OnlyUnread && !f.OnlyMuted && !f.OnlyPinned && !f.OnlyBusiness && f.Archived == nil && c.LastMessageAt <= 0 {
+			if f.OnlyNonEmpty && labelJIDs == nil && !f.OnlyUnread && !f.OnlyMuted && !f.OnlyPinned && !f.OnlyBusiness && f.Archived == nil && c.LastMessageAt <= 0 {
 				continue
 			}
 			if f.AfterTS > 0 {
@@ -2482,6 +2821,39 @@ func (d *DB) UpsertStatus(ctx context.Context, s StatusUpdate) error {
 	`, s.ID, d.ResolveLID(s.SenderJID), s.SenderName, boolInt(s.FromMe), ts,
 		firstNonEmptyStr(s.MsgType, "text"), s.Body, s.MediaCaption, s.MediaMime,
 		s.MediaDirectPath, s.MediaKey, s.MediaEncSHA256, s.MediaSHA256, int64(s.MediaFileLength))
+	return err
+}
+
+// GetStatus fetches a single synced Status update including encrypted media download pointers.
+func (d *DB) GetStatus(ctx context.Context, id string) (*StatusUpdate, error) {
+	row := d.r.QueryRowContext(ctx, `
+		SELECT id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime,
+		       media_direct_path, media_key, media_enc_sha256, media_sha256, media_file_length
+		FROM statuses WHERE id = ? LIMIT 1
+	`, strings.TrimSpace(id))
+	var s StatusUpdate
+	var fromMe int
+	var fileLen int64
+	if err := row.Scan(&s.ID, &s.SenderJID, &s.SenderName, &fromMe, &s.Timestamp, &s.MsgType, &s.Body,
+		&s.MediaCaption, &s.MediaMime, &s.MediaDirectPath, &s.MediaKey, &s.MediaEncSHA256, &s.MediaSHA256, &fileLen); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	s.FromMe = fromMe != 0
+	if fileLen > 0 {
+		s.MediaFileLength = uint64(fileLen)
+	}
+	if !s.FromMe && d.IsBlocked(s.SenderJID) {
+		return nil, nil
+	}
+	return &s, nil
+}
+
+// DeleteStatusLocal removes a Status update from the local SQLite store.
+func (d *DB) DeleteStatusLocal(ctx context.Context, id string) error {
+	_, err := d.w.ExecContext(ctx, `DELETE FROM statuses WHERE id = ?`, strings.TrimSpace(id))
 	return err
 }
 

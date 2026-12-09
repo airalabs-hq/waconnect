@@ -3,7 +3,11 @@ package wa
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/sha256"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -18,6 +22,7 @@ import (
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -500,5 +505,115 @@ func TestBusinessTemplatesInteractiveAndClearChat(t *testing.T) {
 	}
 	if normalizeMuteEnd(1700000000000) != 1700000000 || normalizeMuteEnd(-1) != -1 || normalizeMuteEnd(0) != 0 {
 		t.Fatal("normalizeMuteEnd mismatch")
+	}
+}
+
+func TestV10ReactionsEventRSVPDeleteForMeAndAppStateHandlers(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := &Manager{db: d}
+
+	chatJID := types.NewJID("919876543210", types.DefaultUserServer)
+	senderJID := types.NewJID("919111222333", types.DefaultUserServer)
+	now := time.Now()
+	_ = d.UpsertMessage(ctx, db.Message{
+		ChatJID: chatJID.String(), ID: "msg_1", SenderJID: chatJID.String(), SenderName: "Alice",
+		Timestamp: now.Unix() - 60, MsgType: "text", Body: "Lunch at 1?",
+	})
+
+	// 1. Incoming reaction + removal via applyReactionEvent
+	rxEvt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chatJID, Sender: senderJID},
+			PushName:      "Bob", Timestamp: now,
+		},
+		Message: &waE2E.Message{
+			ReactionMessage: &waE2E.ReactionMessage{
+				Key:               &waCommon.MessageKey{ID: proto.String("msg_1")},
+				Text:              proto.String("🔥"),
+				SenderTimestampMS: proto.Int64(now.UnixMilli()),
+			},
+		},
+	}
+	if !mgr.applyReactionEvent(ctx, rxEvt, nil) {
+		t.Fatal("expected applyReactionEvent to handle ReactionMessage")
+	}
+	tallies := d.ReactionsForMessages(ctx, chatJID.String(), []string{"msg_1"})
+	if len(tallies["msg_1"]) != 1 || tallies["msg_1"][0].Emoji != "🔥" {
+		t.Fatalf("expected 🔥 tally, got %+v", tallies)
+	}
+	rxEvt.Message.ReactionMessage.Text = proto.String("")
+	mgr.applyReactionEvent(ctx, rxEvt, nil)
+	if tallies = d.ReactionsForMessages(ctx, chatJID.String(), []string{"msg_1"}); len(tallies["msg_1"]) != 0 {
+		t.Fatalf("expected reaction removed on empty emoji, got %+v", tallies)
+	}
+
+	// 2. ParseEventRSVP + HKDF-SHA256 / AES-256-GCM Event RSVP encryption round-trip
+	rsvpEnum, norm, err := ParseEventRSVP("Going")
+	if err != nil || rsvpEnum != waE2E.EventResponseMessage_GOING || norm != "going" {
+		t.Fatalf("ParseEventRSVP(Going) failed: %v %s %v", rsvpEnum, norm, err)
+	}
+	if _, _, err := ParseEventRSVP("nope_bad"); err == nil {
+		t.Fatal("expected error for invalid event RSVP")
+	}
+	secret := bytes.Repeat([]byte{0x42}, 32)
+	plain, _ := proto.Marshal(&waE2E.EventResponseMessage{Response: rsvpEnum.Enum(), TimestampMS: proto.Int64(now.UnixMilli())})
+	ct, iv, err := encryptEventResponseSecret(senderJID, "ev_99", chatJID, secret, plain)
+	if err != nil || len(iv) != 12 || len(ct) == 0 {
+		t.Fatalf("encryptEventResponseSecret failed: err=%v len(iv)=%d len(ct)=%d", err, len(iv), len(ct))
+	}
+	useCase := "ev_99" + chatJID.String() + senderJID.String() + string(whatsmeow.EncSecretEventResponse)
+	key, _ := hkdf.Key(sha256.New, secret, nil, useCase, 32)
+	blk, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(blk)
+	aad := fmt.Appendf(nil, "%s\x00%s", "ev_99", senderJID.String())
+	dec, err := gcm.Open(nil, iv, ct, aad)
+	if err != nil || !bytes.Equal(dec, plain) {
+		t.Fatalf("event RSVP GCM decrypt mismatch: err=%v", err)
+	}
+
+	// 3. buildDeleteForMePatch, parseDisappearingTimer, parseLabelColor
+	grpJID := types.NewJID("12036300001", types.GroupServer)
+	dfm := buildDeleteForMePatch(grpJID, senderJID, "m_del", false, now.Unix(), true)
+	if len(dfm.Mutations) != 1 || dfm.Mutations[0].Index[0] != appstate.IndexDeleteMessageForMe ||
+		dfm.Mutations[0].Index[3] != "0" || dfm.Mutations[0].Index[4] != senderJID.String() ||
+		!dfm.Mutations[0].Value.GetDeleteMessageForMeAction().GetDeleteMedia() {
+		t.Fatalf("unexpected DeleteForMe patch: %+v", dfm)
+	}
+	if dur, err := parseDisappearingTimer("7d"); err != nil || dur != 7*24*time.Hour {
+		t.Fatalf("parseDisappearingTimer(7d) failed: %v %v", dur, err)
+	}
+	if _, err := parseDisappearingTimer("2h"); err == nil {
+		t.Fatal("expected error for unsupported disappearing timer 2h")
+	}
+	if parseLabelColor("12") != 12 || parseLabelColor("99") != 0 {
+		t.Fatal("parseLabelColor mismatch")
+	}
+
+	// 4. AppState event handlers: MarkChatAsRead, DeleteForMe, BusinessName, LabelEdit, LabelAssociationChat
+	mgr.handleEvent(&events.MarkChatAsRead{JID: chatJID, Action: &waSyncAction.MarkChatAsReadAction{Read: proto.Bool(false)}})
+	if ch, _ := d.GetChat(ctx, chatJID.String()); ch == nil || ch.UnreadCount != 1 {
+		t.Fatalf("expected UnreadCount=1 after MarkChatAsRead(false), got %+v", ch)
+	}
+	mgr.handleEvent(&events.MarkChatAsRead{JID: chatJID, Action: &waSyncAction.MarkChatAsReadAction{Read: proto.Bool(true)}})
+	if ch, _ := d.GetChat(ctx, chatJID.String()); ch == nil || ch.UnreadCount != 0 {
+		t.Fatalf("expected UnreadCount=0 after MarkChatAsRead(true), got %+v", ch)
+	}
+	mgr.handleEvent(&events.BusinessName{JID: chatJID, NewBusinessName: "Acme Corp"})
+	if cts, _ := d.ResolveContact(ctx, "Acme Corp", 5); len(cts) != 1 {
+		t.Fatalf("expected BusinessName synced to contacts, got %+v", cts)
+	}
+	mgr.handleEvent(&events.LabelEdit{LabelID: "7", Action: &waSyncAction.LabelEditAction{Name: proto.String("Urgent"), Color: proto.Int32(2)}})
+	mgr.handleEvent(&events.LabelAssociationChat{LabelID: "7", JID: chatJID, Action: &waSyncAction.LabelAssociationAction{Labeled: proto.Bool(true)}})
+	if lbls, _ := d.ListLabels(ctx); len(lbls) != 1 || lbls[0].ChatCount != 1 {
+		t.Fatalf("expected synced label with 1 chat, got %+v", lbls)
+	}
+	mgr.handleEvent(&events.DeleteForMe{ChatJID: chatJID, MessageID: "msg_1"})
+	if m, _ := d.GetMessage(ctx, chatJID.String(), "msg_1"); m != nil {
+		t.Fatalf("expected msg_1 deleted by DeleteForMe event, got %+v", m)
 	}
 }

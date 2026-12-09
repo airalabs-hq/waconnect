@@ -4,6 +4,23 @@ All notable changes to `waconnect` are documented in this file.
 
 The release workflow automatically publishes the matching version section below as the GitHub Release notes (and falls back to categorized commit notes if a tag has no entry here yet).
 
+## [v0.10.0] — Reactions Storage, Native Events & RSVPs, WhatsApp Labels, Status Media & Full Protocol Parity
+
+### Reactions, Events & Group Moderation
+- **Persisted reactions & inline tallies:** Store incoming, outgoing, history-synced, and Community announcement (`EncReactionMessage`) emoji reactions in SQLite schema v9 (`reactions` table), emit live `reaction` events over SSE/webhooks, and render inline tallies (e.g. `{👍×2, ❤️}`) directly inside `wa_chat`.
+- **Native WhatsApp Events & encrypted RSVPs (`wa_send`):** Create native calendar events (`event_name`, `event_start`, optional `event_end`, `body`, `event_link`) with 32-byte `MessageSecret`, and send encrypted `going` / `not_going` / `maybe` RSVPs (`event_rsvp` + `reply_to_id`) using HKDF-SHA256 + AES-256-GCM.
+- **Delete for me & group-admin delete (`wa_manage` / `wa_send`):** Added `delete_for_me` (appstate single-message removal with optional `delete_media=true` and automatic chat preview refresh) and upgraded `wa_send(delete_message_id=...)` so group admins can delete other members' messages for everyone.
+
+### WhatsApp Labels, Statuses & Links
+- **WhatsApp Business Labels (`wa_manage` & `wa_chat`):** Added `label_list`, `label_edit` (create/rename/delete), `label_chat` (supports batch `chats[]`), `label_message`, live appstate label sync (`LabelEdit` / `LabelAssociationChat` / `LabelAssociationMessage`), and `wa_chat(label=...)` browsing & export filtering.
+- **Status media download, delete & privacy (`wa_media`, `wa_manage`, `wa_send`):** Download synced Status photos/videos via `wa_media(chat="status", message_id=...)` (with inline image previews and firewall checks), delete own posted Statuses via `status_delete` (or `wa_send(chat="status", delete_message_id=...)`), and inspect Status visibility via `status_privacy`. Business Template header images now also render inline in `wa_media`.
+- **Contact QR & Business links (`wa_manage`):** Generate or reset your own `wa.me/qr/...` link (`contact_qr_link`) and resolve incoming `wa.me/qr/...` or `wa.me/message/...` short links (`resolve_link`).
+
+### Account, Channel, Community & Export Polish
+- **Global disappearing default, Channels & Communities (`wa_manage`):** Added `default_disappearing` (new-chat timer default), `channel_info`, `channel_mark_viewed`, `group_member_add_mode`, and `community_participants`.
+- **Complete real-time appstate sync:** Added live handlers for `MarkChatAsRead`, `DeleteForMe`, `BusinessName`, and Label events so phone-side changes stay immediately in sync with SQLite.
+- **Richer filtered exports (`wa_chat` & `waconnect export`):** Filter exports by `starred_only` (`--starred`), `msg_type` (`--type`), or `label`, and include `starred` (`★`) and `receipt_status` (`[delivered]`/`[read]`/`[played]`) across Markdown, TXT, CSV, JSON, and JSONL outputs.
+
 ## [v0.9.0] — Business Templates, Interactive Buttons, Chat Cleanup, Batch Actions, Rich Filters & Quota Visibility
 
 ### Business Messages & Sync

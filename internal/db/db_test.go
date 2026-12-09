@@ -634,3 +634,123 @@ func TestV8RichFiltersReceiptsAndChatCleanup(t *testing.T) {
 		t.Fatalf("expected chat removed after DeleteChatLocal, got %+v", ch)
 	}
 }
+
+func TestV10ReactionsLabelsStatusDeleteAndExportFilters(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	now := time.Now().Unix()
+	chatVIP := "919900000001@s.whatsapp.net"
+	chatReg := "919900000002@s.whatsapp.net"
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{
+			{JID: chatVIP, Name: "VIP Client", Phone: "919900000001", LastMessageAt: now - 5},
+			{JID: chatReg, Name: "Regular Chat", Phone: "919900000002", LastMessageAt: now - 10},
+		},
+		Messages: []db.Message{
+			{ChatJID: chatVIP, ID: "m1", SenderJID: chatVIP, SenderName: "VIP Client", Timestamp: now - 30, MsgType: "text", Body: "First note", Starred: true},
+			{ChatJID: chatVIP, ID: "m2", SenderJID: "me", SenderName: "Me", FromMe: true, Timestamp: now - 20, MsgType: "text", Body: "Confirmed", ReceiptStatus: "read", Starred: true},
+			{ChatJID: chatVIP, ID: "m3", SenderJID: chatVIP, SenderName: "VIP Client", Timestamp: now - 5, MsgType: "image", MediaCaption: "Invoice photo", MediaMime: "image/jpeg"},
+			{ChatJID: chatReg, ID: "r1", SenderJID: chatReg, SenderName: "Regular Chat", Timestamp: now - 10, MsgType: "text", Body: "Hello there"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reactions upsert, overwrite, tally, and removal.
+	_ = d.UpsertReaction(ctx, db.Reaction{ChatJID: chatVIP, TargetMsgID: "m1", SenderJID: "u1@s.whatsapp.net", SenderName: "Alice", Emoji: "👍", Timestamp: now})
+	_ = d.UpsertReaction(ctx, db.Reaction{ChatJID: chatVIP, TargetMsgID: "m1", SenderJID: "u2@s.whatsapp.net", SenderName: "Bob", Emoji: "👍", Timestamp: now + 1})
+	_ = d.UpsertReaction(ctx, db.Reaction{ChatJID: chatVIP, TargetMsgID: "m1", SenderJID: "u3@s.whatsapp.net", SenderName: "Cara", Emoji: "❤️", Timestamp: now + 2})
+	tallies := d.ReactionsForMessages(ctx, chatVIP, []string{"m1", "m2"})
+	if len(tallies["m1"]) != 2 || tallies["m1"][0].Emoji != "👍" || tallies["m1"][0].Count != 2 || tallies["m1"][1].Emoji != "❤️" {
+		t.Fatalf("unexpected reaction tallies: %+v", tallies)
+	}
+	// Remove u2's reaction by sending empty emoji.
+	_ = d.UpsertReaction(ctx, db.Reaction{ChatJID: chatVIP, TargetMsgID: "m1", SenderJID: "u2@s.whatsapp.net", Emoji: ""})
+	tallies = d.ReactionsForMessages(ctx, chatVIP, []string{"m1"})
+	if len(tallies["m1"]) != 2 || tallies["m1"][0].Count != 1 {
+		t.Fatalf("expected reaction removal to decrement tally, got %+v", tallies)
+	}
+
+	// 2. DeleteMessageLocal removes message and updates chat preview to previous message.
+	if err := d.DeleteMessageLocal(ctx, chatVIP, "m3"); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := d.GetMessage(ctx, chatVIP, "m3"); m != nil {
+		t.Fatalf("expected m3 deleted, got %+v", m)
+	}
+	if ch, _ := d.GetChat(ctx, chatVIP); ch == nil || ch.LastMessageText != "Confirmed" || !ch.LastMessageFromMe {
+		t.Fatalf("expected chat preview refreshed to m2 ('Confirmed', fromMe=true), got %+v", ch)
+	}
+
+	// 3. Labels CRUD, chat association, and ListChatsPage(Label=...) filter.
+	if err := d.UpsertLabel(ctx, db.Label{ID: "lbl_1", Name: "VIP Customers", Color: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetLabelAssociation(ctx, "lbl_1", chatVIP, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetLabelAssociation(ctx, "lbl_1", chatVIP, "m1", true); err != nil {
+		t.Fatal(err)
+	}
+	labels, err := d.ListLabels(ctx)
+	if err != nil || len(labels) != 1 || labels[0].ChatCount != 1 || labels[0].Name != "VIP Customers" {
+		t.Fatalf("unexpected ListLabels: %+v err=%v", labels, err)
+	}
+	if rid, rname, lErr := d.ResolveLabelID(ctx, "vip customers"); lErr != nil || rid != "lbl_1" || rname != "VIP Customers" {
+		t.Fatalf("ResolveLabelID by name failed: id=%q name=%q err=%v", rid, rname, lErr)
+	}
+	lblChats, lblTotal, err := d.ListChatsPage(ctx, db.ListFilter{Label: "VIP Customers", Limit: 20})
+	if err != nil || lblTotal != 1 || len(lblChats) != 1 || lblChats[0].JID != chatVIP {
+		t.Fatalf("ListChatsPage(Label) failed: total=%d chats=%+v err=%v", lblTotal, lblChats, err)
+	}
+
+	// 4. Status GetStatus (with media pointers) & DeleteStatusLocal.
+	if err := d.UpsertStatus(ctx, db.StatusUpdate{
+		ID: "st_media_1", SenderJID: chatVIP, SenderName: "VIP Client", Timestamp: now,
+		MsgType: "image", MediaCaption: "Launch", MediaMime: "image/jpeg",
+		MediaDirectPath: "/v/t62/test", MediaKey: []byte{1, 2, 3}, MediaFileLength: 420,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := d.GetStatus(ctx, "st_media_1")
+	if err != nil || st == nil || st.MediaDirectPath != "/v/t62/test" || len(st.MediaKey) != 3 {
+		t.Fatalf("GetStatus failed: %+v err=%v", st, err)
+	}
+	if err := d.DeleteStatusLocal(ctx, "st_media_1"); err != nil {
+		t.Fatal(err)
+	}
+	if st2, _ := d.GetStatus(ctx, "st_media_1"); st2 != nil {
+		t.Fatalf("expected status deleted, got %+v", st2)
+	}
+
+	// 5. Export with StarredOnly, MsgType, and starred/receipt_status output across CSV & MD.
+	expDir := t.TempDir()
+	csvRes, err := d.Export(ctx, db.ExportOptions{
+		Format: "csv", StarredOnly: true, MsgType: "text", OutputDir: expDir,
+	})
+	if err != nil || csvRes.MessageCount != 2 {
+		t.Fatalf("CSV export starred_only failed: res=%+v err=%v", csvRes, err)
+	}
+	csvBytes, _ := os.ReadFile(csvRes.Path)
+	csvStr := string(csvBytes)
+	if !strings.Contains(csvStr, "starred,receipt_status") || !strings.Contains(csvStr, ",true,read") {
+		t.Fatalf("expected starred and receipt_status columns in CSV, got:\n%s", csvStr)
+	}
+
+	mdRes, err := d.Export(ctx, db.ExportOptions{
+		ChatJIDs: []string{chatVIP}, Format: "md", StarredOnly: true, OutputDir: expDir,
+	})
+	if err != nil || mdRes.MessageCount != 2 {
+		t.Fatalf("MD export starred_only failed: res=%+v err=%v", mdRes, err)
+	}
+	mdBytes, _ := os.ReadFile(mdRes.Path)
+	mdStr := string(mdBytes)
+	if !strings.Contains(mdStr, "★") || !strings.Contains(mdStr, "[read]") {
+		t.Fatalf("expected star and receipt_status markers in MD export, got:\n%s", mdStr)
+	}
+}

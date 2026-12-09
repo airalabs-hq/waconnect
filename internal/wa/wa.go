@@ -49,11 +49,14 @@ type ManageChatReq struct {
 	SenderJID   string
 	Duration    string // for mute (e.g. "8h", "7d", "forever") or disappearing ("off", "24h", "7d", "90d")
 	Phones      []string
-	Name        string // for privacy_set setting name or set_push_name
-	Text        string // for set_about or privacy_set value
+	Name        string // for privacy_set setting name, set_push_name, or label name
+	Text        string // for set_about, privacy_set value, resolve_link URL/code, or label color
+	Label       string // for label_edit / label_chat / label_message
+	Enabled     *bool  // for label_chat / label_message (labeled=true/false) or label_edit (delete=false)
 	FilePath    string // for set_profile_photo
 	CallID      string // for call_reject
-	DeleteMedia bool   // for delete_chat / clear_chat
+	DeleteMedia bool   // for delete_chat / clear_chat / delete_for_me
+	ResetInvite bool   // for contact_qr_link revoke
 }
 
 type ManageGroupReq struct {
@@ -128,10 +131,15 @@ type Controller interface {
 	SendContact(ctx context.Context, chatJID, contactName, contactPhone, contactOrg, replyToID string) (string, error)
 	SendPoll(ctx context.Context, chatJID, question string, options []string, maxChoices int) (string, error)
 	VotePoll(ctx context.Context, chatJID, pollMsgID string, options []string) (string, error)
+	SendEvent(ctx context.Context, chatJID, name, description, startSpec, endSpec, joinLink string) (string, error)
+	RespondEvent(ctx context.Context, chatJID, eventMsgID, response string) (string, error)
 	ForwardMessage(ctx context.Context, fromChatJID, msgID, toChatJID, mediaDir string) (string, error)
 	EditMessage(ctx context.Context, chatJID, msgID, newBody string) (string, error)
 	RevokeMessage(ctx context.Context, chatJID, msgID string) (string, error)
 	DownloadMedia(ctx context.Context, msg db.Message, destDir string) (string, []byte, error)
+	DownloadStatusMedia(ctx context.Context, st db.StatusUpdate, destDir string) (string, []byte, error)
+	DeleteStatus(ctx context.Context, statusID string) (string, error)
+	GetStatusPrivacy(ctx context.Context) (string, error)
 	ManageChat(ctx context.Context, req ManageChatReq) (string, error)
 	ManageGroup(ctx context.Context, req ManageGroupReq) (string, error)
 	ManageChannel(ctx context.Context, req ManageChannelReq) (string, error)
@@ -546,6 +554,17 @@ func (m *Manager) SendReaction(ctx context.Context, chatJID, targetMsgID, emoji 
 	if err != nil {
 		return "", fmt.Errorf("whatsapp reaction failed: %w", err)
 	}
+	if m.db != nil {
+		ts := resp.Timestamp.Unix()
+		if ts <= 0 {
+			ts = time.Now().Unix()
+		}
+		_ = m.db.UpsertReaction(ctx, db.Reaction{
+			ChatJID: target.ToNonAD().String(), TargetMsgID: targetMsgID,
+			SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
+			Emoji: emoji, Timestamp: ts,
+		})
+	}
 	return resp.ID, nil
 }
 
@@ -651,6 +670,9 @@ func (m *Manager) handleEvent(rawEvt any) {
 
 	case *events.Message:
 		if m.applyProtocolEvent(ctx, evt, nil) {
+			return
+		}
+		if m.applyReactionEvent(ctx, evt, nil) {
 			return
 		}
 		if m.applyPollVoteEvent(ctx, evt, nil) {
@@ -760,6 +782,55 @@ func (m *Manager) handleEvent(rawEvt any) {
 		if m.db != nil {
 			if chatJID := m.normalizeJID(ctx, evt.JID, nil); chatJID != "" {
 				_ = m.db.ClearChatLocal(ctx, chatJID)
+			}
+		}
+
+	case *events.MarkChatAsRead:
+		if evt.Action != nil && m.db != nil {
+			if chatJID := m.normalizeJID(ctx, evt.JID, nil); chatJID != "" {
+				if evt.Action.GetRead() {
+					_ = m.db.SetChatUnread(ctx, chatJID, 0)
+				} else {
+					_ = m.db.SetChatUnread(ctx, chatJID, 1)
+				}
+			}
+		}
+
+	case *events.DeleteForMe:
+		if m.db != nil && evt.MessageID != "" {
+			if chatJID := m.normalizeJID(ctx, evt.ChatJID, nil); chatJID != "" {
+				_ = m.db.DeleteMessageLocal(ctx, chatJID, evt.MessageID)
+			}
+		}
+
+	case *events.BusinessName:
+		if m.db != nil && !evt.JID.IsEmpty() && strings.TrimSpace(evt.NewBusinessName) != "" {
+			jidStr := m.normalizeJID(ctx, evt.JID, nil)
+			if jidStr != "" {
+				_ = m.db.UpsertContact(ctx, db.Contact{
+					JID: jidStr, Phone: phoneOf(jidStr), BusinessName: strings.TrimSpace(evt.NewBusinessName),
+				})
+			}
+		}
+
+	case *events.LabelEdit:
+		if m.db != nil && evt.Action != nil && evt.LabelID != "" {
+			_ = m.db.UpsertLabel(ctx, db.Label{
+				ID: evt.LabelID, Name: evt.Action.GetName(), Color: evt.Action.GetColor(), Deleted: evt.Action.GetDeleted(),
+			})
+		}
+
+	case *events.LabelAssociationChat:
+		if m.db != nil && evt.Action != nil && evt.LabelID != "" {
+			if chatJID := m.normalizeJID(ctx, evt.JID, nil); chatJID != "" {
+				_ = m.db.SetLabelAssociation(ctx, evt.LabelID, chatJID, "", evt.Action.GetLabeled())
+			}
+		}
+
+	case *events.LabelAssociationMessage:
+		if m.db != nil && evt.Action != nil && evt.LabelID != "" {
+			if chatJID := m.normalizeJID(ctx, evt.JID, nil); chatJID != "" {
+				_ = m.db.SetLabelAssociation(ctx, evt.LabelID, chatJID, evt.MessageID, evt.Action.GetLabeled())
 			}
 		}
 
@@ -1195,6 +1266,7 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	m.mu.RUnlock()
 
 	var protoEvts []*events.Message
+	var reactionEvts []*events.Message
 	var pollVoteEvts []*events.Message
 	for _, conv := range evt.Data.GetConversations() {
 		rawID := strings.TrimSpace(conv.GetID())
@@ -1231,6 +1303,10 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 						protoEvts = append(protoEvts, parsed)
 						continue
 					}
+					if extractReactionMessage(parsed.Message) != nil {
+						reactionEvts = append(reactionEvts, parsed)
+						continue
+					}
 					if extractPollUpdateMessage(parsed.Message) != nil {
 						pollVoteEvts = append(pollVoteEvts, parsed)
 						continue
@@ -1251,6 +1327,9 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	_ = m.db.UpsertBatch(ctx, batch)
 	for _, pe := range protoEvts {
 		m.applyProtocolEvent(ctx, pe, localLIDs)
+	}
+	for _, re := range reactionEvts {
+		m.applyReactionEvent(ctx, re, localLIDs)
 	}
 	for _, ve := range pollVoteEvts {
 		m.applyPollVoteEvent(ctx, ve, localLIDs)
@@ -1422,6 +1501,85 @@ func extractProtocolMessage(msg *waE2E.Message) *waE2E.ProtocolMessage {
 		return pm
 	}
 	return nil
+}
+
+func extractReactionMessage(msg *waE2E.Message) *waE2E.ReactionMessage {
+	if msg == nil {
+		return nil
+	}
+	if rm := msg.GetReactionMessage(); rm != nil {
+		return rm
+	}
+	if u := unwrapMessage(msg); u != nil {
+		return u.GetReactionMessage()
+	}
+	return nil
+}
+
+// applyReactionEvent persists incoming/synced emoji reactions (and removals when emoji == "").
+func (m *Manager) applyReactionEvent(ctx context.Context, evt *events.Message, localLIDs map[string]string) bool {
+	if evt == nil || evt.Message == nil {
+		return false
+	}
+	rm := extractReactionMessage(evt.Message)
+	var targetID string
+	if rm != nil {
+		targetID = strings.TrimSpace(rm.GetKey().GetID())
+	} else if enc := evt.Message.GetEncReactionMessage(); enc != nil {
+		targetID = strings.TrimSpace(enc.GetTargetMessageKey().GetID())
+		m.mu.RLock()
+		cli := m.client
+		m.mu.RUnlock()
+		if cli != nil {
+			if dec, err := cli.DecryptReaction(ctx, evt); err == nil && dec != nil {
+				rm = dec
+				if id := strings.TrimSpace(dec.GetKey().GetID()); id != "" {
+					targetID = id
+				}
+			}
+		}
+		if rm == nil {
+			return true
+		}
+	} else {
+		return false
+	}
+	chatJID := m.normalizeJID(ctx, evt.Info.Chat, localLIDs)
+	if targetID == "" || chatJID == "" || m.db == nil {
+		return true
+	}
+	senderJID := m.normalizeJID(ctx, evt.Info.Sender, localLIDs)
+	if senderJID == "" && evt.Info.IsFromMe {
+		m.mu.RLock()
+		if m.client != nil && m.client.Store != nil && m.client.Store.ID != nil {
+			senderJID = m.client.Store.ID.ToNonAD().String()
+		}
+		m.mu.RUnlock()
+	}
+	senderName := evt.Info.PushName
+	if evt.Info.IsFromMe {
+		senderName = "Me"
+	}
+	ts := rm.GetSenderTimestampMS() / 1000
+	if ts <= 0 {
+		ts = evt.Info.Timestamp.Unix()
+	}
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	emoji := strings.TrimSpace(rm.GetText())
+	_ = m.db.UpsertReaction(ctx, db.Reaction{
+		ChatJID: chatJID, TargetMsgID: targetID, SenderJID: senderJID,
+		SenderName: senderName, Emoji: emoji, Timestamp: ts,
+	})
+	if localLIDs == nil {
+		m.EmitEvent(LiveEvent{
+			Type: "reaction", ChatJID: chatJID, SenderJID: senderJID, SenderName: senderName,
+			FromMe: evt.Info.IsFromMe, MessageID: targetID, MsgType: "reaction",
+			Body: emoji, Timestamp: ts,
+		})
+	}
+	return true
 }
 
 // applyProtocolEvent handles live/synced message edits and revokes in place against

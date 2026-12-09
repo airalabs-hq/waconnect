@@ -192,6 +192,42 @@ func (m *mockWA) PostStatus(_ context.Context, text, filePath, _, _ string) (str
 	return "mock_status_1", nil
 }
 
+func (m *mockWA) DownloadStatusMedia(_ context.Context, st db.StatusUpdate, destDir string) (string, []byte, error) {
+	_ = os.MkdirAll(destDir, 0o700)
+	png := []byte("\x89PNG\r\n\x1a\nmockstatuspng")
+	p := filepath.Join(destDir, "status_"+st.ID+".png")
+	_ = os.WriteFile(p, png, 0o600)
+	return p, png, nil
+}
+
+func (m *mockWA) DeleteStatus(_ context.Context, statusID string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "delete_status:"+statusID)
+	return "mock_rev_" + statusID, nil
+}
+
+func (m *mockWA) GetStatusPrivacy(_ context.Context) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "status_privacy")
+	return "WhatsApp Status privacy: contacts [active]", nil
+}
+
+func (m *mockWA) SendEvent(_ context.Context, chatJID, name, _, startSpec, _, _ string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "event:"+chatJID+":"+name+":"+startSpec)
+	return "mock_event_1", nil
+}
+
+func (m *mockWA) RespondEvent(_ context.Context, chatJID, eventMsgID, response string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "event_rsvp:"+chatJID+":"+eventMsgID+":"+response)
+	return "mock_rsvp_1", nil
+}
+
 func (m *mockWA) FetchOlderHistory(_ context.Context, chatJID string, count int) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -495,8 +531,8 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	if len(lines) != 2 || !strings.Contains(lines[1], "wa_brief") || !strings.Contains(lines[1], "wa_chat") {
 		t.Fatalf("unexpected stdio output: %s", stdoutBuf.String())
 	}
-	if len(lines[1]) >= 6500 {
-		t.Fatalf("expected compact 8-tool tools/list < 6500B, got %dB:\n%s", len(lines[1]), lines[1])
+	if len(lines[1]) >= 7200 {
+		t.Fatalf("expected compact 8-tool tools/list < 7200B, got %dB:\n%s", len(lines[1]), lines[1])
 	}
 }
 
@@ -1166,6 +1202,132 @@ func TestV9BrowseFiltersMentionsButtonsBatchAndRateLimitQuota(t *testing.T) {
 	batchTxt := extractText(batchRes)
 	if err != nil || batchRes.IsError || !strings.Contains(batchTxt, "1 ok, 1 errors") || !strings.Contains(batchTxt, "privacy firewall") {
 		t.Fatalf("batch wa_manage failed: err=%v body=%s", err, batchTxt)
+	}
+}
+
+func TestV10ReactionsEventsLabelsStatusDownloadAndExportFilters(t *testing.T) {
+	t.Setenv("WACONNECT_SEND_DELAY_MS", "0")
+	t.Setenv("WACONNECT_MAX_SENDS_PER_HOUR", "30")
+	ts, d, mwa, tokens := setupTestServer(t, true)
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	// Seed reactions, labels, a Business Template image message, a community, and two Statuses (one from blocked chat).
+	_ = d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{
+			{JID: "120363777@g.us", Name: "Design Community", IsGroup: true, LastMessageAt: now - 5},
+		},
+		Messages: []db.Message{
+			{
+				ChatJID: "919876543210@s.whatsapp.net", ID: "m_tpl_img",
+				SenderJID: "919876543210@s.whatsapp.net", SenderName: "Rahul Sharma",
+				Timestamp: now - 3, MsgType: "template", Body: "Promo banner",
+				MediaMime: "image/jpeg", Starred: true,
+			},
+		},
+	})
+	_ = d.UpsertReaction(ctx, db.Reaction{ChatJID: "919876543210@s.whatsapp.net", TargetMsgID: "m1", SenderJID: "u1@s.whatsapp.net", Emoji: "👍", Timestamp: now})
+	_ = d.UpsertReaction(ctx, db.Reaction{ChatJID: "919876543210@s.whatsapp.net", TargetMsgID: "m1", SenderJID: "u2@s.whatsapp.net", Emoji: "👍", Timestamp: now})
+	_ = d.UpsertReaction(ctx, db.Reaction{ChatJID: "919876543210@s.whatsapp.net", TargetMsgID: "m1", SenderJID: "u3@s.whatsapp.net", Emoji: "❤️", Timestamp: now})
+
+	_ = d.UpsertLabel(ctx, db.Label{ID: "lbl_vip", Name: "VIP", Color: 4})
+	_ = d.SetLabelAssociation(ctx, "lbl_vip", "919876543210@s.whatsapp.net", "", true)
+
+	_ = d.UpsertStatus(ctx, db.StatusUpdate{
+		ID: "st_img_ok", SenderJID: "919876543210@s.whatsapp.net", SenderName: "Rahul Sharma",
+		Timestamp: now - 10, MsgType: "image", MediaMime: "image/png", MediaCaption: "Launch day!",
+	})
+	_ = d.UpsertStatus(ctx, db.StatusUpdate{
+		ID: "st_img_blk", SenderJID: "911111111111@s.whatsapp.net", SenderName: "Blocked User",
+		Timestamp: now - 8, MsgType: "image", MediaMime: "image/png",
+	})
+
+	// 1. wa_chat renders inline reaction tallies {👍×2, ❤️} and filters by label + exports starred by label.
+	readRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_chat", map[string]any{"chat": "Rahul Sharma", "limit": 10})
+	if err != nil || readRes.IsError || !strings.Contains(extractText(readRes), "{👍×2, ❤️}") {
+		t.Fatalf("expected inline reaction tallies in wa_chat, got err=%v body=%s", err, extractText(readRes))
+	}
+	lblRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_chat", map[string]any{"label": "VIP"})
+	if err != nil || lblRes.IsError || !strings.Contains(extractText(lblRes), "Rahul Sharma") || strings.Contains(extractText(lblRes), "Rahul Verma") {
+		t.Fatalf("wa_chat(label=VIP) failed: err=%v body=%s", err, extractText(lblRes))
+	}
+	expRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_chat", map[string]any{
+		"label": "VIP", "starred_only": true, "msg_type": "template", "export_format": "csv",
+	})
+	if err != nil || expRes.IsError || !strings.Contains(extractText(expRes), "Exported 1 messages") {
+		t.Fatalf("wa_chat filtered export failed: err=%v body=%s", err, extractText(expRes))
+	}
+
+	// 2. wa_media downloads Status media with inline ImageContent, blocks firewalled Status senders,
+	//    and returns inline ImageContent for Business Template header images.
+	stDl, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_media", map[string]any{
+		"chat": "status", "message_id": "st_img_ok",
+	})
+	if err != nil || stDl.IsError || len(stDl.Content) < 2 || !strings.Contains(extractText(stDl), "Downloaded status image") {
+		t.Fatalf("wa_media status download failed: err=%v res=%+v", err, stDl)
+	}
+	stBlk, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_media", map[string]any{
+		"chat": "status@broadcast", "message_id": "st_img_blk",
+	})
+	if err != nil || stBlk == nil || !stBlk.IsError || strings.Contains(extractText(stBlk), "Downloaded") {
+		t.Fatalf("expected blocked status sender to be denied/hidden, got err=%v body=%s", err, extractText(stBlk))
+	}
+	tplDl, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_media", map[string]any{
+		"chat": "Rahul Sharma", "message_id": "m_tpl_img",
+	})
+	if err != nil || tplDl.IsError || len(tplDl.Content) < 2 {
+		t.Fatalf("expected inline ImageContent on template header image, got err=%v content_len=%d body=%s", err, len(tplDl.Content), extractText(tplDl))
+	}
+
+	// 3. wa_send native Event + Event RSVP + delete status via chat="status"
+	evRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "event_name": "Sprint Review", "event_start": "2h", "event_end": "3h", "body": "Demo v0.10", "event_link": "https://meet.example.com/demo",
+	})
+	if err != nil || evRes.IsError || !strings.Contains(extractText(evRes), `Sent event "Sprint Review"`) {
+		t.Fatalf("wa_send event failed: err=%v body=%s", err, extractText(evRes))
+	}
+	rsvpRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "reply_to_id": "mock_event_1", "event_rsvp": "going",
+	})
+	if err != nil || rsvpRes.IsError || !strings.Contains(extractText(rsvpRes), "RSVP'd going") {
+		t.Fatalf("wa_send event_rsvp failed: err=%v body=%s", err, extractText(rsvpRes))
+	}
+	stDelSend, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
+		"chat": "status", "delete_message_id": "st_img_ok",
+	})
+	if err != nil || stDelSend.IsError || !strings.Contains(extractText(stDelSend), "Deleted WhatsApp Status st_img_ok") {
+		t.Fatalf("wa_send status delete failed: err=%v body=%s", err, extractText(stDelSend))
+	}
+
+	// 4. wa_manage: all 14 new v0.10.0 actions
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"delete_for_me", map[string]any{"action": "delete_for_me", "chat": "Rahul Sharma", "message_id": "m1", "delete_media": true}, "ok:delete_for_me"},
+		{"default_disappearing", map[string]any{"action": "default_disappearing", "duration": "7d"}, "ok:default_disappearing"},
+		{"status_delete", map[string]any{"action": "status_delete", "message_id": "st_own_1"}, "Deleted WhatsApp Status st_own_1"},
+		{"status_privacy", map[string]any{"action": "status_privacy"}, "WhatsApp Status privacy"},
+		{"contact_qr_link", map[string]any{"action": "contact_qr_link", "reset_invite": false}, "ok:contact_qr_link"},
+		{"resolve_link", map[string]any{"action": "resolve_link", "invite_link": "https://wa.me/qr/ABCDEF"}, "ok:resolve_link"},
+		{"label_list", map[string]any{"action": "label_list"}, "ok:label_list"},
+		{"label_edit", map[string]any{"action": "label_edit", "label": "lbl_vip", "name": "VIP", "text": "4"}, "ok:label_edit"},
+		{"label_chat", map[string]any{"action": "label_chat", "chat": "Rahul Sharma", "label": "VIP", "enabled": true}, "ok:label_chat"},
+		{"label_chat_batch", map[string]any{"action": "label_chat", "chats": []string{"Rahul Sharma", "Rahul Verma"}, "label": "VIP"}, "2 ok, 0 errors"},
+		{"label_message", map[string]any{"action": "label_message", "chat": "Rahul Sharma", "message_id": "m1", "label": "VIP"}, "ok:label_message"},
+		{"channel_info", map[string]any{"action": "channel_info", "chat": "120363999@newsletter"}, "ok:channel_info"},
+		{"channel_mark_viewed", map[string]any{"action": "channel_mark_viewed", "chat": "120363999@newsletter", "server_id": 55}, "ok:channel_mark_viewed"},
+		{"group_member_add_mode", map[string]any{"action": "group_member_add_mode", "chat": "Design Community", "enabled": true}, "ok:group_member_add_mode"},
+		{"community_participants", map[string]any{"action": "community_participants", "chat": "Design Community"}, "ok:community_participants"},
+	} {
+		r, e := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", tc.args)
+		if e != nil || r.IsError || !strings.Contains(extractText(r), tc.want) {
+			t.Fatalf("wa_manage(%s) failed: err=%v isErr=%v body=%s", tc.name, e, r != nil && r.IsError, extractText(r))
+		}
+	}
+	if len(mwa.actions) < 16 {
+		t.Fatalf("expected >=16 mock actions recorded, got %d: %+v", len(mwa.actions), mwa.actions)
 	}
 }
 

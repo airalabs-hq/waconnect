@@ -83,7 +83,7 @@ Usage:
   waconnect status [flags]    Check WhatsApp & sync status via whatsapp://status (--wait 120s)
   waconnect export [flags]    Export a chat or full archive to md, json, jsonl, csv, or txt
   waconnect firewall <cmd>    Manage privacy firewall (list, block <chat>, unblock <chat>)
-  waconnect schedule <cmd>    Manage scheduled messages (list, cancel <id>)
+  waconnect schedule <cmd>    Manage scheduled messages (list, add, cancel <id>)
   waconnect autoreply <cmd>   Manage local auto-reply rules (list, add, enable, disable, delete)
   waconnect events [flags]    Stream live WhatsApp events over local SSE (/events)
   waconnect profiles [flags]  List configured WhatsApp account profiles (--profile <name>)
@@ -530,6 +530,8 @@ func cmdExport(args []string) error {
 	format := fs.String("format", "md", "Export format: md, json, jsonl, csv, or txt")
 	after := fs.String("after", "", "Start time filter (e.g. 24h, 7d, 30d, today, 2026-11-01)")
 	before := fs.String("before", "", "End time filter")
+	msgType := fs.String("type", "", "Optional message type filter (e.g. text, image, document, voice_note, template, event)")
+	starred := fs.Bool("starred", false, "Export only starred messages")
 	outPath := fs.String("out", "", "Optional explicit output file path")
 	_ = fs.Parse(args)
 
@@ -569,13 +571,15 @@ func cmdExport(args []string) error {
 	}
 
 	res, err := database.Export(context.Background(), db.ExportOptions{
-		ChatJIDs:   jids,
-		Format:     *format,
-		AfterTS:    afterTS,
-		BeforeTS:   beforeTS,
-		OutputPath: *outPath,
-		OutputDir:  filepath.Join(cfg.DataDir, "exports"),
-		Label:      label,
+		ChatJIDs:    jids,
+		Format:      *format,
+		AfterTS:     afterTS,
+		BeforeTS:    beforeTS,
+		MsgType:     *msgType,
+		StarredOnly: *starred,
+		OutputPath:  *outPath,
+		OutputDir:   filepath.Join(cfg.DataDir, "exports"),
+		Label:       label,
 	})
 	if err != nil {
 		return err

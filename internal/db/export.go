@@ -13,13 +13,15 @@ import (
 )
 
 type ExportOptions struct {
-	ChatJIDs   []string // empty => export all non-blocked chats
-	Format     string   // md, json, jsonl, csv, txt
-	AfterTS    int64
-	BeforeTS   int64
-	OutputPath string // explicit path (CLI) or generated inside OutputDir (MCP)
-	OutputDir  string // safe base directory when OutputPath is empty
-	Label      string // optional filename prefix when auto-generating path
+	ChatJIDs    []string // empty => export all non-blocked chats
+	Format      string   // md, json, jsonl, csv, txt
+	MsgType     string   // optional msg_type filter
+	StarredOnly bool     // export starred messages only
+	AfterTS     int64
+	BeforeTS    int64
+	OutputPath  string // explicit path (CLI) or generated inside OutputDir (MCP)
+	OutputDir   string // safe base directory when OutputPath is empty
+	Label       string // optional filename prefix when auto-generating path
 }
 
 type ExportResult struct {
@@ -67,8 +69,19 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 		conds = append(conds, "timestamp < ?")
 		args = append(args, opt.BeforeTS)
 	}
+	if opt.StarredOnly {
+		conds = append(conds, "starred = 1")
+	}
+	if mt := strings.ToLower(strings.TrimSpace(opt.MsgType)); mt != "" {
+		if mt == "link" {
+			conds = append(conds, "(body LIKE '%http://%' OR body LIKE '%https://%')")
+		} else {
+			conds = append(conds, "msg_type = ?")
+			args = append(args, mt)
+		}
+	}
 
-	query := `SELECT chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id FROM messages`
+	query := `SELECT chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id, starred, receipt_status FROM messages`
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -121,7 +134,7 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 	var csvW *csv.Writer
 	if format == "csv" {
 		csvW = csv.NewWriter(bw)
-		_ = csvW.Write([]string{"timestamp", "time", "chat_jid", "chat_name", "message_id", "sender", "from_me", "type", "text", "caption", "filename", "reply_to_id"})
+		_ = csvW.Write([]string{"timestamp", "time", "chat_jid", "chat_name", "message_id", "sender", "from_me", "type", "text", "caption", "filename", "reply_to_id", "starred", "receipt_status"})
 	} else if format == "json" {
 		_, _ = bw.WriteString("[\n")
 	} else if format == "md" {
@@ -139,15 +152,16 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 
 	for rows.Next() {
 		var m Message
-		var fromMe int
+		var fromMe, starred int
 		if err := rows.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
-			&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID); err != nil {
+			&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID, &starred, &m.ReceiptStatus); err != nil {
 			return ExportResult{}, err
 		}
 		if d.IsBlocked(m.ChatJID) {
 			continue
 		}
 		m.FromMe = fromMe != 0
+		m.Starred = starred != 0
 		d.resolveMessageDisplay(&m)
 		redactMessage(&m)
 		sender := m.SenderName
@@ -164,6 +178,7 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 			_ = csvW.Write([]string{
 				fmt.Sprintf("%d", m.Timestamp), tsStr, m.ChatJID, m.ChatName, m.ID,
 				sender, fmt.Sprintf("%v", m.FromMe), m.MsgType, m.Body, m.MediaCaption, m.MediaFilename, m.ReplyToID,
+				fmt.Sprintf("%v", m.Starred), m.ReceiptStatus,
 			})
 		case "jsonl":
 			b, _ := json.Marshal(m)
@@ -251,7 +266,14 @@ func exportBodyText(m Message) string {
 	if len(parts) == 0 {
 		return "[empty]"
 	}
-	return strings.Join(parts, " ")
+	res := strings.Join(parts, " ")
+	if m.Starred {
+		res += " ★"
+	}
+	if m.FromMe && m.ReceiptStatus != "" && m.ReceiptStatus != "sent" {
+		res += " [" + m.ReceiptStatus + "]"
+	}
+	return res
 }
 
 func sanitizeFilename(s string) string {

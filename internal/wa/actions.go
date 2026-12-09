@@ -774,7 +774,7 @@ func (m *Manager) EditMessage(ctx context.Context, chatJID, msgID, newBody strin
 	return resp.ID, nil
 }
 
-// RevokeMessage deletes a previously sent message for everyone.
+// RevokeMessage deletes a previously sent message for everyone (or, as group admin, deletes any member's message).
 func (m *Manager) RevokeMessage(ctx context.Context, chatJID, msgID string) (string, error) {
 	cli, err := m.connectedClient()
 	if err != nil {
@@ -788,11 +788,26 @@ func (m *Manager) RevokeMessage(ctx context.Context, chatJID, msgID string) (str
 	if msgID == "" {
 		return "", fmt.Errorf("delete_message_id is required")
 	}
-	resp, err := cli.RevokeMessage(ctx, target, msgID)
+	canonical := target.ToNonAD().String()
+	var resp whatsmeow.SendResponse
+	if target.Server == types.GroupServer && m.db != nil {
+		if orig, _ := m.db.GetMessage(ctx, canonical, msgID); orig != nil && !orig.FromMe && strings.TrimSpace(orig.SenderJID) != "" {
+			if sender, sErr := parseTargetJID(m.db.ResolveLID(orig.SenderJID)); sErr == nil && !sender.IsEmpty() {
+				revokeMsg := cli.BuildRevoke(target, sender, msgID)
+				resp, err = cli.SendMessage(ctx, target, revokeMsg)
+				if err != nil {
+					return "", fmt.Errorf("group admin delete/revoke failed: %w", err)
+				}
+				_ = m.db.MarkMessageDeleted(ctx, canonical, msgID)
+				return resp.ID, nil
+			}
+		}
+	}
+	resp, err = cli.RevokeMessage(ctx, target, msgID)
 	if err != nil {
 		return "", fmt.Errorf("whatsapp delete/revoke failed: %w", err)
 	}
-	_ = m.db.MarkMessageDeleted(ctx, target.ToNonAD().String(), msgID)
+	_ = m.db.MarkMessageDeleted(ctx, canonical, msgID)
 	return resp.ID, nil
 }
 
@@ -936,6 +951,97 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			cli.Store.PushName = pushName
 		}
 		return fmt.Sprintf("Updated your WhatsApp display name to %q", pushName), nil
+
+	case "default_disappearing":
+		timer, dErr := parseDisappearingTimer(firstNonEmpty(req.Duration, req.Text))
+		if dErr != nil {
+			return "", dErr
+		}
+		if err := cli.SetDefaultDisappearingTimer(ctx, timer); err != nil {
+			return "", fmt.Errorf("default_disappearing failed: %w", err)
+		}
+		return fmt.Sprintf("Set default disappearing timer for new chats to %s", firstNonEmpty(req.Duration, req.Text, "off")), nil
+
+	case "contact_qr_link":
+		link, err := cli.GetContactQRLink(ctx, req.ResetInvite)
+		if err != nil {
+			return "", fmt.Errorf("contact_qr_link failed: %w", err)
+		}
+		return fmt.Sprintf("Your WhatsApp contact QR link: %s", link), nil
+
+	case "resolve_link":
+		raw := firstNonEmpty(req.Text, req.Name)
+		code := extractInviteCode(raw)
+		if code == "" {
+			return "", fmt.Errorf("text (wa.me/qr/<code> or wa.me/message/<code> URL or code) is required for resolve_link")
+		}
+		low := strings.ToLower(raw)
+		if strings.Contains(low, "/message/") {
+			biz, bErr := cli.ResolveBusinessMessageLink(ctx, code)
+			if bErr != nil {
+				return "", fmt.Errorf("resolve business link failed: %w", bErr)
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "Business link target: %s", m.normalizeJID(ctx, biz.JID, nil))
+			if biz.VerifiedName != "" {
+				fmt.Fprintf(&b, "\n- Verified business: %s (%s)", biz.VerifiedName, biz.VerifiedLevel)
+			}
+			if biz.PushName != "" {
+				fmt.Fprintf(&b, "\n- Name: %s", biz.PushName)
+			}
+			if biz.Message != "" {
+				fmt.Fprintf(&b, "\n- Prefilled text: %s", db.RedactOTP(biz.Message))
+			}
+			return b.String(), nil
+		}
+		if qr, qErr := cli.ResolveContactQRLink(ctx, code); qErr == nil && qr != nil {
+			return fmt.Sprintf("Contact QR link target: %s (name: %s, type: %s)", m.normalizeJID(ctx, qr.JID, nil), firstNonEmpty(qr.PushName, "-"), firstNonEmpty(qr.Type, "contact")), nil
+		}
+		biz, bErr := cli.ResolveBusinessMessageLink(ctx, code)
+		if bErr != nil {
+			return "", fmt.Errorf("resolve_link failed for %q: %w", raw, bErr)
+		}
+		return fmt.Sprintf("Business link target: %s (business: %s, text: %s)", m.normalizeJID(ctx, biz.JID, nil), firstNonEmpty(biz.VerifiedName, biz.PushName, "-"), db.RedactOTP(biz.Message)), nil
+
+	case "label_list":
+		if m.db == nil {
+			return "No labels store available.", nil
+		}
+		labels, err := m.db.ListLabels(ctx)
+		if err != nil {
+			return "", fmt.Errorf("label_list failed: %w", err)
+		}
+		if len(labels) == 0 {
+			return "No WhatsApp labels synced (0 labels).", nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "WhatsApp labels (%d):", len(labels))
+		for _, l := range labels {
+			fmt.Fprintf(&b, "\n- [%s] %s (color:%d, chats:%d)", l.ID, firstNonEmpty(l.Name, "(unnamed)"), l.Color, l.ChatCount)
+		}
+		return b.String(), nil
+
+	case "label_edit":
+		id := strings.TrimSpace(req.Label)
+		name := firstNonEmpty(req.Name, req.Text)
+		if id == "" {
+			id = fmt.Sprintf("%d", time.Now().Unix()%100000)
+		}
+		deleted := req.Enabled != nil && !*req.Enabled
+		if !deleted && name == "" {
+			return "", fmt.Errorf("name is required for label_edit (or pass enabled=false with label=<id> to delete)")
+		}
+		color := parseLabelColor(req.Text)
+		if err := cli.SendAppState(ctx, appstate.BuildLabelEdit(id, name, color, deleted)); err != nil {
+			return "", fmt.Errorf("label_edit failed: %w", err)
+		}
+		if m.db != nil {
+			_ = m.db.UpsertLabel(ctx, db.Label{ID: id, Name: name, Color: color, Deleted: deleted})
+		}
+		if deleted {
+			return fmt.Sprintf("Deleted label %s", id), nil
+		}
+		return fmt.Sprintf("Saved label %q (id:%s, color:%d)", name, id, color), nil
 
 	case "privacy_get":
 		ps, err := cli.TryFetchPrivacySettings(ctx, true)
@@ -1273,19 +1379,79 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		}
 		return fmt.Sprintf("Presence for %s: offline (last seen hidden by privacy settings)", canonical), nil
 
+	case "delete_for_me":
+		msgID := strings.TrimSpace(req.MessageID)
+		if msgID == "" {
+			return "", fmt.Errorf("message_id is required for delete_for_me")
+		}
+		var msgTS int64
+		sender := target
+		fromMe := req.FromMe
+		if m.db != nil {
+			if orig, _ := m.db.GetMessage(ctx, canonical, msgID); orig != nil {
+				msgTS = orig.Timestamp
+				fromMe = orig.FromMe
+				if orig.SenderJID != "" {
+					if sj, sErr := parseTargetJID(m.db.ResolveLID(orig.SenderJID)); sErr == nil {
+						sender = sj
+					}
+				}
+			}
+		}
+		if err := cli.SendAppState(ctx, buildDeleteForMePatch(target, sender, msgID, fromMe, msgTS, req.DeleteMedia)); err != nil {
+			return "", fmt.Errorf("delete_for_me failed: %w", err)
+		}
+		if m.db != nil {
+			_ = m.db.DeleteMessageLocal(ctx, canonical, msgID)
+		}
+		return fmt.Sprintf("Deleted message %s for you in %s", msgID, canonical), nil
+
+	case "label_chat", "label_message":
+		lblRaw := firstNonEmpty(req.Label, req.Name)
+		if lblRaw == "" {
+			return "", fmt.Errorf("label (id or name) is required for %s", action)
+		}
+		labelID := lblRaw
+		if m.db != nil {
+			if id, _, rErr := m.db.ResolveLabelID(ctx, lblRaw); rErr == nil && id != "" {
+				labelID = id
+			}
+		}
+		labeled := true
+		if req.Enabled != nil {
+			labeled = *req.Enabled
+		}
+		if action == "label_chat" {
+			if err := cli.SendAppState(ctx, appstate.BuildLabelChat(target, labelID, labeled)); err != nil {
+				return "", fmt.Errorf("label_chat failed: %w", err)
+			}
+			if m.db != nil {
+				_ = m.db.SetLabelAssociation(ctx, labelID, canonical, "", labeled)
+			}
+			if labeled {
+				return fmt.Sprintf("Applied label %s to %s", labelID, canonical), nil
+			}
+			return fmt.Sprintf("Removed label %s from %s", labelID, canonical), nil
+		}
+		msgID := strings.TrimSpace(req.MessageID)
+		if msgID == "" {
+			return "", fmt.Errorf("message_id is required for label_message")
+		}
+		if err := cli.SendAppState(ctx, appstate.BuildLabelMessage(target, labelID, msgID, labeled)); err != nil {
+			return "", fmt.Errorf("label_message failed: %w", err)
+		}
+		if m.db != nil {
+			_ = m.db.SetLabelAssociation(ctx, labelID, canonical, msgID, labeled)
+		}
+		if labeled {
+			return fmt.Sprintf("Applied label %s to message %s in %s", labelID, msgID, canonical), nil
+		}
+		return fmt.Sprintf("Removed label %s from message %s in %s", labelID, msgID, canonical), nil
+
 	case "disappearing":
-		var timer time.Duration
-		switch strings.ToLower(strings.TrimSpace(req.Duration)) {
-		case "", "off", "0":
-			timer = 0
-		case "24h", "1d":
-			timer = 24 * time.Hour
-		case "7d", "1w":
-			timer = 7 * 24 * time.Hour
-		case "90d":
-			timer = 90 * 24 * time.Hour
-		default:
-			return "", fmt.Errorf("disappearing duration must be 'off', '24h', '7d', or '90d'")
+		timer, dErr := parseDisappearingTimer(req.Duration)
+		if dErr != nil {
+			return "", dErr
 		}
 		if err := cli.SetDisappearingTimer(ctx, target, timer, time.Now()); err != nil {
 			return "", fmt.Errorf("set disappearing timer failed: %w", err)
@@ -1568,6 +1734,18 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 		}
 		return fmt.Sprintf("Set join_approval=%v for %s", *req.Enabled, target.ToNonAD().String()), nil
 
+	case "group_member_add_mode":
+		mode := types.GroupMemberAddModeAdmin
+		if req.Enabled != nil && !*req.Enabled {
+			mode = types.GroupMemberAddModeAllMember
+		} else if strings.EqualFold(strings.TrimSpace(req.Name), "all") || strings.EqualFold(strings.TrimSpace(req.Name), "all_member_add") {
+			mode = types.GroupMemberAddModeAllMember
+		}
+		if err := cli.SetGroupMemberAddMode(ctx, target, mode); err != nil {
+			return "", fmt.Errorf("group_member_add_mode failed: %w", err)
+		}
+		return fmt.Sprintf("Set member_add_mode=%s for %s", mode, target.ToNonAD().String()), nil
+
 	case "group_requests":
 		reqs, err := cli.GetGroupRequestParticipants(ctx, target)
 		if err != nil {
@@ -1618,6 +1796,25 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 				tag = " [announcements]"
 			}
 			fmt.Fprintf(&b, "\n- %s (%s)%s", firstNonEmpty(sg.Name, sg.JID.ToNonAD().String()), sg.JID.ToNonAD().String(), tag)
+		}
+		return b.String(), nil
+
+	case "community_participants":
+		members, err := cli.GetLinkedGroupsParticipants(ctx, target)
+		if err != nil {
+			return "", fmt.Errorf("community_participants failed: %w", err)
+		}
+		if len(members) == 0 {
+			return fmt.Sprintf("No participants found in community %s", target.ToNonAD().String()), nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Community participants in %s (%d):", target.ToNonAD().String(), len(members))
+		for i, j := range members {
+			if i >= 100 {
+				fmt.Fprintf(&b, "\n- ... (+%d more)", len(members)-100)
+				break
+			}
+			fmt.Fprintf(&b, "\n- %s", m.normalizeJID(ctx, j, nil))
 		}
 		return b.String(), nil
 
@@ -1826,6 +2023,33 @@ func (m *Manager) ManageChannel(ctx context.Context, req ManageChannelReq) (stri
 	}
 
 	switch action {
+	case "channel_info":
+		meta, err := cli.GetNewsletterInfo(ctx, chanJID)
+		if err != nil {
+			return "", fmt.Errorf("channel_info failed: %w", err)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Channel: %s (%s) | %d subscribers", firstNonEmpty(meta.ThreadMeta.Name.Text, meta.ID.String()), meta.ID.String(), meta.ThreadMeta.SubscriberCount)
+		if meta.ViewerMeta != nil {
+			fmt.Fprintf(&b, " | role=%s mute=%s", firstNonEmpty(string(meta.ViewerMeta.Role), "subscriber"), meta.ViewerMeta.Mute)
+		}
+		if desc := strings.TrimSpace(meta.ThreadMeta.Description.Text); desc != "" {
+			fmt.Fprintf(&b, "\nDescription: %s", desc)
+		}
+		if inv := strings.TrimSpace(meta.ThreadMeta.InviteCode); inv != "" {
+			fmt.Fprintf(&b, "\nInvite: https://whatsapp.com/channel/%s", inv)
+		}
+		return b.String(), nil
+
+	case "channel_mark_viewed":
+		if req.ServerID <= 0 {
+			return "", fmt.Errorf("server_id is required for channel_mark_viewed")
+		}
+		if err := cli.NewsletterMarkViewed(ctx, chanJID, []types.MessageServerID{types.MessageServerID(req.ServerID)}); err != nil {
+			return "", fmt.Errorf("channel_mark_viewed failed: %w", err)
+		}
+		return fmt.Sprintf("Marked post #%d viewed in channel %s", req.ServerID, chanJID.String()), nil
+
 	case "channel_follow":
 		if err := cli.FollowNewsletter(ctx, chanJID); err != nil {
 			return "", fmt.Errorf("channel_follow failed: %w", err)
