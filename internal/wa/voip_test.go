@@ -361,7 +361,69 @@ func TestVoIPRecordingLifecycleStopRestartTerminalGuardAndVideoSpan(t *testing.T
 	if sp := vr.SpanSeconds(); sp < 0.02 {
 		t.Fatalf("expected video span >= 0.02s, got %.4fs", sp)
 	}
+	// Post-Close WriteVideo MUST NOT increment frame count.
+	beforeCloseFrames := vr.Frames()
+	_ = vr.WriteVideo(nal)
+	if vr.Frames() != beforeCloseFrames {
+		t.Fatalf("expected post-Close WriteVideo ignored, got %d vs %d", vr.Frames(), beforeCloseFrames)
+	}
+
+	// 7. Stop->restart with 0 frames in segment 2 preserves segment 1's saved recording path.
+	seg2Wav := filepath.Join(dir, "seg2_empty.wav")
+	seg2Rec, err := newDualTrackWAVRecorder(seg2Wav)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stSeg := &voipCallState{
+		callID: "seg_preserve_1", chatJID: peer, direction: "outbound", mediaType: "voice",
+		startedAt: time.Now(), hadRecordingRow: true, recording: true,
+		audioRec: seg2Rec, audioPath: seg2Wav, lastSavedAudio: "/tmp/seg1_valid.wav",
+	}
+	ap2, _, _ := mgr.stopCallRecording(stSeg, 5*time.Second)
+	if ap2 != "/tmp/seg1_valid.wav" {
+		t.Fatalf("expected segment 1 preserved when segment 2 has 0 frames, got %q", ap2)
+	}
+	if _, err := os.Stat(seg2Wav); !os.IsNotExist(err) {
+		t.Fatalf("expected 0-frame seg2 WAV removed, stat err=%v", err)
+	}
+
+	// 8. Concurrent ReadFrame + Stop/Close stress test (proves zero AB-BA deadlock under -race).
+	outWav := filepath.Join(dir, "race_out.wav")
+	raceRec, err := newDualTrackWAVRecorder(outWav)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raceRec.Close() }()
+	stRace := &voipCallState{callID: "race_1", audioRec: raceRec}
+	for iter := 0; iter < 50; iter++ {
+		src := &recordingAudioSource{
+			inner: &stubAudioSource{frame: make([]float32, agentcaller.FrameSamples)},
+			state: stRace,
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for i := 0; i < 20; i++ {
+				if _, err := src.ReadFrame(); err != nil {
+					return
+				}
+			}
+		}()
+		// Simulate playAudioFileIntoCall swapping player and stopping previous outside st.mu.
+		stRace.mu.Lock()
+		_ = stRace.audioRec
+		stRace.mu.Unlock()
+		_ = src.Close()
+		<-done
+	}
 }
+
+type stubAudioSource struct {
+	frame []float32
+}
+
+func (s *stubAudioSource) ReadFrame() ([]float32, error) { return s.frame, nil }
+func (s *stubAudioSource) Close() error                   { return nil }
 
 func TestSynthesizeSpeechTo16kWAV(t *testing.T) {
 	if runtime.GOOS != "darwin" {

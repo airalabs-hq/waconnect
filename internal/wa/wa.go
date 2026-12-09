@@ -464,6 +464,7 @@ func (m *Manager) PairWithPhone(ctx context.Context, phone string) (string, erro
 }
 
 func (m *Manager) ResetSession(ctx context.Context, restartQR bool) error {
+	m.closeAllVoIPCalls()
 	m.mu.Lock()
 	if m.pairCancel != nil {
 		m.pairCancel()
