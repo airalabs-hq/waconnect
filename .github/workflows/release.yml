@@ -34,8 +34,10 @@ jobs:
             tar -czf "dist/waconnect_${os}_${arch}.tar.gz" -C dist waconnect
             rm dist/waconnect
           done
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/waconnect.exe ./cmd/waconnect
-          (cd dist && zip -q waconnect_windows_amd64.zip waconnect.exe && rm waconnect.exe)
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o dist/waconnect.exe ./cmd/waconnect
+            (cd dist && zip -q "waconnect_windows_${arch}.zip" waconnect.exe && rm waconnect.exe)
+          done
           (cd dist && sha256sum waconnect_* > checksums.txt)
 
       - name: Publish GitHub Release

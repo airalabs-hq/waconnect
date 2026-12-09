@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -617,19 +619,28 @@ func cmdExport(args []string) error {
 }
 
 func cmdFirewall(args []string) error {
+	action := ""
+	parseArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		parseArgs = args[1:]
+	}
 	fs := flag.NewFlagSet("firewall", flag.ExitOnError)
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
 	profile := fs.String("profile", "", "Account profile name")
-	_ = fs.Parse(args)
+	_ = fs.Parse(parseArgs)
 
 	rest := fs.Args()
-	action := "list"
 	var target string
-	if len(rest) >= 1 {
-		action = strings.ToLower(strings.TrimSpace(rest[0]))
+	if action == "" {
+		action = "list"
+		if len(rest) >= 1 {
+			action = strings.ToLower(strings.TrimSpace(rest[0]))
+			rest = rest[1:]
+		}
 	}
-	if len(rest) >= 2 {
-		target = strings.TrimSpace(strings.Join(rest[1:], " "))
+	if len(rest) >= 1 {
+		target = strings.TrimSpace(strings.Join(rest, " "))
 	}
 
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
@@ -683,14 +694,32 @@ func cmdFirewall(args []string) error {
 			}
 			tLow := strings.ToLower(target)
 			tDigits := stripDigits(target)
+			var exactMatches, fuzzyMatches []db.Chat
 			for _, b := range blockedList {
-				if strings.EqualFold(b.JID, target) || strings.EqualFold(b.Name, target) ||
-					strings.Contains(strings.ToLower(b.JID), tLow) ||
+				if strings.EqualFold(b.JID, target) || strings.EqualFold(b.Name, target) || (tDigits != "" && b.Phone == tDigits) {
+					exactMatches = append(exactMatches, b)
+					continue
+				}
+				if strings.Contains(strings.ToLower(b.JID), tLow) ||
 					strings.Contains(strings.ToLower(b.Name), tLow) ||
 					(tDigits != "" && (strings.Contains(b.Phone, tDigits) || strings.Contains(b.JID, tDigits))) {
-					resolvedJID = b.JID
-					break
+					fuzzyMatches = append(fuzzyMatches, b)
 				}
+			}
+			matches := exactMatches
+			if len(matches) == 0 {
+				matches = fuzzyMatches
+			}
+			if len(matches) > 1 {
+				var mb strings.Builder
+				fmt.Fprintf(&mb, "ambiguous blocked chat %q (%d matches) — specify exact JID:", target, len(matches))
+				for _, m := range matches {
+					fmt.Fprintf(&mb, "\n  - %s (%s)", m.Name, m.JID)
+				}
+				return errors.New(mb.String())
+			}
+			if len(matches) == 1 {
+				resolvedJID = matches[0].JID
 			}
 			if resolvedJID == "" {
 				return fmt.Errorf("no blocked chat matched %q (run `waconnect firewall list` to see blocked chats)", target)
@@ -800,7 +829,7 @@ func cmdSchedule(args []string) error {
 		if pErr != nil {
 			return pErr
 		}
-		id := fmt.Sprintf("sched_%x", time.Now().UnixNano()&0xffffffffffff)
+		id := newRandomHexID("sched_")
 		if err := database.CreateScheduledMessage(ctx, db.ScheduledMessage{
 			ID: id, ChatJID: exact.JID, ChatName: exact.Name,
 			Body: strings.TrimSpace(*body), FilePath: strings.TrimSpace(*filePath),
@@ -928,7 +957,7 @@ func cmdAutoReply(args []string) error {
 		if cdSec < 30 {
 			cdSec = 30
 		}
-		id := fmt.Sprintf("ar_%x", time.Now().UnixNano()&0xffffffffff)
+		id := newRandomHexID("ar_")
 		if err := database.CreateAutoReplyRule(ctx, db.AutoReplyRule{
 			ID: id, Name: strings.TrimSpace(*name), ChatJID: scopeJID, ChatName: scopeName,
 			MatchText: strings.TrimSpace(*match), ReplyBody: strings.TrimSpace(*reply),
@@ -1174,4 +1203,12 @@ func extractText(res *sdkmcp.CallToolResult) string {
 		}
 	}
 	return b.String()
+}
+
+func newRandomHexID(prefix string) string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return prefix + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%s%x", prefix, time.Now().UnixNano()&0xffffffffffff)
 }

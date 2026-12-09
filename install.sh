@@ -17,16 +17,24 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
 
+print_path_hint() {
+  case ":${PATH}:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *) echo "Note: add $INSTALL_DIR to your PATH (or invoke $INSTALL_DIR/$BIN_NAME directly)." ;;
+  esac
+}
+
 # 1. If executed inside a local checkout, build directly from source.
 if [ -f "./go.mod" ] && [ -f "./cmd/waconnect/main.go" ] && command -v go >/dev/null 2>&1; then
   echo "Building $BIN_NAME from local checkout (CGO_ENABLED=0)..."
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$INSTALL_DIR/$BIN_NAME" ./cmd/waconnect
   chmod +x "$INSTALL_DIR/$BIN_NAME"
   echo "Installed: $INSTALL_DIR/$BIN_NAME"
+  print_path_hint
   exit 0
 fi
 
-# 2. Try downloading the latest prebuilt GitHub Release binary first (with SHA-256 verification).
+# 2. Download the latest prebuilt GitHub Release binary with fail-closed SHA-256 verification.
 ASSET="${BIN_NAME}_${OS}_${ARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/latest/download"
 RELEASE_URL="${BASE_URL}/${ASSET}"
@@ -42,16 +50,25 @@ verify_sha256() {
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$file" | awk '{print $1}')"
   else
-    return 0
+    echo "Neither sha256sum nor shasum found — refusing unverified binary (set WACONNECT_SKIP_VERIFY=1 to override)." >&2
+    return 1
   fi
   [ "$actual" = "$expected" ]
 }
 
 if command -v curl >/dev/null 2>&1; then
   if curl -fsSL "$RELEASE_URL" -o "$TMPDIR/$ASSET" 2>/dev/null; then
-    if curl -fsSL "$CHECKSUMS_URL" -o "$TMPDIR/checksums.txt" 2>/dev/null; then
+    if [ "${WACONNECT_SKIP_VERIFY:-0}" != "1" ]; then
+      if ! curl -fsSL "$CHECKSUMS_URL" -o "$TMPDIR/checksums.txt" 2>/dev/null; then
+        echo "Failed to download checksums.txt — aborting install (set WACONNECT_SKIP_VERIFY=1 to override)." >&2
+        exit 1
+      fi
       EXPECTED_SHA="$(awk -v a="$ASSET" '$2 == a || $2 == ("*" a) {print $1; exit}' "$TMPDIR/checksums.txt")"
-      if [ -n "$EXPECTED_SHA" ] && ! verify_sha256 "$TMPDIR/$ASSET" "$EXPECTED_SHA"; then
+      if [ -z "$EXPECTED_SHA" ]; then
+        echo "No checksum entry found for $ASSET in checksums.txt — aborting install." >&2
+        exit 1
+      fi
+      if ! verify_sha256 "$TMPDIR/$ASSET" "$EXPECTED_SHA"; then
         echo "Checksum mismatch for $ASSET — aborting install." >&2
         exit 1
       fi
@@ -61,6 +78,7 @@ if command -v curl >/dev/null 2>&1; then
       chmod +x "$TMPDIR/$BIN_NAME"
       mv -f "$TMPDIR/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
       echo "Installed prebuilt binary: $INSTALL_DIR/$BIN_NAME"
+      print_path_hint
       exit 0
     fi
   fi
@@ -82,8 +100,4 @@ else
 fi
 chmod +x "$INSTALL_DIR/$BIN_NAME"
 echo "Installed: $INSTALL_DIR/$BIN_NAME"
-
-case ":${PATH}:" in
-  *":${INSTALL_DIR}:"*) ;;
-  *) echo "Note: add $INSTALL_DIR to your PATH (or invoke $INSTALL_DIR/$BIN_NAME directly)." ;;
-esac
+print_path_hint

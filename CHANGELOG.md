@@ -4,6 +4,25 @@ All notable changes to `waconnect` are documented in this file.
 
 The release workflow automatically publishes the matching version section below as the GitHub Release notes (and falls back to categorized commit notes if a tag has no entry here yet).
 
+## [v2.0.0] — Native Voice & Video Calling + Dual-Track Call Recording, Full Phone-App Parity & 2.8x Performance Overhaul
+
+### Native WhatsApp Voice & Video Calling + Call Recording (`wa_call` & `waconnect calls`)
+- **Pure-Go native 1:1 calling (`wa_call`):** Place and answer real WhatsApp voice and video calls directly from MCP (`action="call"`, `answer`, `reject`, `hangup`, `status`, `video` with `start`/`accept`/`stop`/`pause`/`resume`/`orient`, and in-call `react` emoji) using pure-Go `agentcaller` (`CGO_ENABLED=0`, zero external system libraries, preserving existing `whatsmeow.db` pairings).
+- **Automatic dual-track call recording + MP4 muxing:** Records BOTH sides of every call (peer incoming audio mixed with local played/TTS outgoing audio) into canonical 16 kHz 16-bit PCM `.wav` files under `~/.waconnect/recordings/` (`0600` permissions), captures incoming H.264 video (`.h264`) during video calls or mid-call video upgrades, automatically muxes `.h264` + `.wav` into playable `.mp4` when `ffmpeg` is installed, and persists metadata to SQLite (`call_recordings`, schema v11).
+- **Audio playback, local TTS & call transcription:** Play safe audio files (`.wav`/`.mp3`/`.ogg`/`.opus`, plus `ffmpeg` transcode fallback) or speak text directly into live calls (`speak="..."` via macOS built-in `say`, Linux `espeak-ng`/`espeak`, or `WACONNECT_TTS_CMD`), and transcribe recorded calls locally with `wa_call(action="recordings", call_id=..., transcribe=true)` (with OTP redaction).
+- **WhatsApp Call Links (`wa_call(action="link")`):** Create and preview shareable `https://call.whatsapp.com/voice/...` and `/video/...` links for group or 1:1 calls, and browse saved call recordings from the terminal via `waconnect calls`.
+
+### Full WhatsApp Phone-App Parity (`wa_manage`, `wa_chat`, `wa_media`)
+- **In-chat pinned & kept messages:** Pin/unpin messages inside chats (`pin_message` with `24h`/`7d`/`30d` duration, `unpin_message`) and keep/unkeep disappearing messages (`keep_message`, `unkeep_message`), syncing live events and rendering `[pinned]` and `[kept]` markers inline in `wa_chat`.
+- **Encrypted Event RSVP tallies & Comments:** Decrypt incoming `EncEventResponseMessage` and `EncCommentMessage`, parse `CommentMessage` and `GroupInviteMessage`, persist own RSVPs immediately, and render inline `{RSVP: going: N [...] / maybe: M [...]}` tallies inside `wa_chat`.
+- **Automatic CDN MediaRetry recovery:** Handle `*events.MediaRetry` notifications and automatically request phone media re-uploads on HTTP 404/410 downloads in `wa_media`.
+- **Contacts, Statuses, Groups, Channels & Account parity:** Added `contacts_list`/`contact_save`/`contact_delete`, `lock_chat`/`unlock_chat`, `status_mute`/`status_unmute`/`status_reply`, audio/voice & styled text Statuses, `set_presence`, `order_details`, `group_list`, `community_create`, `channel_delete_post`, `channel_live_updates`, `typing` audio recording indicator (`duration="recording"`), vCard contact forwarding with view-once forward refusal, `audio/ogg; codecs=opus` voice-note MIME, and resolved human display names across `group_info`, `group_requests`, `community_participants`, and `blocklist`.
+
+### Performance, Security, Reliability & Installer Hardening
+- **Up to 2.85x faster hot paths & streaming downloads:** Added SQLite v10/v11 composite indexes (`idx_messages_chat_ts_id`, `idx_chats_lid`), 64 MiB `mmap_size`, `PRAGMA optimize` on shutdown, O(1) in-memory count/name/reaction caches, 5ns ASCII fast-path in `RedactOTP`, zero-alloc MCP formatters (`wa_chat` read 2.85x faster, `wa_brief` 1.83x faster, DB `Brief` 2.57x faster, -40% B/op), and direct-to-disk streaming downloads via `DownloadMediaWithPathToFile`.
+- **Defense-in-depth security:** Canonicalized AD-stripped/case-insensitive/`@lid`/raw-phone firewall matching across all tools, symlink-safe single-open upload path guards (`SafeReadUploadFile`) blocking `~/.waconnect` secrets and `~/.ssh`/`~/.aws`/etc., loopback-only bind enforcement, atomic send/call rate-limit reservation with rollback, and fail-closed SHA-256 verification in `install.sh` and `install.ps1` (plus Windows ARM64 support and running-binary upgrades).
+- **Reliability & developer ergonomics:** Preserved archived group state across reconnects, atomic live unread increments, cross-platform authenticated `POST /shutdown`, zero data races under `go test -race ./...`, JSONC comment/trailing-comma parsing for VS Code & Zed configs, `whisper-cli` auto-detection with backend fallthrough + 2 MiB output cap, and unambiguous `waconnect firewall` CLI flag/subcommand parsing.
+
 ## [v0.10.0] — Reactions Storage, Native Events & RSVPs, WhatsApp Labels, Status Media & Full Protocol Parity
 
 ### Reactions, Events & Group Moderation

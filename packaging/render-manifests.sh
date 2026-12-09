@@ -19,8 +19,9 @@ DARWIN_AMD64=$(sha_for "waconnect_darwin_amd64.tar.gz")
 LINUX_ARM64=$(sha_for "waconnect_linux_arm64.tar.gz")
 LINUX_AMD64=$(sha_for "waconnect_linux_amd64.tar.gz")
 WIN_AMD64=$(sha_for "waconnect_windows_amd64.zip")
+WIN_ARM64=$(sha_for "waconnect_windows_arm64.zip")
 
-for h in "$DARWIN_ARM64" "$DARWIN_AMD64" "$LINUX_ARM64" "$LINUX_AMD64" "$WIN_AMD64"; do
+for h in "$DARWIN_ARM64" "$DARWIN_AMD64" "$LINUX_ARM64" "$LINUX_AMD64" "$WIN_AMD64" "$WIN_ARM64"; do
   if [ -z "$h" ]; then
     echo "missing expected checksum in $SUMS" >&2
     exit 1
@@ -39,6 +40,7 @@ sed \
 
 sed \
   -e "s/\"version\": \"[^\"]*\"/\"version\": \"$VER\"/" \
-  -e "s/releases\/download\/v[^\/]*\//releases\/download\/v$VER\//" \
+  -e "s/releases\/download\/v[^\/]*\//releases\/download\/v$VER\//g" \
   -e "s/SHA256_WINDOWS_AMD64/$WIN_AMD64/" \
+  -e "s/SHA256_WINDOWS_ARM64/$WIN_ARM64/" \
   packaging/scoop/waconnect.json > "$OUT/waconnect.json"

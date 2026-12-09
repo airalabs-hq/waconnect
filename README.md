@@ -101,7 +101,8 @@ Open your agent and say **"Pair my WhatsApp"**, then scan the QR code from **Wha
 **Homebrew (macOS & Linux)**
 
 ```bash
-brew install https://github.com/airalabs-hq/waconnect/releases/latest/download/waconnect.rb
+curl -fsSLO https://github.com/airalabs-hq/waconnect/releases/latest/download/waconnect.rb
+brew install --formula ./waconnect.rb
 waconnect connect --agent auto
 ```
 
@@ -144,7 +145,8 @@ waconnect stop; waconnect connect --agent auto
 **Homebrew / Scoop**
 
 ```bash
-brew reinstall https://github.com/airalabs-hq/waconnect/releases/latest/download/waconnect.rb
+curl -fsSLO https://github.com/airalabs-hq/waconnect/releases/latest/download/waconnect.rb
+brew reinstall --formula ./waconnect.rb
 waconnect stop && waconnect connect --agent auto
 ```
 
@@ -159,13 +161,13 @@ After restarting the daemon, reload MCP in your AI client so updated tool defini
 
 ## Tools
 
-8 consolidated tools (`~1,400` tokens total). Pass `--mode read_only` to expose only the 4 read tools.
+9 consolidated tools (`~2,000` tokens total, including native 1:1 voice/video calling & dual-track call recording via `wa_call`). Pass `--mode read_only` to expose only the 4 read tools.
 
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/tools-grid-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/tools-grid-light.svg" />
-    <img src=".github/assets/tools-grid-light.svg" alt="8 waconnect MCP tools split into 4 Read-Only tools (wa_brief, wa_chat, wa_search, wa_media) and 4 Write and Control tools (wa_send, wa_manage, wa_pair, wa_firewall)" width="100%" />
+    <img src=".github/assets/tools-grid-light.svg" alt="waconnect MCP tools split into 4 Read-Only tools (wa_brief, wa_chat, wa_search, wa_media) and 5 Write, Calling and Control tools (wa_send, wa_manage, wa_call, wa_pair, wa_firewall)" width="100%" />
   </picture>
 </div>
 
@@ -173,6 +175,7 @@ After restarting the daemon, reload MCP in your AI client so updated tool defini
 
 | MCP Primitive | Available |
 | :--- | :--- |
+| **Voice & Video Calling** | `wa_call` — native 1:1 voice/video calls, automatic dual-track 16 kHz WAV + H.264/MP4 recording, local TTS/audio playback, Call Links, & local call transcripts |
 | **Resources** | `whatsapp://status` · `whatsapp://brief` · `whatsapp://chat/{chat}` |
 | **Prompts** | `catch_up` · `chat_digest` · `draft_reply` |
 
@@ -181,10 +184,10 @@ After restarting the daemon, reload MCP in your AI client so updated tool defini
 
 <br />
 
-- **Placing or answering VoIP calls.** Not supported by WhatsApp's Linked Devices protocol (incoming and missed call events are logged and searchable, and ringing calls can be declined via `call_reject`).
-- **Cloud speech-to-text.** No audio leaves your machine. `wa_media(transcribe=true)` calls your local Whisper CLI (`mlx_whisper` / `whisper` or `WACONNECT_TRANSCRIBE_CMD`) and indexes transcripts into local SQLite FTS5.
-- **Editing or deleting others' messages.** Limited to your own messages per WhatsApp rules.
-- **Remote hosting or web UI.** Bound strictly to `127.0.0.1` loopback so WhatsApp traffic stays local.
+- **Multi-party mesh group VoIP calling.** Native calling (`wa_call`) supports 1:1 voice and video calls with dual-track recording; for group calls, generate a shareable WhatsApp Call Link via `wa_call(action="link", video=true)`.
+- **Cloud speech-to-text.** No audio leaves your machine. `wa_media(transcribe=true)` and `wa_call(action="recordings", transcribe=true)` run your local Whisper CLI (`whisper-cli` / `mlx_whisper` / `whisper` or `WACONNECT_TRANSCRIBE_CMD`) and cache transcripts in local SQLite FTS5.
+- **Editing others' messages.** Limited to your own messages per WhatsApp rules (group admins can delete members' messages for everyone).
+- **Remote hosting or web UI.** Bound strictly to loopback (`127.0.0.1` / `::1`) so WhatsApp traffic stays local.
 
 </details>
 
@@ -284,6 +287,7 @@ waconnect schedule add --chat "Rahul" --at "tomorrow 09:00" --body "Morning!"
 waconnect schedule cancel sched_abc123       # Cancel a pending scheduled send
 waconnect autoreply list                     # List local auto-reply rules
 waconnect autoreply add --match "urgent" --reply "In a meeting, back soon"
+waconnect calls                              # List recorded WhatsApp voice/video calls
 waconnect events                             # Stream live WhatsApp events over local SSE
 waconnect serve --webhook-url http://127.0.0.1:9000/hook  # HMAC-signed webhook push
 waconnect connect --profile work --agent auto             # Add a second WhatsApp account
@@ -321,7 +325,7 @@ Requires Go 1.27+ (see [`go.mod`](go.mod)), with no CGO or external system libra
 <br />
 
 <p align="center">
-  Built with <a href="https://github.com/tulir/whatsmeow">whatsmeow</a>, <a href="https://github.com/modelcontextprotocol/go-sdk">go-sdk</a>, and <a href="https://gitlab.com/cznic/sqlite">modernc.org/sqlite</a>.
+  Built with <a href="https://github.com/tulir/whatsmeow">whatsmeow</a>, <a href="https://github.com/rotsch-repos/agentcaller">agentcaller</a>, <a href="https://github.com/modelcontextprotocol/go-sdk">go-sdk</a>, and <a href="https://gitlab.com/cznic/sqlite">modernc.org/sqlite</a>.
 </p>
 
 <br />

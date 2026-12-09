@@ -1,7 +1,8 @@
 class Waconnect < Formula
   desc "Local WhatsApp MCP server for AI agents"
   homepage "https://github.com/airalabs-hq/waconnect"
-  version "0.10.0"
+  version "2.0.0"
+  license "MIT"
 
   on_macos do
     on_arm do
