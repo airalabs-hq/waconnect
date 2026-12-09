@@ -1011,7 +1011,7 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 			mt := st.mediaType
 			st.mu.Unlock()
 			ap, vp, mp := m.stopCallRecordingLocked(st, 45*time.Second)
-			if m.db != nil && !m.isCallBlocked(st) {
+			if m.db != nil && !m.isCallBlocked(st) && !st.isEnded() {
 				if ap == "" && vp == "" && mp == "" {
 					_ = m.db.DeleteCallRecording(ctx, st.callID)
 					st.mu.Lock()
@@ -1602,14 +1602,14 @@ func (s *recordingAudioSource) Close() error {
 // countingVideoRecorder wraps agentcaller.AnnexBRecorder to track captured H.264 frames
 // and actual monotonic video capture span (excluding pre-answer ringing or audio-only phases).
 type countingVideoRecorder struct {
+	mu           sync.Mutex
 	inner        agentcaller.VideoSink
 	origin       time.Time
 	frames       atomic.Int64
 	bytes        atomic.Int64
 	firstFrameNS atomic.Int64
 	lastFrameNS  atomic.Int64
-	closed       atomic.Bool
-	once         sync.Once
+	closed       bool
 }
 
 func newCountingVideoRecorder(path string) (*countingVideoRecorder, error) {
@@ -1622,7 +1622,12 @@ func newCountingVideoRecorder(path string) (*countingVideoRecorder, error) {
 }
 
 func (v *countingVideoRecorder) WriteVideo(au []byte) error {
-	if len(au) == 0 || v.closed.Load() {
+	if len(au) == 0 {
+		return nil
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
 		return nil
 	}
 	if err := v.inner.WriteVideo(au); err != nil {
@@ -1649,11 +1654,14 @@ func (v *countingVideoRecorder) SpanSeconds() float64 {
 }
 
 func (v *countingVideoRecorder) Close() error {
-	var err error
-	v.once.Do(func() {
-		v.closed.Store(true)
-		err = v.inner.Close()
-	})
+	v.mu.Lock()
+	if v.closed {
+		v.mu.Unlock()
+		return nil
+	}
+	v.closed = true
+	err := v.inner.Close()
+	v.mu.Unlock()
 	return err
 }
 

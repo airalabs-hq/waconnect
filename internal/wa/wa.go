@@ -471,6 +471,7 @@ func (m *Manager) ResetSession(ctx context.Context, restartQR bool) error {
 		m.pairCancel = nil
 	}
 	oldCli := m.client
+	oldVoIP := m.voipClient
 	oldDB := m.sessionDB
 	m.client = nil
 	m.voipClient = nil
@@ -478,6 +479,11 @@ func (m *Manager) ResetSession(ctx context.Context, restartQR bool) error {
 	m.qrCode, m.qrPNG, m.qrASCII, m.pairingCode, m.lastError, m.pushName = "", nil, "", "", "", ""
 	m.state, m.updatedAt = "disconnected", time.Now().Unix()
 	m.mu.Unlock()
+
+	// Detach incoming-call callback before Logout/Disconnect so no new calls spawn during teardown.
+	if oldVoIP != nil {
+		oldVoIP.OnIncomingCall(nil)
+	}
 
 	// Perform blocking Logout/Disconnect/Close OUTSIDE m.mu so readers never stall.
 	if oldCli != nil {
@@ -488,6 +494,8 @@ func (m *Manager) ResetSession(ctx context.Context, restartQR bool) error {
 		}
 		oldCli.Disconnect()
 	}
+	// Sweep again after Disconnect in case an incoming call raced just before callback detachment.
+	m.closeAllVoIPCalls()
 	if oldDB != nil {
 		_ = oldDB.Close()
 	}
