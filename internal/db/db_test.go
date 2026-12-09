@@ -260,15 +260,17 @@ func TestResolveChatBriefAndContextSearch(t *testing.T) {
 	}
 	defer d2.Close()
 
-	_ = d1.SetChatBlocked(ctx, "911111111111@s.whatsapp.net", true)
-	d2.SyncExternalFirewall(ctx)
-	if !d2.IsBlocked("911111111111@s.whatsapp.net") {
-		t.Fatal("expected d2 to observe external block via SyncExternalFirewall")
-	}
-	_ = d2.SetChatBlocked(ctx, "911111111111@s.whatsapp.net", false)
-	d1.SyncExternalFirewall(ctx)
-	if d1.IsBlocked("911111111111@s.whatsapp.net") {
-		t.Fatal("expected d1 to observe external unblock via SyncExternalFirewall")
+	for i := 0; i < 5; i++ {
+		_ = d1.SetChatBlocked(ctx, "911111111111@s.whatsapp.net", true)
+		d2.SyncExternalFirewall(ctx)
+		if !d2.IsBlocked("911111111111@s.whatsapp.net") {
+			t.Fatalf("iter %d: expected d2 to observe external block via SyncExternalFirewall", i)
+		}
+		_ = d2.SetChatBlocked(ctx, "911111111111@s.whatsapp.net", false)
+		d1.SyncExternalFirewall(ctx)
+		if d1.IsBlocked("911111111111@s.whatsapp.net") {
+			t.Fatalf("iter %d: expected d1 to observe external unblock via SyncExternalFirewall", i)
+		}
 	}
 }
 

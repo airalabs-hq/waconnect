@@ -49,6 +49,7 @@ type DB struct {
 	lastFWStamp        string
 	lastFWModNano      int64
 	lastFWSize         int64
+	lastFWInfo         os.FileInfo
 	lastFWStatNano     atomic.Int64
 	totalMsgs          atomic.Int64
 	blocked            map[string]bool
@@ -1529,7 +1530,7 @@ func (d *DB) SetChatBlocked(ctx context.Context, jid string, blocked bool) error
 	var stampPath, stampVal string
 	if d.fwStampPath != "" {
 		stampPath = d.fwStampPath
-		stampVal = fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+		stampVal = fmt.Sprintf("%d-%d-%d", os.Getpid(), time.Now().UnixNano(), fwStampSeq.Add(1))
 	}
 	d.mu.Unlock()
 	if stampPath != "" {
@@ -1546,6 +1547,7 @@ func (d *DB) SetChatBlocked(ctx context.Context, jid string, blocked bool) error
 						d.lastFWStamp = stampVal
 						d.lastFWModNano = fi.ModTime().UnixNano()
 						d.lastFWSize = fi.Size()
+						d.lastFWInfo = fi
 						d.mu.Unlock()
 					}
 				} else {
@@ -1560,6 +1562,8 @@ func (d *DB) SetChatBlocked(ctx context.Context, jid string, blocked bool) error
 	return nil
 }
 
+var fwStampSeq atomic.Uint64
+
 // SyncExternalFirewall refreshes the in-memory firewall cache whenever an external CLI
 // process (such as `waconnect firewall unblock`) modifies blocked chats in SQLite.
 func (d *DB) SyncExternalFirewall(_ context.Context) {
@@ -1573,7 +1577,10 @@ func (d *DB) SyncExternalFirewall(_ context.Context) {
 	modNano := fi.ModTime().UnixNano()
 	sz := fi.Size()
 	d.mu.RLock()
-	unchanged := d.lastFWStamp != "" && modNano == d.lastFWModNano && sz == d.lastFWSize
+	unchanged := d.lastFWStamp != "" &&
+		d.lastFWInfo != nil && os.SameFile(d.lastFWInfo, fi) &&
+		modNano == d.lastFWModNano && sz == d.lastFWSize &&
+		time.Since(fi.ModTime()) > 50*time.Millisecond
 	d.mu.RUnlock()
 	if unchanged {
 		return
@@ -1590,6 +1597,7 @@ func (d *DB) SyncExternalFirewall(_ context.Context) {
 		d.mu.Lock()
 		d.lastFWModNano = modNano
 		d.lastFWSize = sz
+		d.lastFWInfo = fi
 		d.mu.Unlock()
 		return
 	}
@@ -1627,6 +1635,7 @@ func (d *DB) SyncExternalFirewall(_ context.Context) {
 	d.lastFWStamp = stamp
 	d.lastFWModNano = modNano
 	d.lastFWSize = sz
+	d.lastFWInfo = fi
 	d.rebuildDirIndexLocked()
 	d.mu.Unlock()
 }
