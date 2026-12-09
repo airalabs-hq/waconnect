@@ -3973,26 +3973,29 @@ func (d *DB) ResolveContact(ctx context.Context, query string, limit int) ([]Con
 	}
 	_ = rows.Close()
 
-	cRows, err := d.r.QueryContext(ctx, `
-		SELECT jid, phone, lid, name FROM chats
-		WHERE (name LIKE ? OR phone LIKE ? OR jid LIKE ?)
-		  AND blocked = 0
-		  AND jid NOT IN (SELECT jid FROM blocked_chats)
-		  AND (lid = '' OR lid NOT IN (SELECT jid FROM blocked_chats))
-		ORDER BY last_message_at DESC LIMIT ?
-	`, like, phoneLike, like, limit)
-	if err == nil {
-		for cRows.Next() {
-			var jid, phone, lid, name string
-			if err := cRows.Scan(&jid, &phone, &lid, &name); err == nil && !seen[jid] && !d.IsBlocked(jid) && (lid == "" || !d.IsBlocked(lid)) {
-				seen[jid] = true
-				out = append(out, Contact{JID: jid, Phone: phone, LID: lid, FullName: name})
-				if len(out) >= limit {
-					break
+	if len(out) < limit {
+		cRows, err := d.r.QueryContext(ctx, `
+			SELECT jid, phone, lid, name FROM chats
+			WHERE (name LIKE ? OR phone LIKE ? OR jid LIKE ?)
+			  AND blocked = 0
+			  AND jid NOT IN (SELECT jid FROM blocked_chats)
+			  AND (lid = '' OR lid NOT IN (SELECT jid FROM blocked_chats))
+			  AND NOT EXISTS (SELECT 1 FROM lid_map lm WHERE lm.lid = chats.jid AND lm.phone_jid IN (SELECT jid FROM blocked_chats))
+			ORDER BY last_message_at DESC LIMIT ?
+		`, like, phoneLike, like, limit)
+		if err == nil {
+			for cRows.Next() {
+				var jid, phone, lid, name string
+				if err := cRows.Scan(&jid, &phone, &lid, &name); err == nil && !seen[jid] && !d.IsBlocked(jid) && (lid == "" || !d.IsBlocked(lid)) {
+					seen[jid] = true
+					out = append(out, Contact{JID: jid, Phone: phone, LID: lid, FullName: name})
+					if len(out) >= limit {
+						break
+					}
 				}
 			}
+			_ = cRows.Close()
 		}
-		_ = cRows.Close()
 	}
 	return out, nil
 }

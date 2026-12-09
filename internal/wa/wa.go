@@ -1631,7 +1631,9 @@ func (m *Manager) normalizeJID(ctx context.Context, jid types.JID, localLIDs map
 		if cli != nil && cli.Store != nil && cli.Store.LIDs != nil {
 			if pn, err := cli.Store.LIDs.GetPNForLID(ctx, clean); err == nil && !pn.IsEmpty() {
 				pnStr := pn.ToNonAD().String()
-				_ = m.db.UpsertLID(ctx, s, pnStr)
+				if m.db != nil {
+					_ = m.db.UpsertLID(ctx, s, pnStr)
+				}
 				return pnStr
 			}
 		}
@@ -1643,6 +1645,9 @@ func (m *Manager) normalizeJID(ctx context.Context, jid types.JID, localLIDs map
 func resolveWithLocal(database *db.DB, local map[string]string, jid string) string {
 	if pn := local[jid]; pn != "" {
 		return pn
+	}
+	if database == nil {
+		return jid
 	}
 	return database.ResolveLID(jid)
 }

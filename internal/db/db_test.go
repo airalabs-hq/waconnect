@@ -1100,13 +1100,14 @@ func TestLabelsAndResolveContactFirewallAndBusinessPersistence(t *testing.T) {
 		},
 	})
 	_ = d.SetChatBlocked(ctx, blkJID, true)
-	_ = d.UpsertLID(ctx, "555444@lid", blkJID)
 
-	// 1. ListLabels MUST NOT count blocked chats or their LID aliases in ChatCount.
+	// 1. ListLabels MUST NOT count blocked chats or raw @lid label associations whose lid_map resolves to a blocked chat.
 	_ = d.UpsertLabel(ctx, db.Label{ID: "1", Name: "VIP"})
 	_ = d.SetLabelAssociation(ctx, "1", okJID, "", true)
 	_ = d.SetLabelAssociation(ctx, "1", blkJID, "", true)
+	// Insert raw @lid association BEFORE UpsertLID so label_associations stores the literal @lid row!
 	_ = d.SetLabelAssociation(ctx, "1", "555444@lid", "", true)
+	_ = d.UpsertLID(ctx, "555444@lid", blkJID)
 	lbls, err := d.ListLabels(ctx)
 	if err != nil || len(lbls) != 1 || lbls[0].ChatCount != 1 {
 		t.Fatalf("expected ListLabels ChatCount=1 (excluding blocked & LID alias), got %+v err=%v", lbls, err)
