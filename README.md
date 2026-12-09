@@ -268,7 +268,9 @@ waconnect stop                       # Stop the background daemon
 ```bash
 waconnect pair                               # Print QR code in terminal
 waconnect pair --phone 919876543210          # Pair with an 8-digit phone code
-waconnect export --chat "Rahul" --format md  # Export one chat (omit --chat for all)
+waconnect export --chat "Rahul" --format whatsapp  # Native WhatsApp phone .txt export
+waconnect export --chat "Rahul" --format zip       # Native .zip bundle (_chat.txt + media)
+waconnect export --chat "Rahul" --format md        # Markdown/json/jsonl/csv/txt (omit --chat for all)
 ```
 
 **Privacy firewall**

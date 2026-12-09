@@ -1,6 +1,7 @@
 package mcp_test
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"context"
@@ -1638,6 +1639,94 @@ func TestV20CallToolFirewallRateLimitAndTranscription(t *testing.T) {
 	}
 	if !sawName || !sawFromMe {
 		t.Fatalf("expected batch dispatch to forward Name and looked-up SenderJID/FromMe, got reqs=%+v", reqs)
+	}
+}
+
+func TestMCPWhatsAppNativeAndZipExport(t *testing.T) {
+	ctx := context.Background()
+	ts, d, _, tokens := setupTestServer(t, true)
+
+	alice := "919876543210@s.whatsapp.net"
+	blocked := "911111111111@s.whatsapp.net"
+	now := time.Now().Unix()
+	_ = d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{
+			{JID: alice, Name: "Rahul Sharma", Phone: "919876543210", LastMessageAt: now},
+			{JID: blocked, Name: "Blocked User", Phone: "911111111111", LastMessageAt: now},
+		},
+		Messages: []db.Message{
+			{ChatJID: alice, ID: "m1", SenderJID: alice, Timestamp: now - 120, MsgType: "text", Body: "Hi there\nHow are you?"},
+			{ChatJID: alice, ID: "m2", SenderJID: "me@s.whatsapp.net", FromMe: true, Timestamp: now - 60, MsgType: "text", Body: "My OTP is 654321"},
+			{ChatJID: alice, ID: "m3", SenderJID: alice, Timestamp: now - 30, MsgType: "image", MediaMime: "image/png", MediaCaption: "Mock shot", MediaDirectPath: "/v/t62/shot", MediaKey: []byte{1, 2, 3}},
+			{ChatJID: blocked, ID: "b1", SenderJID: blocked, Timestamp: now - 10, MsgType: "text", Body: "Hidden secret"},
+		},
+	})
+	_ = d.SetChatBlocked(ctx, blocked, true)
+
+	// 1. wa_chat(export_format="whatsapp") produces WhatsApp native .txt with PushName & OTP redaction.
+	waRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_chat", map[string]any{
+		"chat": "Rahul Sharma", "export_format": "whatsapp",
+	})
+	if err != nil || waRes.IsError {
+		t.Fatalf("wa_chat(whatsapp) failed: err=%v body=%s", err, extractText(waRes))
+	}
+	waOut := extractText(waRes)
+	idx := strings.Index(waOut, "-> ")
+	if idx < 0 {
+		t.Fatalf("missing output path in: %s", waOut)
+	}
+	txtPath := strings.TrimSpace(waOut[idx+3:])
+	rawTxt, err := os.ReadFile(txtPath)
+	if err != nil {
+		t.Fatalf("read exported whatsapp txt %q: %v", txtPath, err)
+	}
+	txtStr := string(rawTxt)
+	if !strings.Contains(txtStr, " - Rahul Sharma: Hi there\nHow are you?\n") ||
+		!strings.Contains(txtStr, " - TestUser: My OTP is [REDACTED_OTP]\n") ||
+		!strings.Contains(txtStr, " - Rahul Sharma: <Media omitted>\nMock shot\n") {
+		t.Fatalf("unexpected whatsapp export content:\n%s", txtStr)
+	}
+
+	// 2. wa_chat(export_format="zip") downloads media via DownloadMedia and bundles _chat.txt + media in .zip.
+	zipRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_chat", map[string]any{
+		"chat": "Rahul Sharma", "export_format": "zip",
+	})
+	if err != nil || zipRes.IsError {
+		t.Fatalf("wa_chat(zip) failed: err=%v body=%s", err, extractText(zipRes))
+	}
+	zipOut := extractText(zipRes)
+	if !strings.Contains(zipOut, "1 media attached") {
+		t.Fatalf("expected 1 media attached in zip summary, got: %s", zipOut)
+	}
+	zIdx := strings.Index(zipOut, "-> ")
+	zipPath := strings.TrimSpace(zipOut[zIdx+3:])
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("open exported zip %q: %v", zipPath, err)
+	}
+	defer func() { _ = zr.Close() }()
+	var gotChatTxt string
+	var gotMedia bool
+	for _, zf := range zr.File {
+		rc, _ := zf.Open()
+		b, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if zf.Name == "_chat.txt" {
+			gotChatTxt = string(b)
+		} else if strings.HasPrefix(zf.Name, "00000001-") && strings.Contains(string(b), "mockpngdata") {
+			gotMedia = true
+		}
+	}
+	if !gotMedia || !strings.Contains(gotChatTxt, "<attached: 00000001-") {
+		t.Fatalf("expected attached media + _chat.txt reference in zip, gotMedia=%v chatTxt:\n%s", gotMedia, gotChatTxt)
+	}
+
+	// 3. Blocked chat cannot be exported via whatsapp or zip.
+	blkRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.ReadOnly, "wa_chat", map[string]any{
+		"chat": "Blocked User", "export_format": "zip",
+	})
+	if err != nil || blkRes == nil || !blkRes.IsError {
+		t.Fatalf("expected blocked chat export denied, got err=%v body=%s", err, extractText(blkRes))
 	}
 }
 

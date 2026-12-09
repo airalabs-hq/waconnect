@@ -86,7 +86,7 @@ Usage:
   waconnect connect [flags]   Start daemon, verify MCP once, and wire AI agents in parallel
   waconnect pair [flags]      Print terminal QR code or generate an 8-digit phone pairing code
   waconnect status [flags]    Check WhatsApp & sync status via whatsapp://status (--wait 120s)
-  waconnect export [flags]    Export a chat or full archive to md, json, jsonl, csv, or txt
+  waconnect export [flags]    Export a chat or full archive to md, json, jsonl, csv, txt, whatsapp (.txt), or zip (+ media)
   waconnect firewall <cmd>    Manage privacy firewall (list, block <chat>, unblock <chat>)
   waconnect schedule <cmd>    Manage scheduled messages (list, add, cancel <id>)
   waconnect autoreply <cmd>   Manage local auto-reply rules (list, add, enable, disable, delete)
@@ -557,12 +557,13 @@ func cmdExport(args []string) error {
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
 	profile := fs.String("profile", "", "Account profile name")
 	chat := fs.String("chat", "", "Chat name, phone, or JID (omit to export all non-blocked chats)")
-	format := fs.String("format", "md", "Export format: md, json, jsonl, csv, or txt")
+	format := fs.String("format", "md", "Export format: md, json, jsonl, csv, txt, whatsapp (native phone .txt), or zip (_chat.txt + media)")
 	after := fs.String("after", "", "Start time filter (e.g. 24h, 7d, 30d, today, 2026-11-01)")
 	before := fs.String("before", "", "End time filter")
 	msgType := fs.String("type", "", "Optional message type filter (e.g. text, image, document, voice_note, template, event)")
 	starred := fs.Bool("starred", false, "Export only starred messages")
 	outPath := fs.String("out", "", "Optional explicit output file path")
+	ownName := fs.String("own-name", "", "Optional display name for your own messages in whatsapp/zip formats (default You)")
 	_ = fs.Parse(args)
 
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
@@ -600,7 +601,7 @@ func cmdExport(args []string) error {
 		label = best.Name
 	}
 
-	res, err := database.Export(context.Background(), db.ExportOptions{
+	expOpt := db.ExportOptions{
 		ChatJIDs:    jids,
 		Format:      *format,
 		AfterTS:     afterTS,
@@ -610,11 +611,28 @@ func cmdExport(args []string) error {
 		OutputPath:  *outPath,
 		OutputDir:   filepath.Join(cfg.DataDir, "exports"),
 		Label:       label,
-	})
+		OwnName:     *ownName,
+	}
+	fmtLow := strings.ToLower(strings.TrimSpace(*format))
+	if fmtLow == "zip" || fmtLow == "whatsapp_zip" || fmtLow == "wa_zip" {
+		dlDir := filepath.Join(cfg.DataDir, "downloads")
+		expOpt.MediaResolver = func(_ context.Context, m db.Message) (string, error) {
+			cached := wa.CachedMediaPath(dlDir, m)
+			if info, sErr := os.Lstat(cached); sErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				return cached, nil
+			}
+			return "", os.ErrNotExist
+		}
+	}
+	res, err := database.Export(context.Background(), expOpt)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Exported %d messages (%d chats, %d bytes) as %s -> %s\n", res.MessageCount, res.ChatCount, res.Bytes, res.Format, res.Path)
+	extra := ""
+	if res.MediaCount > 0 || res.MediaOmitted > 0 {
+		extra = fmt.Sprintf(", %d media attached, %d omitted", res.MediaCount, res.MediaOmitted)
+	}
+	fmt.Printf("Exported %d messages (%d chats, %d bytes%s) as %s -> %s\n", res.MessageCount, res.ChatCount, res.Bytes, extra, res.Format, res.Path)
 	return nil
 }
 

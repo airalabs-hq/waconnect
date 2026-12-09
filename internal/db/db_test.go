@@ -1,10 +1,13 @@
 package db_test
 
 import (
+	"archive/zip"
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1135,5 +1138,211 @@ func TestLabelsAndResolveContactFirewallAndBusinessPersistence(t *testing.T) {
 	ch, err := d2.GetChat(ctx, okJID)
 	if err != nil || ch == nil || !ch.IsBusiness {
 		t.Fatalf("expected IsBusiness=true persisted in SQLite across reopen, got %+v err=%v", ch, err)
+	}
+}
+
+func TestExportWhatsAppNativeTxtAndZip(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(t.TempDir() + "/waconnect.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	aliceJID := "919800001111@s.whatsapp.net"
+	blkJID := "919800009999@s.whatsapp.net"
+	blkLID := "777666555@lid"
+	tsBase := time.Date(2026, 12, 9, 15, 4, 0, 0, time.Local).Unix()
+
+	// Insert a raw @lid message BEFORE UpsertLID so messages holds the literal @lid row.
+	if err := d.UpsertMessage(ctx, db.Message{
+		ChatJID: blkLID, ID: "lid_secret", SenderJID: blkLID, Timestamp: tsBase + 1,
+		MsgType: "text", Body: "Secret LID leak must never export",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertLID(ctx, blkLID, blkJID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{
+			{JID: aliceJID, Name: "Alice", Phone: "919800001111", LastMessageAt: tsBase + 100},
+			{JID: blkJID, Name: "Blocked Boss", Phone: "919800009999", LastMessageAt: tsBase + 100},
+		},
+		Messages: []db.Message{
+			{ChatJID: aliceJID, ID: "m1", SenderJID: aliceJID, Timestamp: tsBase, MsgType: "text", Body: "Line 1\nLine 2"},
+			{ChatJID: aliceJID, ID: "m2", SenderJID: "me@s.whatsapp.net", FromMe: true, Timestamp: tsBase + 60, MsgType: "text", Body: "Your OTP is 482910"},
+			{ChatJID: aliceJID, ID: "m3", SenderJID: aliceJID, Timestamp: tsBase + 120, MsgType: "image", MediaMime: "image/jpeg", MediaCaption: "Sunset photo", MediaDirectPath: "/v/1", MediaKey: []byte{1, 2}},
+			{ChatJID: aliceJID, ID: "m4", SenderJID: aliceJID, Timestamp: tsBase + 180, MsgType: "document", MediaFilename: "../../etc/passwd.pdf", MediaMime: "application/pdf", MediaDirectPath: "/v/2", MediaKey: []byte{3, 4}},
+			{ChatJID: aliceJID, ID: "m5", SenderJID: aliceJID, Timestamp: tsBase + 240, MsgType: "image", MediaMime: "image/png", MediaDirectPath: "/v/3", MediaKey: []byte{5, 6}},
+			{ChatJID: aliceJID, ID: "m6", SenderJID: aliceJID, Timestamp: tsBase + 300, MsgType: "voice_note", MediaMime: "audio/ogg", MediaDirectPath: "/v/4", MediaKey: []byte{7, 8}},
+			{ChatJID: aliceJID, ID: "m7", SenderJID: aliceJID, Timestamp: tsBase + 360, MsgType: "deleted", Body: "[deleted]"},
+			{ChatJID: aliceJID, ID: "m8", SenderJID: "me@s.whatsapp.net", FromMe: true, Timestamp: tsBase + 420, MsgType: "deleted", Body: "[deleted]"},
+			{ChatJID: blkJID, ID: "b1", SenderJID: blkJID, Timestamp: tsBase + 50, MsgType: "text", Body: "Blocked chat secret"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetChatBlocked(ctx, blkJID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	expDir := t.TempDir()
+
+	// 1. Native WhatsApp .txt export (Without Media).
+	waRes, err := d.Export(ctx, db.ExportOptions{
+		ChatJIDs:  []string{aliceJID},
+		Format:    "whatsapp",
+		OutputDir: expDir,
+		OwnName:   "Anand",
+	})
+	if err != nil {
+		t.Fatalf("Export(whatsapp) failed: %v", err)
+	}
+	if waRes.Format != "whatsapp" || waRes.MessageCount != 8 || waRes.ChatCount != 1 {
+		t.Fatalf("unexpected whatsapp export result: %+v", waRes)
+	}
+	base := filepath.Base(waRes.Path)
+	if !strings.HasPrefix(base, "WhatsApp_Chat_with_alice_") || !strings.HasSuffix(base, ".txt") {
+		t.Fatalf("unexpected whatsapp filename: %q", base)
+	}
+	if fi, err := os.Stat(waRes.Path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on whatsapp export, got %v err=%v", fi.Mode().Perm(), err)
+	}
+	rawTxt, err := os.ReadFile(waRes.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txt := string(rawTxt)
+	for _, want := range []string{
+		"09/12/2026, 15:04 - Alice: Line 1\nLine 2\n",
+		"09/12/2026, 15:05 - Anand: Your OTP is [REDACTED_OTP]\n",
+		"09/12/2026, 15:06 - Alice: <Media omitted>\nSunset photo\n",
+		"09/12/2026, 15:10 - Alice: This message was deleted\n",
+		"09/12/2026, 15:11 - Anand: You deleted this message\n",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("whatsapp export missing %q\nfull output:\n%s", want, txt)
+		}
+	}
+	if strings.Contains(txt, "482910") || strings.Contains(txt, "Blocked chat secret") {
+		t.Fatalf("whatsapp export leaked OTP or blocked chat:\n%s", txt)
+	}
+
+	// 2. Native WhatsApp .zip export (Include Media) — verify zip-slip sanitization, symlink rejection & fallback.
+	mediaDir := t.TempDir()
+	imgPath := filepath.Join(mediaDir, "sunset.jpg")
+	pdfPath := filepath.Join(mediaDir, "doc.pdf")
+	targetSecret := filepath.Join(mediaDir, "secret.txt")
+	symlinkPath := filepath.Join(mediaDir, "evil.png")
+	_ = os.WriteFile(imgPath, []byte("FAKEJPEGDATA"), 0o600)
+	_ = os.WriteFile(pdfPath, []byte("%PDF-1.7-test"), 0o600)
+	_ = os.WriteFile(targetSecret, []byte("DO_NOT_EXFILTRATE"), 0o600)
+	_ = os.Symlink(targetSecret, symlinkPath)
+
+	resolver := func(_ context.Context, m db.Message) (string, error) {
+		switch m.ID {
+		case "m3":
+			return imgPath, nil
+		case "m4":
+			return pdfPath, nil
+		case "m5":
+			return symlinkPath, nil // symlink must be rejected!
+		default:
+			return "", os.ErrNotExist // missing -> <Media omitted>
+		}
+	}
+	zipRes, err := d.Export(ctx, db.ExportOptions{
+		ChatJIDs:      []string{aliceJID},
+		Format:        "zip",
+		OutputDir:     expDir,
+		OwnName:       "Anand",
+		MediaResolver: resolver,
+	})
+	if err != nil {
+		t.Fatalf("Export(zip) failed: %v", err)
+	}
+	if zipRes.Format != "zip" || zipRes.MessageCount != 8 || zipRes.MediaCount != 2 || zipRes.MediaOmitted != 2 {
+		t.Fatalf("unexpected zip export result: %+v", zipRes)
+	}
+	if !strings.HasSuffix(zipRes.Path, ".zip") {
+		t.Fatalf("expected .zip extension, got %q", zipRes.Path)
+	}
+	if fi, err := os.Stat(zipRes.Path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on zip export, got %v err=%v", fi.Mode().Perm(), err)
+	}
+
+	zr, err := zip.OpenReader(zipRes.Path)
+	if err != nil {
+		t.Fatalf("open zip failed: %v", err)
+	}
+	defer func() { _ = zr.Close() }()
+
+	entries := make(map[string]string, len(zr.File))
+	for _, zf := range zr.File {
+		if strings.Contains(zf.Name, "..") || strings.Contains(zf.Name, "/") || strings.Contains(zf.Name, "\\") {
+			t.Fatalf("zip-slip unsafe entry name: %q", zf.Name)
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		entries[zf.Name] = string(b)
+	}
+	chatTxt, ok := entries["_chat.txt"]
+	if !ok {
+		t.Fatalf("zip missing _chat.txt, entries=%v", entries)
+	}
+	if entries["00000001-sunset.jpg"] != "FAKEJPEGDATA" {
+		t.Fatalf("expected 00000001-sunset.jpg in zip, got entries=%v", entries)
+	}
+	if entries["00000002-passwd.pdf"] != "%PDF-1.7-test" {
+		t.Fatalf("expected sanitized 00000002-passwd.pdf in zip, got entries=%v", entries)
+	}
+	if len(entries) != 3 { // _chat.txt + 2 safe media files (symlink rejected!)
+		t.Fatalf("expected 3 zip entries (symlink excluded), got %d: %v", len(entries), entries)
+	}
+	for _, want := range []string{
+		"<attached: 00000001-sunset.jpg>\nSunset photo\n",
+		"<attached: 00000002-passwd.pdf>\n",
+		"09/12/2026, 15:08 - Alice: <Media omitted>\n", // m5 symlink rejected -> omitted
+		"09/12/2026, 15:09 - Alice: <Media omitted>\n", // m6 missing -> omitted
+	} {
+		if !strings.Contains(chatTxt, want) {
+			t.Fatalf("_chat.txt missing %q\ncontent:\n%s", want, chatTxt)
+		}
+	}
+
+	// 3. MaxMediaFiles cap stops bundling after 1 file and omits remaining media cleanly.
+	capRes, err := d.Export(ctx, db.ExportOptions{
+		ChatJIDs:      []string{aliceJID},
+		Format:        "zip",
+		OutputDir:     expDir,
+		MaxMediaFiles: 1,
+		MediaResolver: resolver,
+	})
+	if err != nil || capRes.MediaCount != 1 || capRes.MediaOmitted != 3 {
+		t.Fatalf("expected MaxMediaFiles=1 -> MediaCount=1 MediaOmitted=3, got %+v err=%v", capRes, err)
+	}
+
+	// 4. All-chats export excludes direct blocked chat AND raw @lid blocked chat at SQL level.
+	allRes, err := d.Export(ctx, db.ExportOptions{Format: "whatsapp", OutputDir: expDir})
+	if err != nil {
+		t.Fatalf("Export(all whatsapp) failed: %v", err)
+	}
+	allRaw, _ := os.ReadFile(allRes.Path)
+	allTxt := string(allRaw)
+	if strings.Contains(allTxt, "Blocked chat secret") || strings.Contains(allTxt, "Secret LID leak") {
+		t.Fatalf("all-chats export leaked blocked chat or raw LID:\n%s", allTxt)
+	}
+	if !strings.Contains(allTxt, "[Alice] Alice: Line 1\nLine 2") {
+		t.Fatalf("expected multi-chat prefix in all-chats whatsapp export:\n%s", allTxt)
+	}
+
+	// 5. Explicit export of blocked chat (or its LID) fails.
+	if _, err := d.Export(ctx, db.ExportOptions{ChatJIDs: []string{blkLID}, Format: "whatsapp", OutputDir: expDir}); err == nil {
+		t.Fatal("expected blocked LID export to fail")
 	}
 }

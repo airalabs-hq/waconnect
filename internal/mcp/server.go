@@ -544,8 +544,8 @@ type chatArgs struct {
 func (s *Service) regChat(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_chat",
-		Description: "Read 1-5 chats (fetch_older pulls deeper history), browse with filters/label/offset, or export (md/json/jsonl/csv/txt).",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"chat":{"type":"string"},"chats":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"label":{"type":"string"},"only_groups":{"type":"boolean"},"only_direct":{"type":"boolean"},"unread_only":{"type":"boolean"},"archived":{"type":"boolean"},"muted_only":{"type":"boolean"},"pinned_only":{"type":"boolean"},"business_only":{"type":"boolean"},"include_empty":{"type":"boolean"},"offset":{"type":"integer"},"hours":{"type":"integer"},"after":{"type":"string"},"before":{"type":"string"},"limit":{"type":"integer"},"fetch_older":{"type":"boolean"},"starred_only":{"type":"boolean"},"msg_type":{"type":"string"},"export_format":{"type":"string","enum":["md","json","jsonl","csv","txt"]}}}`),
+		Description: "Read 1-5 chats (fetch_older pulls deeper history), browse with filters/label/offset, or export (md/json/jsonl/csv/txt/whatsapp/zip).",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"chat":{"type":"string"},"chats":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"label":{"type":"string"},"only_groups":{"type":"boolean"},"only_direct":{"type":"boolean"},"unread_only":{"type":"boolean"},"archived":{"type":"boolean"},"muted_only":{"type":"boolean"},"pinned_only":{"type":"boolean"},"business_only":{"type":"boolean"},"include_empty":{"type":"boolean"},"offset":{"type":"integer"},"hours":{"type":"integer"},"after":{"type":"string"},"before":{"type":"string"},"limit":{"type":"integer"},"fetch_older":{"type":"boolean"},"starred_only":{"type":"boolean"},"msg_type":{"type":"string"},"export_format":{"type":"string","enum":["md","json","jsonl","csv","txt","whatsapp","zip"]}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args chatArgs
@@ -617,7 +617,7 @@ func (s *Service) regChat(srv *sdkmcp.Server) {
 				}
 				label = strings.TrimSpace(args.Label)
 			}
-			res, err := s.db.Export(ctx, db.ExportOptions{
+			expOpt := db.ExportOptions{
 				ChatJIDs:    jids,
 				Format:      ef,
 				AfterTS:     afterTS,
@@ -626,12 +626,35 @@ func (s *Service) regChat(srv *sdkmcp.Server) {
 				StarredOnly: args.StarredOnly,
 				OutputDir:   filepath.Join(s.dataDir, "exports"),
 				Label:       label,
-			})
+				OwnName:     s.ctrl.Status().PushName,
+			}
+			efLow := strings.ToLower(ef)
+			if efLow == "zip" || efLow == "whatsapp_zip" || efLow == "wa_zip" {
+				dlDir := filepath.Join(s.dataDir, "downloads")
+				expOpt.MediaResolver = func(mctx context.Context, m db.Message) (string, error) {
+					cached := wa.CachedMediaPath(dlDir, m)
+					if info, sErr := os.Lstat(cached); sErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+						return cached, nil
+					}
+					if m.MediaDirectPath == "" || len(m.MediaKey) == 0 {
+						return "", fmt.Errorf("no download metadata")
+					}
+					dlCtx, cancel := context.WithTimeout(mctx, 20*time.Second)
+					defer cancel()
+					p, _, dErr := s.ctrl.DownloadMedia(dlCtx, m, dlDir)
+					return p, dErr
+				}
+			}
+			res, err := s.db.Export(ctx, expOpt)
 			if err != nil {
 				return errResult(fmt.Sprintf("Export failed: %v", err)), nil
 			}
-			return textResult(fmt.Sprintf("Exported %d messages (%d chats, %d bytes) as %s -> %s",
-				res.MessageCount, res.ChatCount, res.Bytes, res.Format, res.Path)), nil
+			extra := ""
+			if res.MediaCount > 0 || res.MediaOmitted > 0 {
+				extra = fmt.Sprintf(", %d media attached, %d omitted", res.MediaCount, res.MediaOmitted)
+			}
+			return textResult(fmt.Sprintf("Exported %d messages (%d chats, %d bytes%s) as %s -> %s",
+				res.MessageCount, res.ChatCount, res.Bytes, extra, res.Format, res.Path)), nil
 		}
 
 		if len(targets) == 0 {

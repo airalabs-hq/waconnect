@@ -2847,6 +2847,12 @@ func parseFlexibleDuration(s string) (time.Duration, error) {
 	return d, nil
 }
 
+// CachedMediaPath returns the deterministic local cache path under destDir
+// where DownloadMedia stores a message's attachment.
+func CachedMediaPath(destDir string, msg db.Message) string {
+	return mediaFilePath(destDir, msg.ChatJID, msg.ID, msg.MediaFilename, msg.MediaMime, msg.MsgType)
+}
+
 func mediaFilePath(destDir, chatJID, msgID, filename, mimeType, msgType string) string {
 	chatDir := safePathToken(chatJID, "chat")
 	idTok := safePathToken(msgID, "msg")
