@@ -1075,16 +1075,23 @@ func (d *DB) updateDirEntryInPlaceLocked(jid string, ch Chat) {
 }
 
 // canonicalJIDKey normalizes JID casing and strips :device AD suffixes (e.g.
-// "911111111111:0@S.WHATSAPP.NET" -> "911111111111@s.whatsapp.net").
+// "911111111111:0@S.WHATSAPP.NET" -> "911111111111@s.whatsapp.net") with zero
+// allocations on the common already-canonical fast path.
 func canonicalJIDKey(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if at := strings.IndexByte(s, '@'); at > 0 {
-		user := s[:at]
-		server := s[at+1:]
-		if colon := strings.IndexByte(user, ':'); colon >= 0 {
-			user = user[:colon]
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			s = strings.ToLower(s)
+			break
 		}
-		return user + "@" + server
+	}
+	if at := strings.IndexByte(s, '@'); at > 0 {
+		if colon := strings.IndexByte(s[:at], ':'); colon >= 0 {
+			return s[:colon] + s[at:]
+		}
 	}
 	return s
 }
