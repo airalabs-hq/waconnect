@@ -556,7 +556,7 @@ func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string,
 	if !cli.IsConnected() {
 		return "", fmt.Errorf("whatsapp daemon is disconnected")
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}
@@ -566,7 +566,7 @@ func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string,
 	var waMsg *waE2E.Message
 	var mentionJIDs []string
 	for _, raw := range mentions {
-		if j, pErr := parseTargetJID(m.db.ResolveLID(raw)); pErr == nil && !j.IsEmpty() {
+		if j, pErr := parseTargetJID(m.resolveLID(raw)); pErr == nil && !j.IsEmpty() {
 			if err := m.checkNotBlocked(raw, j.ToNonAD().String()); err != nil {
 				return "", err
 			}
@@ -627,7 +627,7 @@ func (m *Manager) SendReaction(ctx context.Context, chatJID, targetMsgID, emoji 
 	if !cli.IsConnected() {
 		return "", fmt.Errorf("whatsapp daemon is disconnected")
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}
@@ -1314,7 +1314,7 @@ func (m *Manager) syncContacts(cli *whatsmeow.Client) {
 				}
 			}
 			if resolved == lidStr {
-				resolved = m.db.ResolveLID(lidStr)
+				resolved = m.resolveLID(lidStr)
 			}
 		}
 		batch.Contacts = append(batch.Contacts, db.Contact{
@@ -1634,7 +1634,7 @@ func (m *Manager) normalizeJID(ctx context.Context, jid types.JID, localLIDs map
 				return pnStr
 			}
 		}
-		return m.db.ResolveLID(s)
+		return m.resolveLID(s)
 	}
 	return clean.String()
 }

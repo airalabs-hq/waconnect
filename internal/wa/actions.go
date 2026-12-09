@@ -52,7 +52,7 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	if err != nil {
 		return "", err
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}
@@ -237,7 +237,7 @@ func (m *Manager) SendButtonReply(ctx context.Context, chatJID, replyToID, butto
 	if err != nil {
 		return "", err
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}
@@ -353,7 +353,7 @@ func (m *Manager) SendContact(ctx context.Context, chatJID, contactName, contact
 	if err != nil {
 		return "", err
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}
@@ -424,11 +424,11 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatJID, msgID, toChat
 	if err != nil {
 		return "", err
 	}
-	fromTarget, err := parseTargetJID(m.db.ResolveLID(fromChatJID))
+	fromTarget, err := parseTargetJID(m.resolveLID(fromChatJID))
 	if err != nil {
 		return "", err
 	}
-	toTarget, err := parseTargetJID(m.db.ResolveLID(toChatJID))
+	toTarget, err := parseTargetJID(m.resolveLID(toChatJID))
 	if err != nil {
 		return "", err
 	}
@@ -590,7 +590,7 @@ func (m *Manager) SendLocation(ctx context.Context, chatJID string, lat, lon flo
 	if err != nil {
 		return "", err
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}
@@ -626,7 +626,7 @@ func (m *Manager) SendPoll(ctx context.Context, chatJID, question string, option
 	if err != nil {
 		return "", err
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}
@@ -719,7 +719,7 @@ func (m *Manager) VotePoll(ctx context.Context, chatJID, pollMsgID string, optio
 	if err != nil {
 		return "", err
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}
@@ -808,7 +808,7 @@ func (m *Manager) EditMessage(ctx context.Context, chatJID, msgID, newBody strin
 	if err != nil {
 		return "", err
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}
@@ -835,7 +835,7 @@ func (m *Manager) RevokeMessage(ctx context.Context, chatJID, msgID string) (str
 	if err != nil {
 		return "", err
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}
@@ -850,7 +850,7 @@ func (m *Manager) RevokeMessage(ctx context.Context, chatJID, msgID string) (str
 	var resp whatsmeow.SendResponse
 	if target.Server == types.GroupServer && m.db != nil {
 		if orig, _ := m.db.GetMessage(ctx, canonical, msgID); orig != nil && !orig.FromMe && strings.TrimSpace(orig.SenderJID) != "" {
-			if sender, sErr := parseTargetJID(m.db.ResolveLID(orig.SenderJID)); sErr == nil && !sender.IsEmpty() {
+			if sender, sErr := parseTargetJID(m.resolveLID(orig.SenderJID)); sErr == nil && !sender.IsEmpty() {
 				revokeMsg := cli.BuildRevoke(target, sender, msgID)
 				resp, err = cli.SendMessage(ctx, target, revokeMsg)
 				if err != nil {
@@ -1263,7 +1263,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 	case "call_reject":
 		chatFilter := ""
 		if strings.TrimSpace(req.ChatJID) != "" {
-			if t, pErr := parseTargetJID(m.db.ResolveLID(req.ChatJID)); pErr == nil {
+			if t, pErr := parseTargetJID(m.resolveLID(req.ChatJID)); pErr == nil {
 				chatFilter = t.ToNonAD().String()
 			}
 		}
@@ -1303,7 +1303,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		return fmt.Sprintf("Rejected incoming call %s from %s", callID, callFrom.ToNonAD().String()), nil
 	}
 
-	target, err := parseTargetJID(m.db.ResolveLID(req.ChatJID))
+	target, err := parseTargetJID(m.resolveLID(req.ChatJID))
 	if err != nil {
 		return "", err
 	}
@@ -1318,7 +1318,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		if read && strings.TrimSpace(req.MessageID) != "" {
 			sender := target
 			if s := strings.TrimSpace(req.SenderJID); s != "" {
-				if sj, sErr := parseTargetJID(m.db.ResolveLID(s)); sErr == nil {
+				if sj, sErr := parseTargetJID(m.resolveLID(s)); sErr == nil {
 					sender = sj
 				}
 			}
@@ -1341,12 +1341,12 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		}
 		sender := target
 		if s := strings.TrimSpace(req.SenderJID); s != "" {
-			if sj, sErr := parseTargetJID(m.db.ResolveLID(s)); sErr == nil {
+			if sj, sErr := parseTargetJID(m.resolveLID(s)); sErr == nil {
 				sender = sj
 			}
 		} else if m.db != nil {
 			if orig, _ := m.db.GetMessage(ctx, canonical, msgID); orig != nil && orig.SenderJID != "" {
-				if sj, sErr := parseTargetJID(m.db.ResolveLID(orig.SenderJID)); sErr == nil {
+				if sj, sErr := parseTargetJID(m.resolveLID(orig.SenderJID)); sErr == nil {
 					sender = sj
 				}
 			}
@@ -1417,7 +1417,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			sender = cli.Store.ID.ToNonAD()
 		}
 		if s := strings.TrimSpace(req.SenderJID); s != "" {
-			if sj, sErr := parseTargetJID(m.db.ResolveLID(s)); sErr == nil {
+			if sj, sErr := parseTargetJID(m.resolveLID(s)); sErr == nil {
 				sender = sj
 			}
 		}
@@ -1612,7 +1612,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 				if latest.FromMe {
 					sender = cli.Store.ID.ToNonAD()
 				} else if latest.SenderJID != "" {
-					if sj, sErr := parseTargetJID(m.db.ResolveLID(latest.SenderJID)); sErr == nil {
+					if sj, sErr := parseTargetJID(m.resolveLID(latest.SenderJID)); sErr == nil {
 						sender = sj
 					}
 				}
@@ -1751,7 +1751,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 				msgTS = orig.Timestamp
 				fromMe = orig.FromMe
 				if orig.SenderJID != "" {
-					if sj, sErr := parseTargetJID(m.db.ResolveLID(orig.SenderJID)); sErr == nil {
+					if sj, sErr := parseTargetJID(m.resolveLID(orig.SenderJID)); sErr == nil {
 						sender = sj
 					}
 				}
@@ -2008,6 +2008,9 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 		if err != nil {
 			return "", fmt.Errorf("group_preview_invite failed: %w", err)
 		}
+		if err := m.checkNotBlocked(gi.JID.ToNonAD().String()); err != nil {
+			return "", err
+		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "Invite preview: %s (%s) | %d participants | announce_only=%v locked=%v",
 			gi.Name, gi.JID.ToNonAD().String(), len(gi.Participants), gi.IsAnnounce, gi.IsLocked)
@@ -2021,9 +2024,19 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 		if code == "" {
 			return "", fmt.Errorf("invite_link is required for group_join")
 		}
+		if gi, gErr := cli.GetGroupInfoFromLink(ctx, code); gErr == nil && gi != nil {
+			if err := m.checkNotBlocked(gi.JID.ToNonAD().String()); err != nil {
+				return "", err
+			}
+		}
 		gid, err := cli.JoinGroupWithLink(ctx, code)
 		if err != nil {
 			return "", fmt.Errorf("group_join failed: %w", err)
+		}
+		if !gid.IsEmpty() {
+			if err := m.checkNotBlocked(gid.ToNonAD().String()); err != nil {
+				return "", err
+			}
 		}
 		if m.db != nil && !gid.IsEmpty() {
 			_ = m.db.UpsertChats(ctx, []db.Chat{{JID: gid.ToNonAD().String(), IsGroup: true, UnreadCount: -1}})
@@ -2031,7 +2044,7 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 		return fmt.Sprintf("Joined group %s", gid.ToNonAD().String()), nil
 	}
 
-	target, err := parseTargetJID(m.db.ResolveLID(req.GroupJID))
+	target, err := parseTargetJID(m.resolveLID(req.GroupJID))
 	if err != nil {
 		return "", err
 	}
@@ -2442,13 +2455,12 @@ func (m *Manager) ManageChannel(ctx context.Context, req ManageChannelReq) (stri
 		if err != nil {
 			return "", fmt.Errorf("channel_list failed: %w", err)
 		}
-		if len(list) == 0 {
-			return "No subscribed WhatsApp Channels.", nil
-		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "Subscribed Channels (%d):", len(list))
+		var visible []string
 		for _, ch := range list {
 			if ch == nil {
+				continue
+			}
+			if m.db != nil && m.db.IsBlocked(ch.ID.ToNonAD().String()) {
 				continue
 			}
 			role := "subscriber"
@@ -2461,8 +2473,16 @@ func (m *Manager) ManageChannel(ctx context.Context, req ManageChannelReq) (stri
 					mute = ", muted"
 				}
 			}
-			fmt.Fprintf(&b, "\n- %s (%s) [%s%s, %d subscribers]",
-				firstNonEmpty(ch.ThreadMeta.Name.Text, ch.ID.String()), ch.ID.String(), role, mute, ch.ThreadMeta.SubscriberCount)
+			visible = append(visible, fmt.Sprintf("\n- %s (%s) [%s%s, %d subscribers]",
+				firstNonEmpty(ch.ThreadMeta.Name.Text, ch.ID.String()), ch.ID.String(), role, mute, ch.ThreadMeta.SubscriberCount))
+		}
+		if len(visible) == 0 {
+			return "No subscribed WhatsApp Channels.", nil
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Subscribed Channels (%d):", len(visible))
+		for _, ln := range visible {
+			b.WriteString(ln)
 		}
 		return b.String(), nil
 
@@ -2474,6 +2494,9 @@ func (m *Manager) ManageChannel(ctx context.Context, req ManageChannelReq) (stri
 		meta, err := cli.GetNewsletterInfoWithInvite(ctx, code)
 		if err != nil {
 			return "", fmt.Errorf("channel_preview failed: %w", err)
+		}
+		if err := m.checkNotBlocked(meta.ID.ToNonAD().String()); err != nil {
+			return "", err
 		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "Channel preview: %s (%s) | %d subscribers",
@@ -2513,6 +2536,9 @@ func (m *Manager) ManageChannel(ctx context.Context, req ManageChannelReq) (stri
 		chanJID = meta.ID.ToNonAD()
 	} else {
 		return "", fmt.Errorf("chat (<id>@newsletter) or invite_link is required for %s", action)
+	}
+	if err := m.checkNotBlocked(req.ChannelJID, chanJID.String()); err != nil {
+		return "", err
 	}
 
 	switch action {
@@ -2721,7 +2747,7 @@ func (m *Manager) FetchOlderHistory(ctx context.Context, chatJID string, count i
 	if m.db == nil {
 		return 0, fmt.Errorf("local message store unavailable")
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return 0, err
 	}
@@ -2788,7 +2814,7 @@ func (m *Manager) parseParticipants(raw []string) ([]types.JID, error) {
 		if r == "" {
 			continue
 		}
-		jid, err := parseTargetJID(m.db.ResolveLID(r))
+		jid, err := parseTargetJID(m.resolveLID(r))
 		if err != nil {
 			return nil, fmt.Errorf("invalid participant %q: %w", r, err)
 		}

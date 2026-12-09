@@ -29,7 +29,7 @@ func (m *Manager) SendEvent(ctx context.Context, chatJID, name, description, sta
 	if err != nil {
 		return "", err
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}
@@ -119,7 +119,7 @@ func (m *Manager) RespondEvent(ctx context.Context, chatJID, eventMsgID, respons
 	if err != nil {
 		return "", err
 	}
-	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
+	target, err := parseTargetJID(m.resolveLID(chatJID))
 	if err != nil {
 		return "", err
 	}

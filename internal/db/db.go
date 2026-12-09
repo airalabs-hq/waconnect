@@ -1948,6 +1948,16 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 			_ = fullStmt.Close()
 			return err
 		}
+		bizStmt, err := tx.PrepareContext(ctx, `
+			UPDATE chats SET is_business = 1, updated_at = ?
+			WHERE jid = ? AND is_group = 0
+		`)
+		if err != nil {
+			_ = cStmt.Close()
+			_ = fullStmt.Close()
+			_ = fallbackStmt.Close()
+			return err
+		}
 		for _, c := range b.Contacts {
 			if strings.TrimSpace(c.JID) == "" {
 				continue
@@ -1956,7 +1966,11 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 				_ = cStmt.Close()
 				_ = fullStmt.Close()
 				_ = fallbackStmt.Close()
+				_ = bizStmt.Close()
 				return err
+			}
+			if c.BusinessName != "" {
+				_, _ = bizStmt.ExecContext(ctx, now, c.JID)
 			}
 			if c.FullName != "" {
 				_, _ = fullStmt.ExecContext(ctx, c.FullName, now, c.JID)
@@ -1967,6 +1981,7 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 		_ = cStmt.Close()
 		_ = fullStmt.Close()
 		_ = fallbackStmt.Close()
+		_ = bizStmt.Close()
 	}
 
 	var updatedCounts map[string]int
@@ -2835,7 +2850,11 @@ func (d *DB) SetLabelAssociation(ctx context.Context, labelID, chatJID, msgID st
 func (d *DB) ListLabels(ctx context.Context) ([]Label, error) {
 	rows, err := d.r.QueryContext(ctx, `
 		SELECT l.id, l.name, l.color,
-		       (SELECT COUNT(DISTINCT la.chat_jid) FROM label_associations la WHERE la.label_id = l.id AND la.msg_id = '') AS chat_cnt
+		       (SELECT COUNT(DISTINCT la.chat_jid) FROM label_associations la
+		        WHERE la.label_id = l.id AND la.msg_id = ''
+		          AND la.chat_jid NOT IN (SELECT jid FROM blocked_chats)
+		          AND NOT EXISTS (SELECT 1 FROM lid_map lm WHERE lm.lid = la.chat_jid AND lm.phone_jid IN (SELECT jid FROM blocked_chats))
+		       ) AS chat_cnt
 		FROM labels l
 		WHERE l.deleted = 0
 		ORDER BY l.name ASC, l.id ASC
@@ -3928,7 +3947,10 @@ func (d *DB) ResolveContact(ctx context.Context, query string, limit int) ([]Con
 	rows, err := d.r.QueryContext(ctx, `
 		SELECT jid, phone, lid, full_name, push_name, business_name
 		FROM contacts
-		WHERE full_name LIKE ? OR push_name LIKE ? OR business_name LIKE ? OR phone LIKE ? OR jid LIKE ? OR lid LIKE ?
+		WHERE (full_name LIKE ? OR push_name LIKE ? OR business_name LIKE ? OR phone LIKE ? OR jid LIKE ? OR lid LIKE ?)
+		  AND jid NOT IN (SELECT jid FROM blocked_chats)
+		  AND (lid = '' OR lid NOT IN (SELECT jid FROM blocked_chats))
+		  AND NOT EXISTS (SELECT 1 FROM lid_map lm WHERE lm.lid = contacts.jid AND lm.phone_jid IN (SELECT jid FROM blocked_chats))
 		ORDER BY (CASE WHEN full_name != '' THEN 0 ELSE 1 END), updated_at DESC
 		LIMIT ?
 	`, like, like, like, phoneLike, like, like, limit)
@@ -3943,7 +3965,7 @@ func (d *DB) ResolveContact(ctx context.Context, query string, limit int) ([]Con
 			_ = rows.Close()
 			return nil, err
 		}
-		if d.IsBlocked(c.JID) {
+		if d.IsBlocked(c.JID) || (c.LID != "" && d.IsBlocked(c.LID)) {
 			continue
 		}
 		seen[c.JID] = true
@@ -3953,13 +3975,16 @@ func (d *DB) ResolveContact(ctx context.Context, query string, limit int) ([]Con
 
 	cRows, err := d.r.QueryContext(ctx, `
 		SELECT jid, phone, lid, name FROM chats
-		WHERE (name LIKE ? OR phone LIKE ? OR jid LIKE ?) AND blocked = 0
+		WHERE (name LIKE ? OR phone LIKE ? OR jid LIKE ?)
+		  AND blocked = 0
+		  AND jid NOT IN (SELECT jid FROM blocked_chats)
+		  AND (lid = '' OR lid NOT IN (SELECT jid FROM blocked_chats))
 		ORDER BY last_message_at DESC LIMIT ?
 	`, like, phoneLike, like, limit)
 	if err == nil {
 		for cRows.Next() {
 			var jid, phone, lid, name string
-			if err := cRows.Scan(&jid, &phone, &lid, &name); err == nil && !seen[jid] && !d.IsBlocked(jid) {
+			if err := cRows.Scan(&jid, &phone, &lid, &name); err == nil && !seen[jid] && !d.IsBlocked(jid) && (lid == "" || !d.IsBlocked(lid)) {
 				seen[jid] = true
 				out = append(out, Contact{JID: jid, Phone: phone, LID: lid, FullName: name})
 				if len(out) >= limit {

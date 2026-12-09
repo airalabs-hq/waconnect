@@ -1078,3 +1078,61 @@ func TestV12FirewallPersistencePaginationDuplicateUnreadAndLikeFallback(t *testi
 		t.Fatalf("SearchMessages LIKE fallback failed: hits=%+v err=%v", fbHits, err)
 	}
 }
+
+func TestLabelsAndResolveContactFirewallAndBusinessPersistence(t *testing.T) {
+	ctx := context.Background()
+	dbPath := t.TempDir() + "/waconnect.db"
+	d, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+
+	okJID := "919800112233@s.whatsapp.net"
+	blkJID := "919800998877@s.whatsapp.net"
+	_ = d.UpsertBatch(ctx, db.Batch{
+		Chats: []db.Chat{
+			{JID: okJID, Name: "Visible Corp", Phone: "919800112233", LastMessageAt: now},
+			{JID: blkJID, Name: "Hidden Corp", Phone: "919800998877", LastMessageAt: now},
+		},
+		Contacts: []db.Contact{
+			{JID: okJID, Phone: "919800112233", FullName: "Visible Corp", BusinessName: "Visible Corp Pvt Ltd"},
+		},
+	})
+	_ = d.SetChatBlocked(ctx, blkJID, true)
+	_ = d.UpsertLID(ctx, "555444@lid", blkJID)
+
+	// 1. ListLabels MUST NOT count blocked chats or their LID aliases in ChatCount.
+	_ = d.UpsertLabel(ctx, db.Label{ID: "1", Name: "VIP"})
+	_ = d.SetLabelAssociation(ctx, "1", okJID, "", true)
+	_ = d.SetLabelAssociation(ctx, "1", blkJID, "", true)
+	_ = d.SetLabelAssociation(ctx, "1", "555444@lid", "", true)
+	lbls, err := d.ListLabels(ctx)
+	if err != nil || len(lbls) != 1 || lbls[0].ChatCount != 1 {
+		t.Fatalf("expected ListLabels ChatCount=1 (excluding blocked & LID alias), got %+v err=%v", lbls, err)
+	}
+
+	// 2. ResolveContact MUST NOT be truncated by a flood of blocked contacts AND must hide LID-blocked contacts.
+	for i := 0; i < 20; i++ {
+		bj := fmt.Sprintf("91990000%04d@s.whatsapp.net", i)
+		_ = d.UpsertContact(ctx, db.Contact{JID: bj, Phone: fmt.Sprintf("91990000%04d", i), FullName: "Corp Flood"})
+		_ = d.SetChatBlocked(ctx, bj, true)
+	}
+	_ = d.UpsertContact(ctx, db.Contact{JID: "555444@lid", LID: "555444@lid", FullName: "Corp LID Hidden"})
+	cts, err := d.ResolveContact(ctx, "Corp", 5)
+	if err != nil || len(cts) != 1 || cts[0].JID != okJID {
+		t.Fatalf("expected ResolveContact to return only Visible Corp without truncation, got %+v err=%v", cts, err)
+	}
+
+	// 3. BusinessName persisted chats.is_business = 1 in SQLite across DB reopen.
+	_ = d.Close()
+	d2, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d2.Close() }()
+	ch, err := d2.GetChat(ctx, okJID)
+	if err != nil || ch == nil || !ch.IsBusiness {
+		t.Fatalf("expected IsBusiness=true persisted in SQLite across reopen, got %+v err=%v", ch, err)
+	}
+}
