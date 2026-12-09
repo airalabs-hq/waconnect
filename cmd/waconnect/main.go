@@ -54,6 +54,8 @@ func main() {
 		err = cmdEvents(args)
 	case "profiles":
 		err = cmdProfiles(args)
+	case "calls":
+		err = cmdCalls(args)
 	case "stdio":
 		err = cmdStdio(args)
 	case "serve":
@@ -86,6 +88,7 @@ Usage:
   waconnect firewall <cmd>    Manage privacy firewall (list, block <chat>, unblock <chat>)
   waconnect schedule <cmd>    Manage scheduled messages (list, add, cancel <id>)
   waconnect autoreply <cmd>   Manage local auto-reply rules (list, add, enable, disable, delete)
+  waconnect calls [flags]     List recorded WhatsApp voice/video calls (--chat, --limit, --json)
   waconnect events [flags]    Stream live WhatsApp events over local SSE (/events)
   waconnect profiles [flags]  List configured WhatsApp account profiles (--profile <name>)
   waconnect stdio [flags]     Self-healing stdio-to-HTTP MCP proxy shim
@@ -964,6 +967,67 @@ func cmdAutoReply(args []string) error {
 	default:
 		return fmt.Errorf("unknown autoreply action %q (expected list, add, enable, disable, or delete)", action)
 	}
+}
+
+func cmdCalls(args []string) error {
+	fs := flag.NewFlagSet("calls", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory")
+	profile := fs.String("profile", "", "Account profile name")
+	chat := fs.String("chat", "", "Optional contact name, phone, or JID filter")
+	limit := fs.Int("limit", 25, "Max recordings to show")
+	jsonOut := fs.Bool("json", false, "Output JSON")
+	_ = fs.Parse(args)
+
+	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, "")
+	if err != nil {
+		return err
+	}
+	database, err := db.Open(cfg.AppDBPath())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = database.Close() }()
+
+	var filterJID string
+	if c := strings.TrimSpace(*chat); c != "" {
+		exact, cands := database.ResolveChat(c)
+		if exact != nil {
+			filterJID = exact.JID
+		} else if len(cands) > 0 {
+			return fmt.Errorf("ambiguous chat %q — pass exact JID or fuller name", c)
+		} else {
+			filterJID = c
+		}
+	}
+	recs, err := database.ListCallRecordings(context.Background(), filterJID, *limit)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return json.NewEncoder(os.Stdout).Encode(recs)
+	}
+	fmt.Printf("Recorded WhatsApp calls (%d):\n", len(recs))
+	for _, r := range recs {
+		label := r.ChatJID
+		if r.ChatName != "" && r.ChatName != r.ChatJID {
+			label = r.ChatName + " (" + r.ChatJID + ")"
+		}
+		artifact := r.MuxedPath
+		if artifact == "" {
+			artifact = r.AudioPath
+		}
+		if artifact == "" {
+			artifact = r.VideoPath
+		}
+		fmt.Printf("  - %s [%s] %s %s %ds | %s | %s -> %s\n",
+			r.CallID, r.Status, r.Direction, r.MediaType, r.DurationSec,
+			time.Unix(r.StartedAt, 0).Local().Format("2006-01-02 15:04"), label, artifact)
+	}
+	return nil
 }
 
 func cmdEvents(args []string) error {

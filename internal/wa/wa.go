@@ -16,6 +16,7 @@ import (
 	"time"
 
 	qrcode "github.com/skip2/go-qrcode"
+	"github.com/rotsch-repos/agentcaller"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -147,6 +148,7 @@ type Controller interface {
 	ManageChat(ctx context.Context, req ManageChatReq) (string, error)
 	ManageGroup(ctx context.Context, req ManageGroupReq) (string, error)
 	ManageChannel(ctx context.Context, req ManageChannelReq) (string, error)
+	ManageCall(ctx context.Context, req CallReq) (string, error)
 	PostStatus(ctx context.Context, text, filePath, caption, mediaType string) (string, error)
 	FetchOlderHistory(ctx context.Context, chatJID string, count int) (int, error)
 	Status() StatusSnapshot
@@ -165,6 +167,10 @@ type Manager struct {
 	mu          sync.RWMutex
 	sessionDB   *sql.DB
 	client      *whatsmeow.Client
+	voipClient  *agentcaller.Client
+	voipMu      sync.Mutex
+	voipCalls   map[string]*voipCallState
+	autoRecord  atomic.Bool
 	state       string
 	pushName    string
 	qrCode      string
@@ -192,7 +198,7 @@ func NewManager(sessionDBPath string, database *db.DB, logger *log.Logger) *Mana
 		logger = log.Default()
 	}
 	bCtx, bCancel := context.WithCancel(context.Background())
-	return &Manager{
+	m := &Manager{
 		sessionDBPath: sessionDBPath,
 		db:            database,
 		logger:        logger,
@@ -201,7 +207,10 @@ func NewManager(sessionDBPath string, database *db.DB, logger *log.Logger) *Mana
 		baseCtx:       bCtx,
 		baseCancel:    bCancel,
 		activeCalls:   make(map[string]activeCall),
+		voipCalls:     make(map[string]*voipCallState),
 	}
+	m.autoRecord.Store(true)
+	return m
 }
 
 func (m *Manager) lifecycleCtx() context.Context {
@@ -294,6 +303,7 @@ func (m *Manager) openClientLocked(ctx context.Context) error {
 	}
 	cli := whatsmeow.NewClient(dev, waLog.Noop)
 	cli.AddEventHandler(m.handleEvent)
+	m.initVoIPLocked(cli)
 	m.sessionDB, m.client = sDB, cli
 	if dev != nil {
 		m.pushName = dev.PushName
@@ -462,6 +472,7 @@ func (m *Manager) ResetSession(ctx context.Context, restartQR bool) error {
 	oldCli := m.client
 	oldDB := m.sessionDB
 	m.client = nil
+	m.voipClient = nil
 	m.sessionDB = nil
 	m.qrCode, m.qrPNG, m.qrASCII, m.pairingCode, m.lastError, m.pushName = "", nil, "", "", "", ""
 	m.state, m.updatedAt = "disconnected", time.Now().Unix()
@@ -699,9 +710,11 @@ func buildReplyContextInfo(chat, ownJID types.JID, replyToID string, orig *db.Me
 }
 
 func (m *Manager) Close() {
+	m.closeAllVoIPCalls()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.closed = true
+	m.voipClient = nil
 	if m.baseCancel != nil {
 		m.baseCancel()
 	}

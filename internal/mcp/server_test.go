@@ -185,6 +185,13 @@ func (m *mockWA) ManageChannel(_ context.Context, req wa.ManageChannelReq) (stri
 	return "ok:" + req.Action, nil
 }
 
+func (m *mockWA) ManageCall(_ context.Context, req wa.CallReq) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.actions = append(m.actions, "manage_call:"+req.Action+":"+req.ChatJID)
+	return "ok:call:" + req.Action, nil
+}
+
 func (m *mockWA) PostStatus(_ context.Context, text, filePath, _, _ string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -363,8 +370,8 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 		t.Fatalf("expected 4 tools for read_only, got %d (err=%v): %v", len(roTools), err, roTools)
 	}
 	fullTools, err := mcp.ListTools(ctx, ts.URL+"/mcp", tokens.Full)
-	if err != nil || len(fullTools) != 8 {
-		t.Fatalf("expected 8 tools for full, got %d (err=%v): %v", len(fullTools), err, fullTools)
+	if err != nil || len(fullTools) != 9 {
+		t.Fatalf("expected 9 tools for full, got %d (err=%v): %v", len(fullTools), err, fullTools)
 	}
 	statusRes, err := mcp.ReadResource(ctx, ts.URL+"/mcp", tokens.Full, "whatsapp://status")
 	if err != nil || !strings.Contains(statusRes, `"state"`) {
@@ -531,8 +538,8 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	if len(lines) != 2 || !strings.Contains(lines[1], "wa_brief") || !strings.Contains(lines[1], "wa_chat") {
 		t.Fatalf("unexpected stdio output: %s", stdoutBuf.String())
 	}
-	if len(lines[1]) >= 7200 {
-		t.Fatalf("expected compact 8-tool tools/list < 7200B, got %dB:\n%s", len(lines[1]), lines[1])
+	if len(lines[1]) >= 8400 {
+		t.Fatalf("expected compact 9-tool tools/list < 8400B, got %dB:\n%s", len(lines[1]), lines[1])
 	}
 }
 
@@ -1497,6 +1504,88 @@ func TestV20PhoneParityToolsAndRendering(t *testing.T) {
 	})
 	if err != nil || arRes.IsError || !strings.Contains(extractText(arRes), "cooldown=86400s") {
 		t.Fatalf("expected 1d cooldown=86400s, got err=%v body=%s", err, extractText(arRes))
+	}
+}
+
+func TestV20CallToolFirewallRateLimitAndTranscription(t *testing.T) {
+	ctx := context.Background()
+	ts, d, mock, tokens := setupTestServer(t, true)
+	now := time.Now().Unix()
+	peer := "919876541234@s.whatsapp.net"
+	blk := "919876549999@s.whatsapp.net"
+	_ = d.UpsertChats(ctx, []db.Chat{
+		{JID: peer, Name: "Karthik", Phone: "919876541234", LastMessageAt: now},
+		{JID: blk, Name: "BlockedPeer", Phone: "919876549999", LastMessageAt: now},
+	})
+	_ = d.SetChatBlocked(ctx, blk, true)
+
+	// 1. Calling a blocked contact is hidden by name AND refused by JID/phone via privacy firewall.
+	rBlkName, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_call", map[string]any{
+		"action": "call", "chat": "BlockedPeer",
+	})
+	if err != nil || rBlkName == nil || !rBlkName.IsError {
+		t.Fatalf("expected blocked contact name hidden/refused on wa_call, got err=%v body=%s", err, extractText(rBlkName))
+	}
+	rBlkJID, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_call", map[string]any{
+		"action": "call", "chat": "919876549999",
+	})
+	if err != nil || rBlkJID == nil || !rBlkJID.IsError || !strings.Contains(extractText(rBlkJID), "privacy firewall") {
+		t.Fatalf("expected firewall refusal on wa_call(blocked phone), got err=%v body=%s", err, extractText(rBlkJID))
+	}
+
+	// 2. Outbound call succeeds and rate-limits immediate second outbound call.
+	r1, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_call", map[string]any{
+		"action": "call", "chat": "Karthik", "video": true,
+	})
+	if err != nil || r1.IsError {
+		t.Fatalf("first wa_call failed: err=%v body=%s", err, extractText(r1))
+	}
+	r2, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_call", map[string]any{
+		"action": "call", "chat": "Karthik",
+	})
+	if err != nil || r2 == nil || !r2.IsError || !strings.Contains(extractText(r2), "rate limited") {
+		t.Fatalf("expected immediate second outbound call rate limited, got err=%v body=%s", err, extractText(r2))
+	}
+
+	// 3. Call controls (status, record, play, video, react, link, hangup) route cleanly.
+	for _, tc := range []map[string]any{
+		{"action": "status"},
+		{"action": "record", "auto_record": true},
+		{"action": "play", "speak": "Hello from waconnect"},
+		{"action": "video", "video_action": "start"},
+		{"action": "react", "emoji": "👍"},
+		{"action": "link", "video": true},
+		{"action": "hangup"},
+	} {
+		res, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_call", tc)
+		if err != nil || res == nil || res.IsError {
+			t.Fatalf("wa_call(%v) failed: err=%v body=%s", tc["action"], err, extractText(res))
+		}
+	}
+	mock.mu.Lock()
+	joined := strings.Join(mock.actions, " | ")
+	mock.mu.Unlock()
+	if !strings.Contains(joined, "manage_call:call:"+peer) || !strings.Contains(joined, "manage_call:link:") {
+		t.Fatalf("missing call dispatches in mock.actions: %s", joined)
+	}
+
+	// 4. Call recording local transcription with OTP redaction.
+	wavPath := filepath.Join(t.TempDir(), "call_tx.wav")
+	_ = os.WriteFile(wavPath, []byte("RIFFmockwav"), 0o600)
+	_ = d.UpsertCallRecording(ctx, db.CallRecording{
+		CallID: "call_tx_1", ChatJID: peer, ChatName: "Karthik", Direction: "outbound", MediaType: "voice",
+		StartedAt: now - 20, EndedAt: now, DurationSec: 20, AudioPath: wavPath, Status: "ended",
+	})
+	t.Setenv("WACONNECT_TRANSCRIBE_CMD", `sh -c "printf 'Meeting confirmed, verification code 445566'" -- {file}`)
+	txRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_call", map[string]any{
+		"action": "recordings", "call_id": "call_tx_1", "transcribe": true,
+	})
+	if err != nil || txRes.IsError {
+		t.Fatalf("wa_call recordings transcribe failed: err=%v body=%s", err, extractText(txRes))
+	}
+	txBody := extractText(txRes)
+	if !strings.Contains(txBody, "Meeting confirmed") || !strings.Contains(txBody, "[REDACTED_OTP]") || strings.Contains(txBody, "445566") {
+		t.Fatalf("expected OTP-redacted transcript, got: %s", txBody)
 	}
 }
 
