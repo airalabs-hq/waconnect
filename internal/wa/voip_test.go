@@ -283,6 +283,86 @@ func TestVoIPMidCallFirewallZeroFrameCleanupAndTTSValidation(t *testing.T) {
 	}
 }
 
+func TestVoIPRecordingLifecycleStopRestartTerminalGuardAndVideoSpan(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	appDB, err := db.Open(filepath.Join(dir, "waconnect.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = appDB.Close() }()
+	mgr := NewManager(filepath.Join(dir, "whatsapp_session.db"), appDB, nil)
+	peer := "919876112233@s.whatsapp.net"
+
+	// 1. Terminal status guard: ended recording cannot be downgraded back to recording.
+	_ = appDB.UpsertCallRecording(ctx, db.CallRecording{CallID: "term_1", ChatJID: peer, Direction: "outbound", Status: "ended", AudioPath: "/tmp/ok.wav"})
+	_ = appDB.UpsertCallRecording(ctx, db.CallRecording{CallID: "term_1", ChatJID: peer, Direction: "outbound", Status: "recording"})
+	if got, _ := appDB.GetCallRecording(ctx, "term_1"); got == nil || got.Status != "ended" {
+		t.Fatalf("expected terminal status='ended' preserved, got %+v", got)
+	}
+
+	// 2. Mid-call stop preserves muxedPath across subsequent finalizeVoIPCallWithTimeout.
+	stMux := &voipCallState{
+		callID: "mux_1", chatJID: peer, direction: "outbound", mediaType: "video",
+		startedAt: time.Now().Add(-5 * time.Second), hadRecordingRow: true,
+		audioPath: "/tmp/a.wav", videoPath: "/tmp/a.h264", muxedPath: "/tmp/a.mp4",
+	}
+	ap, vp, mp := mgr.stopCallRecording(stMux, 5*time.Second)
+	if ap != "/tmp/a.wav" || vp != "/tmp/a.h264" || mp != "/tmp/a.mp4" {
+		t.Fatalf("expected stopCallRecording to preserve muxedPath, got ap=%q vp=%q mp=%q", ap, vp, mp)
+	}
+	mgr.finalizeVoIPCallWithTimeout(stMux, "hangup", 5*time.Second)
+	if got, _ := appDB.GetCallRecording(ctx, "mux_1"); got == nil || got.Status != "ended" || got.MuxedPath != "/tmp/a.mp4" {
+		t.Fatalf("expected finalized DB row with status=ended and muxed_path, got %+v", got)
+	}
+
+	// 3. Finalizing a call with a DB row but 0 recorded frames deletes the stale row.
+	_ = appDB.UpsertCallRecording(ctx, db.CallRecording{CallID: "empty_1", ChatJID: peer, Direction: "inbound", Status: "recording"})
+	stEmpty := &voipCallState{callID: "empty_1", chatJID: peer, direction: "inbound", startedAt: time.Now(), hadRecordingRow: true}
+	mgr.finalizeVoIPCallWithTimeout(stEmpty, "hangup", 5*time.Second)
+	if got, _ := appDB.GetCallRecording(ctx, "empty_1"); got != nil {
+		t.Fatalf("expected empty 0-frame call recording row deleted on finalize, got %+v", got)
+	}
+
+	// 4. playAudioFileIntoCall on an ended call rejects playback and cleans up temp WAV.
+	tmpWav := filepath.Join(dir, "tmp_tts.wav")
+	rWav, err := newDualTrackWAVRecorder(tmpWav)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rWav.WriteFrame(make([]float32, agentcaller.FrameSamples))
+	_ = rWav.Close()
+	if err := mgr.playAudioFileIntoCall(stEmpty, tmpWav, true); err == nil {
+		t.Fatal("expected playAudioFileIntoCall to fail on ended call")
+	}
+	if _, err := os.Stat(tmpWav); !os.IsNotExist(err) {
+		t.Fatalf("expected temp WAV cleaned up on ended call playback error, stat err=%v", err)
+	}
+
+	// 5. Unique segment filenames on stop->restart.
+	stSeq := &voipCallState{callID: "seg_1", startedAt: time.Unix(1700000000, 0), recSeq: 1}
+	b1 := stSeq.recordingBaseNameLocked()
+	stSeq.recSeq = 2
+	b2 := stSeq.recordingBaseNameLocked()
+	if b1 == b2 || !strings.HasSuffix(b2, "_2") {
+		t.Fatalf("expected distinct recording base names, got %q vs %q", b1, b2)
+	}
+
+	// 6. countingVideoRecorder tracks actual video frame span independently of call start.
+	vr, err := newCountingVideoRecorder(filepath.Join(dir, "span.h264"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nal := []byte{0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e}
+	_ = vr.WriteVideo(nal)
+	time.Sleep(30 * time.Millisecond)
+	_ = vr.WriteVideo(nal)
+	_ = vr.Close()
+	if sp := vr.SpanSeconds(); sp < 0.02 {
+		t.Fatalf("expected video span >= 0.02s, got %.4fs", sp)
+	}
+}
+
 func TestSynthesizeSpeechTo16kWAV(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("native macOS say TTS test only runs on darwin")

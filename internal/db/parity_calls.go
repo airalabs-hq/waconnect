@@ -267,7 +267,7 @@ func (d *DB) UpsertCallRecording(ctx context.Context, rec CallRecording) error {
 			video_path = CASE WHEN excluded.video_path != '' THEN excluded.video_path ELSE call_recordings.video_path END,
 			muxed_path = CASE WHEN excluded.muxed_path != '' THEN excluded.muxed_path ELSE call_recordings.muxed_path END,
 			transcript = CASE WHEN excluded.transcript != '' THEN excluded.transcript ELSE call_recordings.transcript END,
-			status = CASE WHEN excluded.status != '' THEN excluded.status ELSE call_recordings.status END
+			status = CASE WHEN call_recordings.status IN ('ended', 'rejected') THEN call_recordings.status WHEN excluded.status != '' THEN excluded.status ELSE call_recordings.status END
 	`, rec.CallID, rec.ChatJID, rec.ChatName, rec.Direction, rec.MediaType, rec.StartedAt, rec.EndedAt,
 		rec.DurationSec, rec.AudioPath, rec.VideoPath, rec.MuxedPath, rec.Transcript, rec.Status)
 	return err
