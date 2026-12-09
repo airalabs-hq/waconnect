@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -40,10 +41,14 @@ type DB struct {
 	stmtChatSummary     *sql.Stmt
 	stmtRecentMedia     *sql.Stmt
 
-	mu            sync.RWMutex
-	fwStampPath   string
-	lastFWStamp   string
-	blocked       map[string]bool
+	mu             sync.RWMutex
+	fwStampMu      sync.Mutex
+	fwStampPath    string
+	lastFWStamp    string
+	lastFWModNano  int64
+	lastFWSize     int64
+	lastFWStatNano atomic.Int64
+	blocked        map[string]bool
 	lids          map[string]string
 	chatsByJID    map[string]Chat
 	contactsByJID map[string]Contact
@@ -894,26 +899,69 @@ func (d *DB) rebuildDirIndexLocked() {
 	d.dirExactName = exact
 }
 
+// canonicalJIDKey normalizes JID casing and strips :device AD suffixes (e.g.
+// "911111111111:0@S.WHATSAPP.NET" -> "911111111111@s.whatsapp.net").
+func canonicalJIDKey(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if at := strings.IndexByte(s, '@'); at > 0 {
+		user := s[:at]
+		server := s[at+1:]
+		if colon := strings.IndexByte(user, ':'); colon >= 0 {
+			user = user[:colon]
+		}
+		return user + "@" + server
+	}
+	return s
+}
+
 // ResolveLID resolves @lid JIDs in O(1) from the in-memory cache.
 func (d *DB) ResolveLID(jid string) string {
-	jid = strings.TrimSpace(jid)
-	if !strings.HasSuffix(jid, "@lid") {
-		return jid
+	trimmed := strings.TrimSpace(jid)
+	if trimmed == "" {
+		return ""
+	}
+	canon := canonicalJIDKey(trimmed)
+	if !strings.HasSuffix(canon, "@lid") {
+		if strings.ContainsRune(trimmed, '@') {
+			return canon
+		}
+		return trimmed
 	}
 	d.mu.RLock()
-	pn := d.lids[jid]
+	pn := d.lids[canon]
+	if pn == "" {
+		pn = d.lids[trimmed]
+	}
 	d.mu.RUnlock()
 	if pn != "" {
 		return pn
 	}
-	return jid
+	return canon
 }
 
-// IsBlocked returns true in O(1) if the chat (or its resolved @lid) is blocked.
+// IsBlocked returns true in O(1) if the chat (or its resolved @lid, AD-stripped JID, or raw phone) is blocked.
 func (d *DB) IsBlocked(chatJID string) bool {
-	resolved := d.ResolveLID(chatJID)
+	if d.fwStampPath != "" {
+		now := time.Now().UnixNano()
+		last := d.lastFWStatNano.Load()
+		if now-last > int64(250*time.Millisecond) && d.lastFWStatNano.CompareAndSwap(last, now) {
+			d.SyncExternalFirewall(context.Background())
+		}
+	}
+	trimmed := strings.TrimSpace(chatJID)
+	if trimmed == "" {
+		return false
+	}
+	canon := canonicalJIDKey(trimmed)
+	resolved := d.ResolveLID(canon)
+	var phoneJID string
+	if !strings.ContainsRune(canon, '@') {
+		if digs := stripNonDigits(canon); len(digs) >= 7 {
+			phoneJID = digs + "@s.whatsapp.net"
+		}
+	}
 	d.mu.RLock()
-	blk := d.blocked[resolved] || d.blocked[chatJID]
+	blk := d.blocked[resolved] || d.blocked[canon] || d.blocked[trimmed] || (phoneJID != "" && d.blocked[phoneJID])
 	d.mu.RUnlock()
 	return blk
 }
@@ -1256,22 +1304,52 @@ func (d *DB) SetChatBlocked(ctx context.Context, jid string, blocked bool) error
 	if d.fwStampPath != "" {
 		stampPath = d.fwStampPath
 		stampVal = fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
-		d.lastFWStamp = stampVal
 	}
 	d.mu.Unlock()
 	if stampPath != "" {
-		tmp := stampPath + ".tmp"
-		if err := os.WriteFile(tmp, []byte(stampVal), 0o600); err == nil {
-			_ = os.Rename(tmp, stampPath)
+		d.fwStampMu.Lock()
+		if f, err := os.CreateTemp(filepath.Dir(stampPath), ".fw-*.tmp"); err == nil {
+			tmpName := f.Name()
+			_, wErr := f.WriteString(stampVal)
+			cErr := f.Close()
+			if wErr == nil && cErr == nil {
+				_ = os.Chmod(tmpName, 0o600)
+				if os.Rename(tmpName, stampPath) == nil {
+					if fi, sErr := os.Stat(stampPath); sErr == nil {
+						d.mu.Lock()
+						d.lastFWStamp = stampVal
+						d.lastFWModNano = fi.ModTime().UnixNano()
+						d.lastFWSize = fi.Size()
+						d.mu.Unlock()
+					}
+				} else {
+					_ = os.Remove(tmpName)
+				}
+			} else {
+				_ = os.Remove(tmpName)
+			}
 		}
+		d.fwStampMu.Unlock()
 	}
 	return nil
 }
 
 // SyncExternalFirewall refreshes the in-memory firewall cache whenever an external CLI
 // process (such as `waconnect firewall unblock`) modifies blocked chats in SQLite.
-func (d *DB) SyncExternalFirewall(ctx context.Context) {
+func (d *DB) SyncExternalFirewall(_ context.Context) {
 	if d.fwStampPath == "" {
+		return
+	}
+	fi, err := os.Stat(d.fwStampPath)
+	if err != nil {
+		return
+	}
+	modNano := fi.ModTime().UnixNano()
+	sz := fi.Size()
+	d.mu.RLock()
+	unchanged := d.lastFWStamp != "" && modNano == d.lastFWModNano && sz == d.lastFWSize
+	d.mu.RUnlock()
+	if unchanged {
 		return
 	}
 	raw, err := os.ReadFile(d.fwStampPath)
@@ -1283,25 +1361,41 @@ func (d *DB) SyncExternalFirewall(ctx context.Context) {
 	same := stamp == d.lastFWStamp
 	d.mu.RUnlock()
 	if same {
+		d.mu.Lock()
+		d.lastFWModNano = modNano
+		d.lastFWSize = sz
+		d.mu.Unlock()
 		return
 	}
-	rows, err := d.r.QueryContext(ctx, `SELECT jid FROM chats WHERE blocked = 1`)
+	// Decouple SQLite reload from request cancellation so a disconnected client can never
+	// truncate the scan and wipe the in-memory privacy firewall.
+	qCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rows, err := d.r.QueryContext(qCtx, `SELECT jid FROM chats WHERE blocked = 1`)
 	if err != nil {
 		return
 	}
 	newBlocked := make(map[string]bool)
 	for rows.Next() {
 		var jid string
-		if rows.Scan(&jid) == nil && jid != "" {
-			newBlocked[jid] = true
+		if err := rows.Scan(&jid); err != nil {
+			_ = rows.Close()
+			return
 		}
+		if jid != "" {
+			newBlocked[canonicalJIDKey(jid)] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return
 	}
 	_ = rows.Close()
 
 	d.mu.Lock()
 	d.blocked = newBlocked
 	for jid, ch := range d.chatsByJID {
-		ch.Blocked = newBlocked[jid]
+		ch.Blocked = newBlocked[canonicalJIDKey(jid)]
 		d.chatsByJID[jid] = ch
 	}
 	for jid := range newBlocked {
@@ -1310,6 +1404,8 @@ func (d *DB) SyncExternalFirewall(ctx context.Context) {
 		}
 	}
 	d.lastFWStamp = stamp
+	d.lastFWModNano = modNano
+	d.lastFWSize = sz
 	d.rebuildDirIndexLocked()
 	d.mu.Unlock()
 }

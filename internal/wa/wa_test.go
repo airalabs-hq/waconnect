@@ -617,3 +617,41 @@ func TestV10ReactionsEventRSVPDeleteForMeAndAppStateHandlers(t *testing.T) {
 		t.Fatalf("expected msg_1 deleted by DeleteForMe event, got %+v", m)
 	}
 }
+
+func TestSafeReadUploadFileBlocksSecretsAndAllowsSafeMedia(t *testing.T) {
+	dataDir := t.TempDir()
+	dbFile := filepath.Join(dataDir, "waconnect.db")
+	tokFile := filepath.Join(dataDir, "tokens.json")
+	dlDir := filepath.Join(dataDir, "downloads")
+	_ = os.MkdirAll(dlDir, 0o700)
+	dlFile := filepath.Join(dlDir, "photo.jpg")
+	_ = os.WriteFile(dbFile, []byte("secret-db"), 0o600)
+	_ = os.WriteFile(tokFile, []byte(`{"full":"secret"}`), 0o600)
+	_ = os.WriteFile(dlFile, []byte("jpeg-bytes"), 0o600)
+
+	// Symlink outside dataDir pointing to tokens.json must also be blocked!
+	extDir := t.TempDir()
+	symLink := filepath.Join(extDir, "innocent.jpg")
+	_ = os.Symlink(tokFile, symLink)
+
+	// Fake .ssh dir must be blocked.
+	sshDir := filepath.Join(extDir, ".ssh")
+	_ = os.MkdirAll(sshDir, 0o700)
+	sshKey := filepath.Join(sshDir, "id_ed25519")
+	_ = os.WriteFile(sshKey, []byte("private-key"), 0o600)
+
+	for _, blocked := range []string{dbFile, tokFile, symLink, sshKey} {
+		if _, _, err := SafeReadUploadFile(blocked, dataDir, 1024); err == nil {
+			t.Fatalf("expected SafeReadUploadFile to block %q, but it succeeded", blocked)
+		}
+	}
+	// Allowed file in downloads/ succeeds.
+	got, _, err := SafeReadUploadFile(dlFile, dataDir, 1024)
+	if err != nil || string(got) != "jpeg-bytes" {
+		t.Fatalf("expected downloads/photo.jpg allowed, got err=%v data=%q", err, string(got))
+	}
+	// Exceeding maxBytes is blocked.
+	if _, _, err := SafeReadUploadFile(dlFile, dataDir, 4); err == nil {
+		t.Fatal("expected size limit error")
+	}
+}

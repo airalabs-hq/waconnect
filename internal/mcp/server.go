@@ -1039,36 +1039,38 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 		}
 		// Convenience routing: wa_send(chat="status@broadcast"|"status") posts a Status, and @newsletter posts to a Channel.
 		if strings.EqualFold(target, "status@broadcast") || strings.EqualFold(target, "status") {
-			if err := s.canSend(); err != nil {
-				return errResult(err.Error() + " Do not retry in a tight loop; inform the user."), nil
+			rollback, rErr := s.reserveSendSlot()
+			if rErr != nil {
+				return errResult(rErr.Error() + " Do not retry in a tight loop; inform the user."), nil
 			}
 			if delID := strings.TrimSpace(args.DeleteMessageID); delID != "" {
 				revID, err := s.ctrl.DeleteStatus(ctx, delID)
 				if err != nil {
+					rollback()
 					return errResult(fmt.Sprintf("Status delete failed: %v", err)), nil
 				}
-				s.recordSend()
 				return textResult(fmt.Sprintf("Deleted WhatsApp Status %s (revoke_id:%s)", delID, revID)), nil
 			}
 			id, err := s.ctrl.PostStatus(ctx, args.Body, args.FilePath, args.Caption, args.MediaType)
 			if err != nil {
+				rollback()
 				return errResult(fmt.Sprintf("Status post failed: %v", err)), nil
 			}
-			s.recordSend()
 			return textResult(fmt.Sprintf("Posted WhatsApp Status (id:%s)", id)), nil
 		}
 		if strings.HasSuffix(strings.ToLower(target), "@newsletter") {
-			if err := s.canSend(); err != nil {
-				return errResult(err.Error() + " Do not retry in a tight loop; inform the user."), nil
+			rollback, rErr := s.reserveSendSlot()
+			if rErr != nil {
+				return errResult(rErr.Error() + " Do not retry in a tight loop; inform the user."), nil
 			}
 			out, err := s.ctrl.ManageChannel(ctx, wa.ManageChannelReq{
 				Action: "channel_post", ChannelJID: target, Text: firstNonEmpty(args.Body, args.Caption),
 				FilePath: args.FilePath, MediaType: args.MediaType,
 			})
 			if err != nil {
+				rollback()
 				return errResult(err.Error()), nil
 			}
-			s.recordSend()
 			return textResult(out), nil
 		}
 		if s.db.IsBlocked(target) {
@@ -1102,9 +1104,16 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			}
 			return textResult(fmt.Sprintf("Scheduled message %s to %s at %s", id, fmtChatLabel(exact.Name, exact.JID), time.Unix(sendTS, 0).Format(time.RFC3339))), nil
 		}
-		if err := s.canSend(); err != nil {
-			return errResult(err.Error() + " Do not retry in a tight loop; inform the user."), nil
+		rollback, rErr := s.reserveSendSlot()
+		if rErr != nil {
+			return errResult(rErr.Error() + " Do not retry in a tight loop; inform the user."), nil
 		}
+		committed := false
+		defer func() {
+			if !committed {
+				rollback()
+			}
+		}()
 
 		label := fmtChatLabel(exact.Name, exact.JID)
 		switch {
@@ -1113,7 +1122,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Delete failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			return textResult(fmt.Sprintf("Deleted message %s in %s (revoke_id:%s)", args.DeleteMessageID, label, id)), nil
 
 		case strings.TrimSpace(args.EditMessageID) != "":
@@ -1121,7 +1130,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Edit failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			return textResult(fmt.Sprintf("Edited message %s in %s (id:%s)", args.EditMessageID, label, id)), nil
 
 		case strings.TrimSpace(args.ReactEmoji) != "":
@@ -1133,7 +1142,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Reaction failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			if emoji == "" {
 				return textResult(fmt.Sprintf("Removed reaction in %s on %s (id:%s)", label, args.ReplyToID, id)), nil
 			}
@@ -1162,7 +1171,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Forward failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			return textResult(fmt.Sprintf("Forwarded message %s from %s to %s (id:%s)", fwdID, fmtChatLabel(fromExact.Name, fromExact.JID), label, id)), nil
 
 		case strings.TrimSpace(args.EventRSVP) != "":
@@ -1170,7 +1179,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Event RSVP failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			return textResult(fmt.Sprintf("RSVP'd %s to event %s in %s (id:%s)", strings.TrimSpace(args.EventRSVP), args.ReplyToID, label, id)), nil
 
 		case strings.TrimSpace(args.EventName) != "":
@@ -1178,7 +1187,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Event send failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			return textResult(fmt.Sprintf("Sent event %q to %s (id:%s)", args.EventName, label, id)), nil
 
 		case strings.TrimSpace(args.PollMessageID) != "":
@@ -1186,7 +1195,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Poll vote failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			if len(args.VoteOptions) == 0 {
 				return textResult(fmt.Sprintf("Retracted vote on poll %s in %s (id:%s)", args.PollMessageID, label, id)), nil
 			}
@@ -1200,7 +1209,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Contact send failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			return textResult(fmt.Sprintf("Sent contact %q (%s) to %s (id:%s)", args.ContactName, args.ContactPhone, label, id)), nil
 
 		case strings.TrimSpace(args.ButtonID) != "" || strings.TrimSpace(args.ButtonText) != "":
@@ -1208,7 +1217,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Button reply failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			btnLabel := firstNonEmpty(args.ButtonText, args.ButtonID)
 			return textResult(fmt.Sprintf("Clicked button %q in %s (id:%s)", btnLabel, label, id)), nil
 
@@ -1226,7 +1235,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Media send failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			voTag := ""
 			if args.ViewOnce {
 				voTag = " [view-once]"
@@ -1245,7 +1254,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Location send failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			return textResult(fmt.Sprintf("Sent location (%.5f, %.5f) to %s (id:%s)", lat, lon, label, id)), nil
 
 		case strings.TrimSpace(args.PollQuestion) != "" || len(args.PollOptions) > 0:
@@ -1256,7 +1265,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Poll send failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			return textResult(fmt.Sprintf("Sent poll %q to %s (id:%s)", args.PollQuestion, label, id)), nil
 
 		default:
@@ -1272,7 +1281,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Send failed: %v", err)), nil
 			}
-			s.recordSend()
+			committed = true
 			return textResult(fmt.Sprintf("Sent to %s (id:%s)", label, id)), nil
 		}
 	})
@@ -1327,15 +1336,18 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Failed to list scheduled messages: %v", err)), nil
 			}
+			visible := make([]db.ScheduledMessage, 0, len(items))
+			for _, sm := range items {
+				if !s.db.IsBlocked(sm.ChatJID) {
+					visible = append(visible, sm)
+				}
+			}
 			var b strings.Builder
-			fmt.Fprintf(&b, "Scheduled messages (%d):\n", len(items))
-			if len(items) == 0 {
+			fmt.Fprintf(&b, "Scheduled messages (%d):\n", len(visible))
+			if len(visible) == 0 {
 				b.WriteString("(none)\n")
 			}
-			for _, sm := range items {
-				if s.db.IsBlocked(sm.ChatJID) {
-					continue
-				}
+			for _, sm := range visible {
 				preview := db.RedactOTP(truncateRunes(firstNonEmpty(sm.Body, sm.Caption, sm.FilePath), 80))
 				fmt.Fprintf(&b, "- %s [%s] at %s -> %s: %s\n",
 					sm.ID, sm.Status, time.Unix(sm.SendAt, 0).Format(time.RFC3339), fmtChatLabel(sm.ChatName, sm.ChatJID), preview)
@@ -1363,15 +1375,18 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			if err != nil {
 				return errResult(fmt.Sprintf("Failed to list auto-reply rules: %v", err)), nil
 			}
+			visible := make([]db.AutoReplyRule, 0, len(rules))
+			for _, r := range rules {
+				if r.ChatJID == "" || !s.db.IsBlocked(r.ChatJID) {
+					visible = append(visible, r)
+				}
+			}
 			var b strings.Builder
-			fmt.Fprintf(&b, "Auto-reply rules (%d):\n", len(rules))
-			if len(rules) == 0 {
+			fmt.Fprintf(&b, "Auto-reply rules (%d):\n", len(visible))
+			if len(visible) == 0 {
 				b.WriteString("(none)\n")
 			}
-			for _, r := range rules {
-				if r.ChatJID != "" && s.db.IsBlocked(r.ChatJID) {
-					continue
-				}
+			for _, r := range visible {
 				state := "disabled"
 				if r.Enabled {
 					state = "enabled"
@@ -1474,12 +1489,23 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 
 		// Channel (Newsletter) actions route directly to ManageChannel.
 		if strings.HasPrefix(action, "channel_") {
+			var rollback func()
+			if action == "channel_post" {
+				var rErr error
+				rollback, rErr = s.reserveSendSlot()
+				if rErr != nil {
+					return errResult(rErr.Error() + " Do not retry in a tight loop; inform the user."), nil
+				}
+			}
 			out, err := s.ctrl.ManageChannel(ctx, wa.ManageChannelReq{
 				Action: action, ChannelJID: args.Chat, InviteLink: args.InviteLink,
 				Name: args.Name, Description: args.Description, Text: args.Text,
 				FilePath: args.FilePath, ServerID: args.ServerID, Emoji: args.Emoji, Limit: args.Limit,
 			})
 			if err != nil {
+				if rollback != nil {
+					rollback()
+				}
 				return errResult(err.Error()), nil
 			}
 			return textResult(out), nil
@@ -1529,20 +1555,26 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			return textResult(b.String()), nil
 		}
 		if action == "status_post" {
-			if err := s.canSend(); err != nil {
-				return errResult(err.Error() + " Do not retry in a tight loop; inform the user."), nil
+			rollback, rErr := s.reserveSendSlot()
+			if rErr != nil {
+				return errResult(rErr.Error() + " Do not retry in a tight loop; inform the user."), nil
 			}
 			id, err := s.ctrl.PostStatus(ctx, args.Text, args.FilePath, args.Description, "")
 			if err != nil {
+				rollback()
 				return errResult(err.Error()), nil
 			}
-			s.recordSend()
 			return textResult(fmt.Sprintf("Posted WhatsApp Status (id:%s)", id)), nil
 		}
 		if action == "status_delete" {
+			rollback, rErr := s.reserveSendSlot()
+			if rErr != nil {
+				return errResult(rErr.Error() + " Do not retry in a tight loop; inform the user."), nil
+			}
 			id := firstNonEmpty(args.MessageID, args.Text)
 			revID, err := s.ctrl.DeleteStatus(ctx, id)
 			if err != nil {
+				rollback()
 				return errResult(err.Error()), nil
 			}
 			return textResult(fmt.Sprintf("Deleted WhatsApp Status %s (revoke_id:%s)", id, revID)), nil
@@ -1764,12 +1796,18 @@ func (s *Service) resolveParticipantsStrict(raw []string) ([]string, string) {
 		if r == "" {
 			continue
 		}
+		if s.db.IsBlocked(r) {
+			return nil, fmt.Sprintf("Participant %q is blocked by the privacy firewall.", r)
+		}
 		exact, cands := s.db.ResolveChat(r)
 		if exact == nil && len(cands) > 0 {
 			return nil, fmt.Sprintf("Ambiguous participant %q — specify exact phone or JID.", r)
 		}
 		if exact == nil {
 			return nil, fmt.Sprintf("No contact matched participant %q — pass full international phone digits.", r)
+		}
+		if s.db.IsBlocked(exact.JID) {
+			return nil, fmt.Sprintf("Participant %q is blocked by the privacy firewall.", exact.JID)
 		}
 		out = append(out, exact.JID)
 	}
@@ -1936,12 +1974,15 @@ func (s *Service) RateLimitStatus() RateLimitSnapshot {
 	return snap
 }
 
-func (s *Service) canSend() error {
+// reserveSendSlot atomically enforces sendDelay and hourly cap under s.mu,
+// reserving a slot up front so concurrent sends cannot race past the limit.
+// Invoke rollback() if the downstream WhatsApp send fails.
+func (s *Service) reserveSendSlot() (func(), error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
 	if s.sendDelay > 0 && !s.lastSend.IsZero() && now.Sub(s.lastSend) < s.sendDelay {
-		return fmt.Errorf("rate limited: wait %s between sends", s.sendDelay)
+		return nil, fmt.Errorf("rate limited: wait %s between sends", s.sendDelay)
 	}
 	cutoff := now.Add(-1 * time.Hour)
 	kept := s.sends[:0]
@@ -1957,17 +1998,29 @@ func (s *Service) canSend() error {
 	}
 	if len(kept) >= limit {
 		resetAt := kept[0].Add(1 * time.Hour).Local().Format("15:04")
-		return fmt.Errorf("hourly send cap reached (%d/%d used; next slot resets at %s)", len(kept), limit, resetAt)
+		return nil, fmt.Errorf("hourly send cap reached (%d/%d used; next slot resets at %s)", len(kept), limit, resetAt)
 	}
-	return nil
-}
-
-func (s *Service) recordSend() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
+	prevLast := s.lastSend
 	s.sends = append(s.sends, now)
 	s.lastSend = now
+	rolledBack := false
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if rolledBack {
+			return
+		}
+		rolledBack = true
+		for i := len(s.sends) - 1; i >= 0; i-- {
+			if s.sends[i].Equal(now) {
+				s.sends = append(s.sends[:i], s.sends[i+1:]...)
+				break
+			}
+		}
+		if s.lastSend.Equal(now) {
+			s.lastSend = prevLast
+		}
+	}, nil
 }
 
 // --- Client & Self-Healing Stdio Proxy Helpers ---

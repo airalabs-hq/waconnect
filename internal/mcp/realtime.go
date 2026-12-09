@@ -89,14 +89,15 @@ func (s *Service) ProcessAutoReplyEvent(ctx context.Context, ev wa.LiveEvent, no
 		if seen && now.Sub(lastAt) < cd {
 			continue
 		}
-		if err := s.canSend(); err != nil {
+		rollback, rErr := s.reserveSendSlot()
+		if rErr != nil {
 			return false
 		}
 		sentID, sendErr := s.ctrl.SendText(ctx, ev.ChatJID, rule.ReplyBody, ev.MessageID, nil)
 		if sendErr != nil {
+			rollback()
 			return false
 		}
-		s.recordSend()
 		s.arMu.Lock()
 		s.autoReplyLast[key] = now
 		s.arMu.Unlock()
@@ -147,7 +148,8 @@ func (s *Service) ProcessDueSchedules(ctx context.Context, now time.Time) int {
 			}
 			continue
 		}
-		if err := s.canSend(); err != nil {
+		rollback, rErr := s.reserveSendSlot()
+		if rErr != nil {
 			// Rate limit active; defer remaining due jobs to the next tick.
 			break
 		}
@@ -159,13 +161,13 @@ func (s *Service) ProcessDueSchedules(ctx context.Context, now time.Time) int {
 			sentID, sendErr = s.ctrl.SendText(ctx, job.ChatJID, job.Body, job.ReplyToID, nil)
 		}
 		if sendErr != nil {
+			rollback()
 			_ = s.db.UpdateScheduledMessageStatus(ctx, job.ID, "failed", "", sendErr.Error())
 			if es != nil {
 				es.EmitEvent(wa.LiveEvent{Type: "scheduled_failed", ChatJID: job.ChatJID, MessageID: job.ID, Body: sendErr.Error(), Timestamp: now.Unix()})
 			}
 			continue
 		}
-		s.recordSend()
 		dispatched++
 		_ = s.db.UpdateScheduledMessageStatus(ctx, job.ID, "sent", sentID, "")
 		if es != nil {

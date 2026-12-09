@@ -112,6 +112,9 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	if !isLoopbackBindAddr(cfg.BindAddr) {
+		return fmt.Errorf("refusing non-loopback bind address %q — waconnect only binds to 127.0.0.1, localhost, or ::1", cfg.BindAddr)
+	}
 	if !cfg.ExplicitAddr {
 		if picked, err := setup.PickAvailableLoopbackAddr(cfg.BindAddr); err == nil {
 			cfg.BindAddr = picked
@@ -1049,6 +1052,19 @@ func ensureProfileDaemonReachable(ctx context.Context, cfg *setup.Config, normPr
 		return fmt.Errorf("daemon not running for profile %q (run `waconnect connect%s` first)", profileLabel(normProfile), profFlag)
 	}
 	return nil
+}
+
+func isLoopbackBindAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 func stripDigits(s string) string {

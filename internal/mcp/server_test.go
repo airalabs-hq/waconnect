@@ -707,6 +707,7 @@ func TestExtendedGroupCommunityAccountAndCalls(t *testing.T) {
 }
 
 func TestChannelsAndStatuses(t *testing.T) {
+	t.Setenv("WACONNECT_SEND_DELAY_MS", "0")
 	ctx := context.Background()
 	ts, d, mwa, tok := setupTestServer(t, true)
 	now := time.Now().Unix()
@@ -1328,6 +1329,64 @@ func TestV10ReactionsEventsLabelsStatusDownloadAndExportFilters(t *testing.T) {
 	}
 	if len(mwa.actions) < 16 {
 		t.Fatalf("expected >=16 mock actions recorded, got %d: %+v", len(mwa.actions), mwa.actions)
+	}
+}
+
+func TestV20SecurityFirewallHardeningAndAtomicRateLimit(t *testing.T) {
+	ctx := context.Background()
+	ts, d, _, tokens := setupTestServer(t, true)
+	now := time.Now().Unix()
+
+	// 1. Blocked participant cannot be passed to mentions[] or group_create
+	mentionBlk, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_send", map[string]any{
+		"chat": "Rahul Sharma", "body": "hi", "mentions": []string{"911111111111@s.whatsapp.net"},
+	})
+	if err != nil || mentionBlk == nil || !mentionBlk.IsError || !strings.Contains(extractText(mentionBlk), "privacy firewall") {
+		t.Fatalf("expected blocked mention refused, got err=%v body=%s", err, extractText(mentionBlk))
+	}
+	grpBlk, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "group_create", "name": "Leak", "participants": []string{"911111111111:0@S.WHATSAPP.NET"},
+	})
+	if err != nil || grpBlk == nil || !grpBlk.IsError || !strings.Contains(extractText(grpBlk), "privacy firewall") {
+		t.Fatalf("expected blocked group_create participant refused, got err=%v body=%s", err, extractText(grpBlk))
+	}
+
+	// 2. AD-suffixed / uppercase JID cannot bypass wa_manage allowDirectJID
+	bypassRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "user_info", "chat": "911111111111:0@S.WHATSAPP.NET",
+	})
+	if err != nil || bypassRes == nil || !bypassRes.IsError || !strings.Contains(extractText(bypassRes), "privacy firewall") {
+		t.Fatalf("expected AD-suffixed blocked user_info refused, got err=%v body=%s", err, extractText(bypassRes))
+	}
+
+	// 3. schedule_list & autoreply_list must not leak count of blocked rows
+	_ = d.CreateScheduledMessage(ctx, db.ScheduledMessage{
+		ID: "sched_blk", ChatJID: "911111111111@s.whatsapp.net", Body: "secret", SendAt: now + 3600,
+	})
+	_ = d.CreateAutoReplyRule(ctx, db.AutoReplyRule{
+		ID: "ar_blk", Name: "SecretRule", ChatJID: "911111111111@s.whatsapp.net", ReplyBody: "secret", CooldownSec: 60, Enabled: true,
+	})
+	sl, _ := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{"action": "schedule_list"})
+	if !strings.Contains(extractText(sl), "Scheduled messages (0):") {
+		t.Fatalf("schedule_list leaked blocked count: %s", extractText(sl))
+	}
+	al, _ := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{"action": "autoreply_list"})
+	if !strings.Contains(extractText(al), "Auto-reply rules (0):") {
+		t.Fatalf("autoreply_list leaked blocked count: %s", extractText(al))
+	}
+
+	// 4. wa_manage(action="channel_post") enforces send rate limit atomically
+	p1, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "channel_post", "chat": "120363999@newsletter", "text": "post 1",
+	})
+	if err != nil || p1.IsError {
+		t.Fatalf("first channel_post failed: err=%v body=%s", err, extractText(p1))
+	}
+	p2, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{
+		"action": "channel_post", "chat": "120363999@newsletter", "text": "post 2",
+	})
+	if err != nil || p2 == nil || !p2.IsError || !strings.Contains(extractText(p2), "rate limited") {
+		t.Fatalf("expected second immediate channel_post to be rate limited, got err=%v body=%s", err, extractText(p2))
 	}
 }
 

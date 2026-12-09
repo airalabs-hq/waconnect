@@ -54,24 +54,14 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	if err != nil {
 		return "", err
 	}
-	fp := strings.TrimSpace(filePath)
-	if fp == "" {
-		return "", fmt.Errorf("file_path is required")
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+		return "", err
 	}
-	info, err := os.Stat(fp)
+	data, realFP, err := m.safeReadUploadFile(filePath, maxUploadBytes)
 	if err != nil {
-		return "", fmt.Errorf("stat %q: %w", fp, err)
+		return "", err
 	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("%q is not a regular file", fp)
-	}
-	if info.Size() > maxUploadBytes {
-		return "", fmt.Errorf("file exceeds 64 MiB limit (%d bytes)", info.Size())
-	}
-	data, err := os.ReadFile(fp)
-	if err != nil {
-		return "", fmt.Errorf("read %q: %w", fp, err)
-	}
+	fp := realFP
 
 	ext := strings.ToLower(filepath.Ext(fp))
 	mimeType := mime.TypeByExtension(ext)
@@ -1068,7 +1058,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		fp := strings.TrimSpace(req.FilePath)
 		var avatar []byte
 		if fp != "" {
-			avatar, err = loadPhotoAsJPEG(fp)
+			avatar, err = loadPhotoAsJPEGInDir(fp, m.dataDirPath())
 			if err != nil {
 				return "", err
 			}
@@ -1093,11 +1083,17 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		ac, ok := m.lookupActiveCall(chatFilter, callID)
 		var callFrom types.JID
 		if ok {
+			if err := m.checkNotBlocked(ac.ChatJID, ac.CallerJID, ac.From.ToNonAD().String()); err != nil {
+				return "", fmt.Errorf("no active ringing call found")
+			}
 			callFrom = ac.From
 			callID = ac.CallID
 		} else {
 			if callID == "" || chatFilter == "" {
 				return "", fmt.Errorf("no active ringing call found (pass call_id and chat if known)")
+			}
+			if err := m.checkNotBlocked(chatFilter); err != nil {
+				return "", err
 			}
 			callFrom, err = parseTargetJID(chatFilter)
 			if err != nil {
@@ -1124,6 +1120,9 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		return "", err
 	}
 	canonical := target.ToNonAD().String()
+	if err := m.checkNotBlocked(req.ChatJID, canonical); err != nil {
+		return "", err
+	}
 
 	switch action {
 	case "mark_read", "mark_unread":
@@ -1607,6 +1606,9 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 	if target.Server != types.GroupServer {
 		return "", fmt.Errorf("%q is not a WhatsApp group JID (@g.us)", target.String())
 	}
+	if err := m.checkNotBlocked(req.GroupJID, target.ToNonAD().String()); err != nil {
+		return "", err
+	}
 
 	switch action {
 	case "group_info":
@@ -1693,7 +1695,7 @@ func (m *Manager) ManageGroup(ctx context.Context, req ManageGroupReq) (string, 
 		fp := strings.TrimSpace(req.FilePath)
 		var avatar []byte
 		if fp != "" {
-			avatar, err = loadPhotoAsJPEG(fp)
+			avatar, err = loadPhotoAsJPEGInDir(fp, m.dataDirPath())
 			if err != nil {
 				return "", err
 			}
@@ -1862,20 +1864,11 @@ func (m *Manager) PostStatus(ctx context.Context, text, filePath, caption, media
 	var up whatsmeow.UploadResponse
 
 	if fp != "" {
-		info, sErr := os.Stat(fp)
-		if sErr != nil {
-			return "", fmt.Errorf("stat %q: %w", fp, sErr)
-		}
-		if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("%q is not a regular file", fp)
-		}
-		if info.Size() > maxUploadBytes {
-			return "", fmt.Errorf("file exceeds 64 MiB limit")
-		}
-		data, rErr := os.ReadFile(fp)
+		data, realFP, rErr := m.safeReadUploadFile(fp, maxUploadBytes)
 		if rErr != nil {
-			return "", fmt.Errorf("read %q: %w", fp, rErr)
+			return "", rErr
 		}
+		fp = realFP
 		ext := strings.ToLower(filepath.Ext(fp))
 		mimeType = mime.TypeByExtension(ext)
 		if mimeType == "" {
@@ -2124,17 +2117,11 @@ func (m *Manager) ManageChannel(ctx context.Context, req ManageChannelReq) (stri
 			return "", fmt.Errorf("text or file_path is required for channel_post")
 		}
 		if fp != "" {
-			info, sErr := os.Stat(fp)
-			if sErr != nil {
-				return "", fmt.Errorf("stat %q: %w", fp, sErr)
-			}
-			if !info.Mode().IsRegular() || info.Size() > maxUploadBytes {
-				return "", fmt.Errorf("invalid or oversized file %q", fp)
-			}
-			data, rErr := os.ReadFile(fp)
+			data, realFP, rErr := m.safeReadUploadFile(fp, maxUploadBytes)
 			if rErr != nil {
-				return "", fmt.Errorf("read %q: %w", fp, rErr)
+				return "", rErr
 			}
+			fp = realFP
 			ext := strings.ToLower(filepath.Ext(fp))
 			mimeType := mime.TypeByExtension(ext)
 			if mimeType == "" {
@@ -2281,6 +2268,9 @@ func (m *Manager) parseParticipants(raw []string) ([]types.JID, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid participant %q: %w", r, err)
 		}
+		if err := m.checkNotBlocked(r, jid.ToNonAD().String()); err != nil {
+			return nil, err
+		}
 		out = append(out, jid)
 	}
 	return out, nil
@@ -2375,19 +2365,13 @@ func safeDownloadName(filename, msgID, mimeType, msgType string) string {
 // loadPhotoAsJPEG loads a local image (up to 10 MiB) and returns JPEG bytes,
 // transparently converting PNG/GIF via Go stdlib when needed for WhatsApp avatars.
 func loadPhotoAsJPEG(fp string) ([]byte, error) {
-	info, err := os.Stat(fp)
+	return loadPhotoAsJPEGInDir(fp, "")
+}
+
+func loadPhotoAsJPEGInDir(fp, dataDir string) ([]byte, error) {
+	raw, _, err := SafeReadUploadFile(fp, dataDir, 10<<20)
 	if err != nil {
-		return nil, fmt.Errorf("stat %q: %w", fp, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%q is not a regular file", fp)
-	}
-	if info.Size() > 10<<20 {
-		return nil, fmt.Errorf("photo exceeds 10 MiB limit")
-	}
-	raw, err := os.ReadFile(fp)
-	if err != nil {
-		return nil, fmt.Errorf("read %q: %w", fp, err)
+		return nil, err
 	}
 	if len(raw) >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff {
 		return raw, nil

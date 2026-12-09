@@ -754,3 +754,50 @@ func TestV10ReactionsLabelsStatusDeleteAndExportFilters(t *testing.T) {
 		t.Fatalf("expected star and receipt_status markers in MD export, got:\n%s", mdStr)
 	}
 }
+
+func TestFirewallCanonicalizationAndCanceledSyncSafety(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := dir + "/waconnect.db"
+	d1, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d1.Close() }()
+	d2, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d2.Close() }()
+
+	if err := d1.UpsertLID(ctx, "99887766@lid", "911111111111@s.whatsapp.net"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d1.SetChatBlocked(ctx, "911111111111@s.whatsapp.net", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// AD-stripped, uppercase, raw-phone, and @lid variants must ALL be blocked.
+	for _, variant := range []string{
+		"911111111111@s.whatsapp.net",
+		"911111111111:0@s.whatsapp.net",
+		"911111111111:12@S.WHATSAPP.NET",
+		"911111111111",
+		"+91 11111 11111",
+		"99887766@lid",
+		"99887766:0@LID",
+	} {
+		if !d1.IsBlocked(variant) {
+			t.Fatalf("expected variant %q to be blocked by privacy firewall", variant)
+		}
+	}
+
+	// SyncExternalFirewall called with an already-canceled request context MUST still sync
+	// reliably and MUST NOT wipe out blocked chats.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	d2.SyncExternalFirewall(canceledCtx)
+	if !d2.IsBlocked("911111111111@s.whatsapp.net") {
+		t.Fatal("SyncExternalFirewall with canceled request context failed to preserve blocked chat")
+	}
+}

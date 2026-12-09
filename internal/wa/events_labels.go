@@ -33,6 +33,9 @@ func (m *Manager) SendEvent(ctx context.Context, chatJID, name, description, sta
 	if err != nil {
 		return "", err
 	}
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+		return "", err
+	}
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", fmt.Errorf("event_name is required")
@@ -118,6 +121,9 @@ func (m *Manager) RespondEvent(ctx context.Context, chatJID, eventMsgID, respons
 	}
 	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
 	if err != nil {
+		return "", err
+	}
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
 		return "", err
 	}
 	eventMsgID = strings.TrimSpace(eventMsgID)

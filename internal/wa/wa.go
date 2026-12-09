@@ -479,10 +479,16 @@ func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string,
 	if err != nil {
 		return "", err
 	}
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+		return "", err
+	}
 	var waMsg *waE2E.Message
 	var mentionJIDs []string
 	for _, raw := range mentions {
 		if j, pErr := parseTargetJID(m.db.ResolveLID(raw)); pErr == nil && !j.IsEmpty() {
+			if err := m.checkNotBlocked(raw, j.ToNonAD().String()); err != nil {
+				return "", err
+			}
 			mentionJIDs = append(mentionJIDs, j.ToNonAD().String())
 		}
 	}
@@ -542,6 +548,9 @@ func (m *Manager) SendReaction(ctx context.Context, chatJID, targetMsgID, emoji 
 	}
 	target, err := parseTargetJID(m.db.ResolveLID(chatJID))
 	if err != nil {
+		return "", err
+	}
+	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
 		return "", err
 	}
 	var orig *db.Message
