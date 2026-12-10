@@ -30,11 +30,7 @@
 <br />
 
 <div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/walkthrough-dark.gif" />
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/walkthrough-light.gif" />
-    <img src=".github/assets/walkthrough-light.gif" alt="waconnect walkthrough" width="100%" />
-  </picture>
+  <img src=".github/assets/walkthrough.gif" alt="waconnect walkthrough" width="100%" />
 </div>
 
 <br />
