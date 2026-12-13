@@ -1,15 +1,15 @@
 {
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Local WhatsApp MCP server for AI agents",
   "homepage": "https://github.com/airalabs-hq/waconnect",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/airalabs-hq/waconnect/releases/download/v2.0.0/waconnect_windows_amd64.zip",
+      "url": "https://github.com/airalabs-hq/waconnect/releases/download/v2.0.1/waconnect_windows_amd64.zip",
       "hash": "SHA256_WINDOWS_AMD64"
     },
     "arm64": {
-      "url": "https://github.com/airalabs-hq/waconnect/releases/download/v2.0.0/waconnect_windows_arm64.zip",
+      "url": "https://github.com/airalabs-hq/waconnect/releases/download/v2.0.1/waconnect_windows_arm64.zip",
       "hash": "SHA256_WINDOWS_ARM64"
     }
   },

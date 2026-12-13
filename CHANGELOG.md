@@ -4,6 +4,11 @@ All notable changes to `waconnect` are documented in this file.
 
 The release workflow automatically publishes the matching version section below as the GitHub Release notes (and falls back to categorized commit notes if a tag has no entry here yet).
 
+## [v2.0.1] — Linked Devices Identity (`waconnect`)
+
+- **WhatsApp Linked Devices name (`waconnect`):** Newly paired sessions now identify as **`waconnect`** on WhatsApp's Linked Devices screen instead of `whatsmeow`'s default `"whatsmeow"` label, while leaving `BaseClientPayload.UserAgent` untouched and preserving all existing paired sessions without requiring re-linking.
+- **Configurable device name & platform icon:** Added `WACONNECT_DEVICE_NAME` / `waconnect serve --device-name` and optional `WACONNECT_DEVICE_PLATFORM` / `waconnect serve --device-platform` (default `unknown` for a plain label; supports `desktop`, `chrome`, `firefox`, `safari`, `edge`, etc.).
+
 ## [v2.0.0] — Native Voice & Video Calling + Dual-Track Call Recording, Full Phone-App Parity & 2.8x Performance Overhaul
 
 ### Native WhatsApp Voice & Video Calling + Call Recording (`wa_call` & `waconnect calls`)
