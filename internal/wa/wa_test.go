@@ -21,10 +21,13 @@ import (
 	"go.mau.fi/whatsmeow/appstate"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"go.mau.fi/whatsmeow/util/keys"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/airalabs-hq/waconnect/internal/db"
@@ -806,5 +809,85 @@ func TestV20ParityParsersPinKeepEventCryptoAndPatches(t *testing.T) {
 	mgr.handleEvent(&events.Contact{JID: chatJID, Action: &waSyncAction.ContactAction{FullName: proto.String(""), FirstName: proto.String("")}})
 	if len(d.ListContacts(ctx, "Temp", 10)) != 0 {
 		t.Fatal("expected Temp Contact deleted on empty ContactAction")
+	}
+}
+
+func TestDevicePropsIdentity(t *testing.T) {
+	t.Cleanup(func() {
+		ConfigureDeviceProps("", "")
+	})
+
+	// 0. Package init already replaced whatsmeow's default "whatsmeow" label.
+	if os.Getenv("WACONNECT_DEVICE_NAME") == "" && store.DeviceProps.GetOs() != DefaultDeviceName {
+		t.Fatalf("expected package init to set store.DeviceProps.Os=%q, got %q", DefaultDeviceName, store.DeviceProps.GetOs())
+	}
+
+	// 1. Default configuration sets Linked Devices name to "waconnect" (not "whatsmeow").
+	t.Setenv("WACONNECT_DEVICE_NAME", "")
+	t.Setenv("WACONNECT_DEVICE_PLATFORM", "")
+	name, plat := ConfigureDeviceProps("", "")
+	if name != DefaultDeviceName || store.DeviceProps.GetOs() != "waconnect" {
+		t.Fatalf("expected default Os=%q, got name=%q store=%q", DefaultDeviceName, name, store.DeviceProps.GetOs())
+	}
+	if plat != waCompanionReg.DeviceProps_UNKNOWN || store.DeviceProps.GetPlatformType() != waCompanionReg.DeviceProps_UNKNOWN {
+		t.Fatalf("expected default PlatformType=UNKNOWN, got plat=%v store=%v", plat, store.DeviceProps.GetPlatformType())
+	}
+
+	// 2. Unpaired registration payload encodes DeviceProps.Os="waconnect"; paired login payload omits DevicePairingData.
+	ik := keys.NewKeyPair()
+	spk := ik.CreateSignedPreKey(1)
+	unpaired := &store.Device{
+		RegistrationID: 42,
+		IdentityKey:    ik,
+		SignedPreKey:   spk,
+	}
+	regPayload := unpaired.GetClientPayload()
+	var decoded waCompanionReg.DeviceProps
+	if err := proto.Unmarshal(regPayload.GetDevicePairingData().GetDeviceProps(), &decoded); err != nil {
+		t.Fatalf("unmarshal registration DeviceProps: %v", err)
+	}
+	if decoded.GetOs() != "waconnect" || decoded.GetPlatformType() != waCompanionReg.DeviceProps_UNKNOWN {
+		t.Fatalf("unexpected registration DeviceProps: os=%q platform=%v", decoded.GetOs(), decoded.GetPlatformType())
+	}
+
+	pairedJID := types.NewJID("919876543210", types.DefaultUserServer)
+	pairedJID.Device = 12
+	paired := &store.Device{ID: &pairedJID}
+	loginPayload := paired.GetClientPayload()
+	if loginPayload.GetDevicePairingData() != nil {
+		t.Fatalf("expected already-paired login payload to omit DevicePairingData")
+	}
+
+	// 3. Env var overrides, explicit flag precedence, sanitization, and invalid platform fallback.
+	t.Setenv("WACONNECT_DEVICE_NAME", "  waconnect-lab\n\t ")
+	t.Setenv("WACONNECT_DEVICE_PLATFORM", "desktop")
+	name, plat = ConfigureDeviceProps("", "")
+	if name != "waconnect-lab" || plat != waCompanionReg.DeviceProps_DESKTOP {
+		t.Fatalf("env override mismatch: name=%q plat=%v", name, plat)
+	}
+
+	name, plat = ConfigureDeviceProps("custom-explicit", "chrome")
+	if name != "custom-explicit" || plat != waCompanionReg.DeviceProps_CHROME {
+		t.Fatalf("explicit override mismatch: name=%q plat=%v", name, plat)
+	}
+
+	name, plat = ConfigureDeviceProps("   \n\t ", "not_a_real_platform")
+	if name != "waconnect-lab" || plat != waCompanionReg.DeviceProps_UNKNOWN {
+		t.Fatalf("expected fallback to env name and UNKNOWN platform, got name=%q plat=%v", name, plat)
+	}
+
+	longName := strings.Repeat("a", 100)
+	if got := ResolveDeviceName(longName); len(got) != maxDeviceNameRunes {
+		t.Fatalf("expected truncated name length %d, got %d", maxDeviceNameRunes, len(got))
+	}
+
+	// 4. Manager.SetDeviceIdentity applies cleanly and leaves BaseClientPayload.UserAgent intact.
+	mgr := NewManager(filepath.Join(t.TempDir(), "session.db"), nil, nil)
+	mgr.SetDeviceIdentity("waconnect-work", "firefox")
+	if store.DeviceProps.GetOs() != "waconnect-work" || store.DeviceProps.GetPlatformType() != waCompanionReg.DeviceProps_FIREFOX {
+		t.Fatalf("SetDeviceIdentity did not update store.DeviceProps: os=%q plat=%v", store.DeviceProps.GetOs(), store.DeviceProps.GetPlatformType())
+	}
+	if store.BaseClientPayload.GetUserAgent().GetDevice() != "Desktop" {
+		t.Fatalf("expected BaseClientPayload.UserAgent.Device untouched, got %q", store.BaseClientPayload.GetUserAgent().GetDevice())
 	}
 }

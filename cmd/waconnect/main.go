@@ -108,6 +108,8 @@ func cmdServe(args []string) error {
 	webhook := fs.String("webhook-url", "", "Optional webhook URL for HMAC-signed live WhatsApp event push (or WACONNECT_WEBHOOK_URL)")
 	sendDelay := fs.Duration("send-delay", -1, "Minimum delay between sends (default 2s, or WACONNECT_SEND_DELAY_MS)")
 	maxPerHr := fs.Int("max-sends-per-hour", 0, "Hourly send cap (default 15, or WACONNECT_MAX_SENDS_PER_HOUR)")
+	deviceName := fs.String("device-name", "", "WhatsApp Linked Devices name on fresh pairing (default waconnect, or WACONNECT_DEVICE_NAME)")
+	devicePlatform := fs.String("device-platform", "", "Optional WhatsApp Linked Devices platform icon on fresh pairing (default unknown, e.g. desktop, chrome, or WACONNECT_DEVICE_PLATFORM)")
 	_ = fs.Parse(args)
 
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
@@ -145,6 +147,7 @@ func cmdServe(args []string) error {
 
 	logger := log.New(os.Stderr, "[waconnect] ", log.LstdFlags)
 	waMgr := wa.NewManager(cfg.SessionDBPath(), database, logger)
+	waMgr.SetDeviceIdentity(*deviceName, *devicePlatform)
 	if err := waMgr.Start(context.Background()); err != nil {
 		logger.Printf("warning: initial WhatsApp start error (recoverable via wa_pair): %v", err)
 	}

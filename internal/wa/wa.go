@@ -14,11 +14,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
-	qrcode "github.com/skip2/go-qrcode"
 	"github.com/rotsch-repos/agentcaller"
+	qrcode "github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -28,6 +31,73 @@ import (
 
 	"github.com/airalabs-hq/waconnect/internal/db"
 )
+
+// DefaultDeviceName is the Linked Devices label reported to WhatsApp on fresh pairing
+// instead of whatsmeow's built-in "whatsmeow" default.
+const DefaultDeviceName = "waconnect"
+
+const maxDeviceNameRunes = 64
+
+var devicePropsMu sync.Mutex
+
+func init() {
+	ConfigureDeviceProps("", "")
+}
+
+func cleanDeviceName(raw string) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range strings.TrimSpace(raw) {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if count >= maxDeviceNameRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// ResolveDeviceName resolves the WhatsApp Linked Devices display name from an explicit
+// value, WACONNECT_DEVICE_NAME, or DefaultDeviceName ("waconnect").
+func ResolveDeviceName(explicit string) string {
+	if s := cleanDeviceName(explicit); s != "" {
+		return s
+	}
+	if s := cleanDeviceName(os.Getenv("WACONNECT_DEVICE_NAME")); s != "" {
+		return s
+	}
+	return DefaultDeviceName
+}
+
+// ResolveDevicePlatform resolves the optional WhatsApp Linked Devices platform icon enum
+// from an explicit value or WACONNECT_DEVICE_PLATFORM, defaulting to UNKNOWN (plain label).
+func ResolveDevicePlatform(explicit string) waCompanionReg.DeviceProps_PlatformType {
+	raw := strings.TrimSpace(explicit)
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("WACONNECT_DEVICE_PLATFORM"))
+	}
+	if raw != "" {
+		if id, ok := waCompanionReg.DeviceProps_PlatformType_value[strings.ToUpper(raw)]; ok {
+			return waCompanionReg.DeviceProps_PlatformType(id)
+		}
+	}
+	return waCompanionReg.DeviceProps_UNKNOWN
+}
+
+// ConfigureDeviceProps applies the Linked Devices label and platform type to whatsmeow's
+// registration DeviceProps without altering UserAgent fingerprints or already-paired sessions.
+func ConfigureDeviceProps(deviceName, platform string) (string, waCompanionReg.DeviceProps_PlatformType) {
+	name := ResolveDeviceName(deviceName)
+	plat := ResolveDevicePlatform(platform)
+	devicePropsMu.Lock()
+	store.DeviceProps.Os = proto.String(name)
+	store.DeviceProps.PlatformType = plat.Enum()
+	devicePropsMu.Unlock()
+	return name, plat
+}
 
 type StatusSnapshot struct {
 	State       string `json:"state"`
@@ -164,8 +234,10 @@ type Manager struct {
 	db            *db.DB
 	logger        *log.Logger
 
-	mu          sync.RWMutex
-	sessionDB   *sql.DB
+	mu             sync.RWMutex
+	deviceName     string
+	devicePlatform string
+	sessionDB      *sql.DB
 	client      *whatsmeow.Client
 	voipClient  *agentcaller.Client
 	voipMu      sync.Mutex
@@ -218,6 +290,16 @@ func (m *Manager) lifecycleCtx() context.Context {
 		return m.baseCtx
 	}
 	return context.Background()
+}
+
+// SetDeviceIdentity sets the Linked Devices name and optional WhatsApp platform icon
+// applied on fresh pairings. Existing paired sessions are unaffected.
+func (m *Manager) SetDeviceIdentity(name, platform string) {
+	m.mu.Lock()
+	m.deviceName = strings.TrimSpace(name)
+	m.devicePlatform = strings.TrimSpace(platform)
+	m.mu.Unlock()
+	ConfigureDeviceProps(name, platform)
 }
 
 func (m *Manager) Start(ctx context.Context) error {
@@ -301,6 +383,7 @@ func (m *Manager) openClientLocked(ctx context.Context) error {
 		_ = sDB.Close()
 		return fmt.Errorf("get device: %w", err)
 	}
+	ConfigureDeviceProps(m.deviceName, m.devicePlatform)
 	cli := whatsmeow.NewClient(dev, waLog.Noop)
 	cli.AddEventHandler(m.handleEvent)
 	m.initVoIPLocked(cli)
