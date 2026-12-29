@@ -254,7 +254,9 @@ One background `waconnect serve` process holds the WhatsApp connection via `what
 ```bash
 waconnect connect --agent auto       # Start daemon and wire installed agents
 waconnect connect --mode read_only   # Wire with read-only tools only
+waconnect doctor                     # Verify binary, daemon, WhatsApp, firewall, ffmpeg, whisper & clients
 waconnect status                     # Check link and sync state
+waconnect service install            # Optional: auto-start daemon on OS login (launchd/systemd/Startup)
 waconnect restart --all              # Cleanly restart all profiles after upgrading (no re-pairing)
 waconnect stop                       # Stop the background daemon (--all for every profile)
 ```
@@ -272,12 +274,17 @@ waconnect export --chat "Rahul" --format md        # Markdown/json/jsonl/csv/txt
 **Privacy firewall**
 
 ```bash
-waconnect firewall list                      # List hidden chats
+waconnect firewall list                      # Show active mode, allowed & blocked chats
 waconnect firewall block "Family Group"      # Hide a chat from all AI tools
 waconnect firewall unblock "Family Group"    # Unhide a chat (terminal only)
+waconnect firewall allow "Alice"             # Add a chat to the allowlist (terminal only)
+waconnect firewall disallow "Alice"          # Remove a chat from the allowlist
+waconnect firewall mode allowlist            # Strict: AI can ONLY see & message allowlisted chats
+waconnect firewall mode send_allowlist       # Read all unblocked chats; ONLY send/call allowlisted chats
+waconnect firewall mode blocklist            # Default: allow all except blocked chats
 ```
 
-**Schedules, auto-replies, live events & profiles**
+**Schedules, auto-replies, live events, Docker & remote clients**
 
 ```bash
 waconnect schedule list                      # List pending scheduled sends
@@ -287,10 +294,13 @@ waconnect autoreply list                     # List local auto-reply rules
 waconnect autoreply add --match "urgent" --reply "In a meeting, back soon"
 waconnect calls                              # List recorded WhatsApp voice/video calls
 waconnect events                             # Stream live WhatsApp events over local SSE
+waconnect serve --auto-transcribe            # Auto-transcribe incoming voice notes in background
 waconnect serve --webhook-url http://127.0.0.1:9000/hook  # HMAC-signed webhook push
 waconnect connect --profile work --agent auto             # Add a second WhatsApp account
 waconnect profiles                           # List configured profiles and status
 ```
+
+> **Docker, Claude Desktop `.mcpb`, Open WebUI & ChatGPT Connectors:** See [docs/REMOTE_CLIENTS.md](docs/REMOTE_CLIENTS.md) and [packaging/mcpb/README.md](packaging/mcpb/README.md).
 
 ## Build from Source
 

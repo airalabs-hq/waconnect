@@ -65,7 +65,9 @@ type Service struct {
 	maxSendsPerHour int
 	arMu            sync.Mutex
 	autoReplyLast   map[string]time.Time
-	shutdownFn      func()
+	shutdownFn       func()
+	autoTranscribe   bool
+	allowAnyHost     bool
 }
 
 func New(database *db.DB, ctrl wa.Controller, tokens Tokens, dataDir string) *Service {
@@ -103,6 +105,14 @@ func (s *Service) SetRateLimit(delay time.Duration, maxPerHour int) {
 	if maxPerHour >= 1 && maxPerHour <= 500 {
 		s.maxSendsPerHour = maxPerHour
 	}
+}
+
+// SetAllowAnyHost allows non-loopback Host headers when explicitly opted in
+// (e.g. Docker containers or authenticated HTTPS reverse proxies). Off by default.
+func (s *Service) SetAllowAnyHost(allow bool) {
+	s.mu.Lock()
+	s.allowAnyHost = allow
+	s.mu.Unlock()
 }
 
 // SetShutdownFunc registers a graceful shutdown callback triggered by authenticated POST /shutdown.
@@ -179,9 +189,14 @@ func (s *Service) Handler() http.Handler {
 	}))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if h := strings.ToLower(strings.TrimSpace(r.Host)); h != "" && !isLoopbackHost(h) {
-			http.Error(w, "forbidden host", http.StatusForbidden)
-			return
+		s.mu.Lock()
+		anyHost := s.allowAnyHost
+		s.mu.Unlock()
+		if !anyHost {
+			if h := strings.ToLower(strings.TrimSpace(r.Host)); h != "" && !isLoopbackHost(h) {
+				http.Error(w, "forbidden host", http.StatusForbidden)
+				return
+			}
 		}
 		mux.ServeHTTP(w, r)
 	})
@@ -443,8 +458,8 @@ func (s *Service) buildBriefText(ctx context.Context, mode string, hours int, on
 	rl := s.RateLimitStatus()
 	var b strings.Builder
 	b.Grow(256 + len(data.UnrepliedDirect)*160 + len(data.ActiveGroups)*192 + len(data.RecentMedia)*128)
-	fmt.Fprintf(&b, "WA %s | paired=%v connected=%v | phone=%s | mode=%s | quota=%d/%d | synced: %d chats, %d msgs, %d contacts, %d blocked\n",
-		snap.State, snap.Paired, snap.Connected, phone, mode, rl.Remaining, rl.Limit,
+	fmt.Fprintf(&b, "WA %s | paired=%v connected=%v | phone=%s | mode=%s | quota=%d/%d | tz=%s | synced: %d chats, %d msgs, %d contacts, %d blocked\n",
+		snap.State, snap.Paired, snap.Connected, phone, mode, rl.Remaining, rl.Limit, formatLocalTZ(now),
 		data.Stats.Chats, data.Stats.Messages, data.Stats.Contacts, data.Stats.BlockedChats)
 	if !snap.Paired {
 		b.WriteString("Next: Call wa_pair for an inline QR code (or wa_pair(phone='<country+digits>') for an 8-digit code).\n")
@@ -871,6 +886,8 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 	b.WriteString(strconv.Itoa(totalMsgs))
 	b.WriteString(" | showing:")
 	b.WriteString(strconv.Itoa(len(msgs)))
+	b.WriteString(" | tz=")
+	b.WriteString(formatLocalTZ(now))
 	b.WriteByte('\n')
 	if backfillNote != "" {
 		b.WriteString(backfillNote)
@@ -1001,6 +1018,8 @@ func (s *Service) regSearch(srv *sdkmcp.Server) {
 		}
 		b.WriteString("Search hits (")
 		b.WriteString(strconv.Itoa(len(rawHits)))
+		b.WriteString(" | tz=")
+		b.WriteString(formatLocalTZ(now))
 		b.WriteString("):\n<whatsapp_messages>\n")
 		includeChat := chatJID == ""
 		for i, h := range rawHits {
@@ -1035,7 +1054,7 @@ type mediaArgs struct {
 func (s *Service) regMedia(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_media",
-		Description: "Download chat or Status media (chat='status' for Statuses; transcribe=true for voice notes).",
+		Description: "Download chat/Status media (inline image/video frames; transcribe=true for voice/video).",
 		InputSchema: json.RawMessage(`{"type":"object","required":["chat","message_id"],"properties":{"chat":{"type":"string"},"message_id":{"type":"string"},"transcribe":{"type":"boolean"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
@@ -1067,14 +1086,23 @@ func (s *Service) regMedia(srv *sdkmcp.Server) {
 			if len(data) > 0 && len(data) <= maxInlineImageByte && strings.HasPrefix(st.MediaMime, "image/") {
 				content = append(content, &sdkmcp.ImageContent{Data: data, MIMEType: st.MediaMime})
 			}
+			frameNote := ""
+			if st.MsgType == "video" || strings.HasPrefix(st.MediaMime, "video/") {
+				if frames, fErr := extractVideoKeyframes(ctx, savedPath, maxVideoKeyframes); fErr == nil && len(frames) > 0 {
+					for _, f := range frames {
+						content = append(content, &sdkmcp.ImageContent{Data: f, MIMEType: "image/jpeg"})
+					}
+					frameNote = fmt.Sprintf(" | extracted %d video keyframes inline", len(frames))
+				}
+			}
 			byteLen := int64(len(data))
 			if byteLen == 0 {
 				if fi, stErr := os.Stat(savedPath); stErr == nil {
 					byteLen = fi.Size()
 				}
 			}
-			summary := fmt.Sprintf("Downloaded status %s from %s (%s, %d bytes) -> %s",
-				st.MsgType, firstNonEmpty(st.SenderName, st.SenderJID), firstNonEmpty(st.MediaMime, "application/octet-stream"), byteLen, savedPath)
+			summary := fmt.Sprintf("Downloaded status %s from %s (%s, %d bytes%s) -> %s",
+				st.MsgType, firstNonEmpty(st.SenderName, st.SenderJID), firstNonEmpty(st.MediaMime, "application/octet-stream"), byteLen, frameNote, savedPath)
 			content = append(content, &sdkmcp.TextContent{Text: summary})
 			return &sdkmcp.CallToolResult{Content: content}, nil
 		}
@@ -1103,6 +1131,15 @@ func (s *Service) regMedia(srv *sdkmcp.Server) {
 		if len(data) > 0 && len(data) <= maxInlineImageByte && strings.HasPrefix(msg.MediaMime, "image/") {
 			content = append(content, &sdkmcp.ImageContent{Data: data, MIMEType: msg.MediaMime})
 		}
+		frameNote := ""
+		if msg.MsgType == "video" || strings.HasPrefix(msg.MediaMime, "video/") {
+			if frames, fErr := extractVideoKeyframes(ctx, savedPath, maxVideoKeyframes); fErr == nil && len(frames) > 0 {
+				for _, f := range frames {
+					content = append(content, &sdkmcp.ImageContent{Data: f, MIMEType: "image/jpeg"})
+				}
+				frameNote = fmt.Sprintf(" | extracted %d video keyframes inline", len(frames))
+			}
+		}
 		byteLen := int64(len(data))
 		if byteLen == 0 {
 			if fi, stErr := os.Stat(savedPath); stErr == nil {
@@ -1113,16 +1150,32 @@ func (s *Service) regMedia(srv *sdkmcp.Server) {
 		if strings.HasPrefix(msg.Body, "[view-once ") {
 			voTag = " [view-once]"
 		}
-		summary := fmt.Sprintf("Downloaded %s%s (%s, %d bytes) -> %s", msg.MsgType, voTag, firstNonEmpty(msg.MediaMime, "application/octet-stream"), byteLen, savedPath)
-		if args.Transcribe && (msg.MsgType == "voice_note" || msg.MsgType == "audio") {
+		summary := fmt.Sprintf("Downloaded %s%s (%s, %d bytes%s) -> %s", msg.MsgType, voTag, firstNonEmpty(msg.MediaMime, "application/octet-stream"), byteLen, frameNote, savedPath)
+		if args.Transcribe && (msg.MsgType == "voice_note" || msg.MsgType == "audio" || msg.MsgType == "video") {
 			tx := strings.TrimSpace(msg.Transcript)
 			if tx == "" {
-				got, tErr := transcribeAudioLocal(ctx, savedPath)
-				if tErr != nil {
-					summary += fmt.Sprintf("\nTranscription unavailable: %v", tErr)
-				} else {
-					tx = got
-					_ = s.db.UpdateMessageTranscript(ctx, best.JID, msgID, tx)
+				audioPath := savedPath
+				var cleanupAudio string
+				if msg.MsgType == "video" {
+					if wavPath, aErr := extractVideoAudioWAV(ctx, savedPath); aErr != nil {
+						summary += fmt.Sprintf("\nTranscription unavailable: %v", aErr)
+						audioPath = ""
+					} else {
+						audioPath = wavPath
+						cleanupAudio = wavPath
+					}
+				}
+				if audioPath != "" {
+					got, tErr := transcribeAudioLocal(ctx, audioPath)
+					if cleanupAudio != "" {
+						_ = os.Remove(cleanupAudio)
+					}
+					if tErr != nil {
+						summary += fmt.Sprintf("\nTranscription unavailable: %v", tErr)
+					} else {
+						tx = got
+						_ = s.db.UpdateMessageTranscript(ctx, best.JID, msgID, tx)
+					}
 				}
 			}
 			if tx != "" {
@@ -1167,16 +1220,17 @@ type sendArgs struct {
 	EventRSVP        string   `json:"event_rsvp,omitempty"`
 	ForwardFromChat  string   `json:"forward_from_chat,omitempty"`
 	ForwardMessageID string   `json:"forward_message_id,omitempty"`
-	SendAt           string   `json:"send_at,omitempty"`
-	EditMessageID    string   `json:"edit_message_id,omitempty"`
-	DeleteMessageID  string   `json:"delete_message_id,omitempty"`
+	SendAt             string   `json:"send_at,omitempty"`
+	EditMessageID      string   `json:"edit_message_id,omitempty"`
+	DeleteMessageID    string   `json:"delete_message_id,omitempty"`
+	DisableLinkPreview bool     `json:"disable_link_preview,omitempty"`
 }
 
 func (s *Service) regSend(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_send",
 		Description: "Send/schedule text/button-reply/media/sticker/view-once/location/contact/poll/vote/event/rsvp/forward/react/edit/delete.",
-		InputSchema: json.RawMessage(`{"type":"object","required":["chat"],"properties":{"chat":{"type":"string"},"body":{"type":"string"},"reply_to_id":{"type":"string"},"mentions":{"type":"array","items":{"type":"string"}},"button_id":{"type":"string"},"button_text":{"type":"string"},"react_emoji":{"type":"string"},"file_path":{"type":"string"},"caption":{"type":"string"},"media_type":{"type":"string","enum":["image","video","audio","voice_note","sticker","document"]},"view_once":{"type":"boolean"},"latitude":{"type":"number"},"longitude":{"type":"number"},"location_name":{"type":"string"},"address":{"type":"string"},"contact_name":{"type":"string"},"contact_phone":{"type":"string"},"contact_org":{"type":"string"},"poll_question":{"type":"string"},"poll_options":{"type":"array","items":{"type":"string"}},"poll_max_choices":{"type":"integer"},"poll_message_id":{"type":"string"},"vote_options":{"type":"array","items":{"type":"string"}},"event_name":{"type":"string"},"event_start":{"type":"string"},"event_end":{"type":"string"},"event_link":{"type":"string"},"event_rsvp":{"type":"string","enum":["going","not_going","maybe"]},"forward_from_chat":{"type":"string"},"forward_message_id":{"type":"string"},"send_at":{"type":"string"},"edit_message_id":{"type":"string"},"delete_message_id":{"type":"string"}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["chat"],"properties":{"chat":{"type":"string"},"body":{"type":"string"},"reply_to_id":{"type":"string"},"mentions":{"type":"array","items":{"type":"string"}},"button_id":{"type":"string"},"button_text":{"type":"string"},"react_emoji":{"type":"string"},"file_path":{"type":"string"},"caption":{"type":"string"},"media_type":{"type":"string","enum":["image","video","audio","voice_note","sticker","document"]},"view_once":{"type":"boolean"},"latitude":{"type":"number"},"longitude":{"type":"number"},"location_name":{"type":"string"},"address":{"type":"string"},"contact_name":{"type":"string"},"contact_phone":{"type":"string"},"contact_org":{"type":"string"},"poll_question":{"type":"string"},"poll_options":{"type":"array","items":{"type":"string"}},"poll_max_choices":{"type":"integer"},"poll_message_id":{"type":"string"},"vote_options":{"type":"array","items":{"type":"string"}},"event_name":{"type":"string"},"event_start":{"type":"string"},"event_end":{"type":"string"},"event_link":{"type":"string"},"event_rsvp":{"type":"string","enum":["going","not_going","maybe"]},"forward_from_chat":{"type":"string"},"forward_message_id":{"type":"string"},"send_at":{"type":"string"},"edit_message_id":{"type":"string"},"delete_message_id":{"type":"string"},"disable_link_preview":{"type":"boolean"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args sendArgs
@@ -1189,6 +1243,9 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 		}
 		// Convenience routing: wa_send(chat="status@broadcast"|"status") posts a Status, and @newsletter posts to a Channel.
 		if strings.EqualFold(target, "status@broadcast") || strings.EqualFold(target, "status") {
+			if s.db.IsSendBlocked("status@broadcast") {
+				return errResult("Posting WhatsApp Status is blocked by the privacy firewall allowlist. Ask the user to allow `status@broadcast` via CLI (`waconnect firewall allow status@broadcast`)."), nil
+			}
 			rollback, rErr := s.reserveSendSlot()
 			if rErr != nil {
 				return errResult(rErr.Error() + " Do not retry in a tight loop; inform the user."), nil
@@ -1209,6 +1266,9 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			return textResult(fmt.Sprintf("Posted WhatsApp Status (id:%s)", id)), nil
 		}
 		if strings.HasSuffix(strings.ToLower(target), "@newsletter") {
+			if s.db.IsSendBlocked(target) {
+				return errResult(fmt.Sprintf("Channel %q is blocked by the privacy firewall. Ask the user to allow it via CLI (`waconnect firewall allow %s`).", target, target)), nil
+			}
 			rollback, rErr := s.reserveSendSlot()
 			if rErr != nil {
 				return errResult(rErr.Error() + " Do not retry in a tight loop; inform the user."), nil
@@ -1223,8 +1283,8 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			}
 			return textResult(out), nil
 		}
-		if s.db.IsBlocked(target) {
-			return errResult(fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry sending unless the user unblocks it via CLI (`waconnect firewall unblock`).", target)), nil
+		if s.db.IsSendBlocked(target) {
+			return errResult(fmt.Sprintf("Sending to %q is blocked by the privacy firewall (%s mode). Do not retry unless the user updates it via CLI (`waconnect firewall`).", target, s.db.FirewallMode())), nil
 		}
 		exact, candidates := s.db.ResolveChat(target)
 		if exact == nil && len(candidates) > 0 {
@@ -1233,8 +1293,8 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 		if exact == nil {
 			return errResult(fmt.Sprintf("No recipient matched %q. Call wa_chat(query=%q) to find the contact or pass full international phone digits.", target, target)), nil
 		}
-		if s.db.IsBlocked(exact.JID) {
-			return errResult(fmt.Sprintf("Chat %q is blocked by the privacy firewall. Do not retry sending unless the user unblocks it via CLI (`waconnect firewall unblock`).", exact.JID)), nil
+		if s.db.IsSendBlocked(exact.JID) {
+			return errResult(fmt.Sprintf("Sending to %q is blocked by the privacy firewall (%s mode). Do not retry unless the user updates it via CLI (`waconnect firewall`).", exact.JID, s.db.FirewallMode())), nil
 		}
 		if sa := strings.TrimSpace(args.SendAt); sa != "" {
 			if strings.TrimSpace(args.Body) == "" && strings.TrimSpace(args.FilePath) == "" {
@@ -1276,7 +1336,15 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			return textResult(fmt.Sprintf("Deleted message %s in %s (revoke_id:%s)", args.DeleteMessageID, label, id)), nil
 
 		case strings.TrimSpace(args.EditMessageID) != "":
-			id, err := s.ctrl.EditMessage(ctx, exact.JID, args.EditMessageID, args.Body)
+			var mentions []string
+			if len(args.Mentions) > 0 {
+				var mErr string
+				mentions, mErr = s.resolveParticipantsStrict(args.Mentions)
+				if mErr != "" {
+					return errResult(mErr), nil
+				}
+			}
+			id, err := s.ctrl.EditMessage(ctx, exact.JID, args.EditMessageID, args.Body, mentions)
 			if err != nil {
 				return errResult(fmt.Sprintf("Edit failed: %v", err)), nil
 			}
@@ -1427,7 +1495,8 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 					return errResult(mErr), nil
 				}
 			}
-			id, err := s.ctrl.SendText(ctx, exact.JID, args.Body, args.ReplyToID, mentions)
+			sendCtx := wa.WithDisableLinkPreview(ctx, args.DisableLinkPreview)
+			id, err := s.ctrl.SendText(sendCtx, exact.JID, args.Body, args.ReplyToID, mentions)
 			if err != nil {
 				return errResult(fmt.Sprintf("Send failed: %v", err)), nil
 			}
@@ -2102,6 +2171,9 @@ func (s *Service) regCall(srv *sdkmcp.Server) {
 			if resolvedJID == "" {
 				return errResult("Parameter `chat` (contact name, phone, or JID) is required for action='call'."), nil
 			}
+			if s.db.IsSendBlocked(resolvedJID) {
+				return errResult(fmt.Sprintf("Calling %q is blocked by the privacy firewall (%s mode).", resolvedJID, s.db.FirewallMode())), nil
+			}
 			var rErr error
 			rollback, rErr = s.reserveSendSlot()
 			if rErr != nil {
@@ -2266,17 +2338,29 @@ func (s *Service) regFirewall(srv *sdkmcp.Server) {
 				return errResult(fmt.Sprintf("Firewall update failed: %v", err)), nil
 			}
 			statusLine = fmt.Sprintf("Blocked %s", exact.JID)
-		case "unblock":
-			return errResult("Unblocking chats is CLI-only to prevent prompt injection from exposing hidden chats. Ask the user to run: waconnect firewall unblock <chat>"), nil
+		case "unblock", "allow", "disallow", "mode":
+			return errResult("Changing firewall mode, allowlist entries, or unblocking chats is CLI-only to prevent prompt injection from widening access. Ask the user to run `waconnect firewall <mode|allow|disallow|unblock>`."), nil
 		default:
-			return errResult(fmt.Sprintf("Unknown action %q. Use action='list' or 'block' (unblocking is CLI-only via `waconnect firewall unblock <chat>`).", action)), nil
+			return errResult(fmt.Sprintf("Unknown action %q. Use action='list' or 'block' (widening access is CLI-only via `waconnect firewall`).", action)), nil
 		}
+		mode := s.db.FirewallMode()
 		blocked, err := s.db.BlockedChats(ctx)
 		if err != nil {
 			return errResult(fmt.Sprintf("Failed to list blocked chats: %v", err)), nil
 		}
+		allowed, err := s.db.AllowedChats(ctx)
+		if err != nil {
+			return errResult(fmt.Sprintf("Failed to list allowed chats: %v", err)), nil
+		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "%s\nBlocked chats (%d):", statusLine, len(blocked))
+		fmt.Fprintf(&b, "%s\nMode: %s", statusLine, mode)
+		if mode != db.FirewallModeBlocklist || len(allowed) > 0 {
+			fmt.Fprintf(&b, "\nAllowed chats (%d):", len(allowed))
+			for _, ch := range allowed {
+				fmt.Fprintf(&b, "\n- %s", fmtChatLabel(ch.Name, ch.JID))
+			}
+		}
+		fmt.Fprintf(&b, "\nBlocked chats (%d):", len(blocked))
 		for _, ch := range blocked {
 			fmt.Fprintf(&b, "\n- %s", fmtChatLabel(ch.Name, ch.JID))
 		}
@@ -2584,6 +2668,21 @@ func writeRPCError(out io.Writer, reqLine []byte, code int, msg string) {
 	}); err == nil {
 		_, _ = fmt.Fprintln(out, string(b))
 	}
+}
+
+func formatLocalTZ(now time.Time) string {
+	zone, offsetSec := now.Zone()
+	sign := "+"
+	if offsetSec < 0 {
+		sign = "-"
+		offsetSec = -offsetSec
+	}
+	hh := offsetSec / 3600
+	mm := (offsetSec % 3600) / 60
+	if zone == "" {
+		return fmt.Sprintf("UTC%s%02d:%02d", sign, hh, mm)
+	}
+	return fmt.Sprintf("%s (%s%02d:%02d)", zone, sign, hh, mm)
 }
 
 func appendCompactTime(b *strings.Builder, ts int64, now time.Time) {

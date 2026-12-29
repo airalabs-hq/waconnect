@@ -104,8 +104,7 @@ func mergeLIDIntoPNTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, now
 		return false, err
 	}
 
-	// 1. Privacy firewall propagation: if the @lid chat was blocked, ensure pnJID is blocked too
-	// (keep lidJID in blocked_chats as well so raw @lid checks remain blocked).
+	// 1. Privacy firewall propagation: if the @lid chat was blocked or allowlisted, propagate to pnJID.
 	var lidBlocked int
 	_ = tx.QueryRowContext(ctx, `
 		SELECT 1 WHERE EXISTS(SELECT 1 FROM blocked_chats WHERE jid = ?)
@@ -113,6 +112,13 @@ func mergeLIDIntoPNTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, now
 	`, lidJID, lidJID).Scan(&lidBlocked)
 	if lidBlocked == 1 {
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blocked_chats(jid, blocked_at) VALUES(?, ?)`, pnJID, now); err != nil {
+			return false, err
+		}
+	}
+	var lidAllowed int
+	_ = tx.QueryRowContext(ctx, `SELECT 1 FROM allowed_chats WHERE jid = ? LIMIT 1`, lidJID).Scan(&lidAllowed)
+	if lidAllowed == 1 {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO allowed_chats(jid, allowed_at) VALUES(?, ?)`, pnJID, now); err != nil {
 			return false, err
 		}
 	}
@@ -420,6 +426,7 @@ func (d *DB) syncMergedLIDsCache(ctx context.Context, pairs []lidMergePair) {
 		msgCount    int
 		hasRx       bool
 		isBlockedPN bool
+		isAllowedPN bool
 	}
 	updates := make([]refreshed, 0, len(pairs))
 	for _, p := range pairs {
@@ -450,6 +457,10 @@ func (d *DB) syncMergedLIDsCache(ctx context.Context, pairs []lidMergePair) {
 		if d.r.QueryRowContext(ctx, `SELECT 1 FROM blocked_chats WHERE jid = ? LIMIT 1`, p.pn).Scan(&blkOne) == nil && blkOne == 1 {
 			u.isBlockedPN = true
 		}
+		var allowOne int
+		if d.r.QueryRowContext(ctx, `SELECT 1 FROM allowed_chats WHERE jid = ? LIMIT 1`, p.pn).Scan(&allowOne) == nil && allowOne == 1 {
+			u.isAllowedPN = true
+		}
 		updates = append(updates, u)
 	}
 
@@ -471,6 +482,9 @@ func (d *DB) syncMergedLIDsCache(ctx context.Context, pairs []lidMergePair) {
 
 		if u.isBlockedPN {
 			d.blocked[canonicalJIDKey(u.pn)] = true
+		}
+		if u.isAllowedPN {
+			d.allowed[canonicalJIDKey(u.pn)] = true
 		}
 		if u.chat != nil {
 			u.chat.Blocked = u.chat.Blocked || d.blocked[canonicalJIDKey(u.pn)]

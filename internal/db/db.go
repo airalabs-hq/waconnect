@@ -52,7 +52,9 @@ type DB struct {
 	lastFWInfo         os.FileInfo
 	lastFWStatNano     atomic.Int64
 	totalMsgs          atomic.Int64
+	fwMode             string
 	blocked            map[string]bool
+	allowed            map[string]bool
 	lids               map[string]string
 	chatsByJID         map[string]Chat
 	contactsByJID      map[string]Contact
@@ -370,7 +372,9 @@ func Open(dbPath string) (*DB, error) {
 		r:                  r,
 		fwStampPath:        fwStampPath,
 		lastFWStamp:        lastFWStamp,
+		fwMode:             FirewallModeBlocklist,
 		blocked:            make(map[string]bool),
+		allowed:            make(map[string]bool),
 		lids:               make(map[string]string),
 		chatsByJID:         make(map[string]Chat),
 		contactsByJID:      make(map[string]Contact),
@@ -396,6 +400,7 @@ func Open(dbPath string) (*DB, error) {
 		_ = d.Close()
 		return nil, err
 	}
+	d.applyEnvFirewallOverrides(context.Background())
 	if err := d.prepareHotStatements(context.Background()); err != nil {
 		_ = d.Close()
 		return nil, err
@@ -455,7 +460,7 @@ func (d *DB) Close() error {
 func (d *DB) migrate(ctx context.Context) error {
 	var userVer int
 	_ = d.w.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVer)
-	if userVer >= 13 {
+	if userVer >= 14 {
 		return nil
 	}
 
@@ -633,10 +638,21 @@ func (d *DB) migrate(ctx context.Context) error {
 	v13QuotedReplyContext := []string{
 		`ALTER TABLE messages ADD COLUMN reply_sender TEXT NOT NULL DEFAULT '';`,
 		`ALTER TABLE messages ADD COLUMN reply_preview TEXT NOT NULL DEFAULT '';`,
-		`PRAGMA user_version = 13;`,
 	}
 
-	if userVer >= 2 && userVer <= 12 {
+	v14Allowlist := []string{
+		`CREATE TABLE IF NOT EXISTS firewall_settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE TABLE IF NOT EXISTS allowed_chats (
+			jid TEXT PRIMARY KEY,
+			allowed_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`PRAGMA user_version = 14;`,
+	}
+
+	if userVer >= 2 && userVer <= 13 {
 		var alters []string
 		if userVer == 2 {
 			alters = append(alters,
@@ -674,16 +690,19 @@ func (d *DB) migrate(ctx context.Context) error {
 		if userVer <= 11 {
 			alters = append(alters, v12FirewallPersistence...)
 		}
-		alters = append(alters, v13QuotedReplyContext...)
+		if userVer <= 12 {
+			alters = append(alters, v13QuotedReplyContext...)
+		}
+		alters = append(alters, v14Allowlist...)
 		for _, s := range alters {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
 				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-					return fmt.Errorf("migrate v13: %w\nSQL: %s", err, s)
+					return fmt.Errorf("migrate v14: %w\nSQL: %s", err, s)
 				}
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("migrate v13 commit: %w", err)
+			return fmt.Errorf("migrate v14 commit: %w", err)
 		}
 		_, _ = d.w.ExecContext(ctx, `PRAGMA optimize;`)
 		return nil
@@ -918,7 +937,15 @@ func (d *DB) migrate(ctx context.Context) error {
 		);`,
 		`INSERT OR IGNORE INTO blocked_chats(jid, blocked_at)
 		 SELECT jid, updated_at FROM chats WHERE blocked = 1;`,
-		`PRAGMA user_version = 13;`,
+		`CREATE TABLE IF NOT EXISTS firewall_settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE TABLE IF NOT EXISTS allowed_chats (
+			jid TEXT PRIMARY KEY,
+			allowed_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`PRAGMA user_version = 14;`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
@@ -970,6 +997,22 @@ func (d *DB) loadCaches(ctx context.Context) error {
 			}
 		}
 		_ = bRows.Close()
+	}
+
+	var modeVal string
+	if d.r.QueryRowContext(ctx, `SELECT value FROM firewall_settings WHERE key = 'mode' LIMIT 1`).Scan(&modeVal) == nil {
+		if norm, err := NormalizeFirewallMode(modeVal); err == nil {
+			d.fwMode = norm
+		}
+	}
+	if aRows, aErr := d.r.QueryContext(ctx, `SELECT jid FROM allowed_chats`); aErr == nil {
+		for aRows.Next() {
+			var jid string
+			if aRows.Scan(&jid) == nil && jid != "" {
+				d.allowed[canonicalJIDKey(jid)] = true
+			}
+		}
+		_ = aRows.Close()
 	}
 
 	ctRows, err := d.r.QueryContext(ctx, `SELECT jid, phone, lid, full_name, push_name, business_name FROM contacts`)
@@ -1070,7 +1113,7 @@ func (d *DB) rebuildDirIndexLocked() {
 	}
 
 	for jid, ch := range d.chatsByJID {
-		if ch.Blocked || d.blocked[jid] {
+		if ch.Blocked || d.blocked[jid] || (d.fwMode == FirewallModeAllowlist && !d.allowed[jid]) {
 			continue
 		}
 		if ct, ok := d.contactsByJID[jid]; ok {
@@ -1086,7 +1129,7 @@ func (d *DB) rebuildDirIndexLocked() {
 		}
 	}
 	for jid, ct := range d.contactsByJID {
-		if _, exists := d.chatsByJID[jid]; exists || d.blocked[jid] {
+		if _, exists := d.chatsByJID[jid]; exists || d.blocked[jid] || (d.fwMode == FirewallModeAllowlist && !d.allowed[jid]) {
 			continue
 		}
 		ch := Chat{JID: ct.JID, Name: ct.DisplayName(), Phone: ct.Phone, LID: ct.LID}
@@ -1209,15 +1252,10 @@ func (d *DB) ResolvePNToLID(pnJID string) string {
 	return ""
 }
 
-// IsBlocked returns true in O(1) if the chat (or its resolved @lid, AD-stripped JID, or raw phone) is blocked.
+// IsBlocked returns true in O(1) if the chat (or its resolved @lid, AD-stripped JID, or raw phone)
+// is explicitly blocked OR disallowed under strict allowlist mode.
 func (d *DB) IsBlocked(chatJID string) bool {
-	if d.fwStampPath != "" {
-		now := time.Now().UnixNano()
-		last := d.lastFWStatNano.Load()
-		if now-last > int64(250*time.Millisecond) && d.lastFWStatNano.CompareAndSwap(last, now) {
-			d.SyncExternalFirewall(context.Background())
-		}
-	}
+	d.maybeSyncFirewall()
 	trimmed := strings.TrimSpace(chatJID)
 	if trimmed == "" {
 		return false
@@ -1232,6 +1270,10 @@ func (d *DB) IsBlocked(chatJID string) bool {
 	}
 	d.mu.RLock()
 	blk := d.blocked[resolved] || d.blocked[canon] || d.blocked[trimmed] || (phoneJID != "" && d.blocked[phoneJID])
+	if !blk && d.fwMode == FirewallModeAllowlist {
+		allowed := d.allowed[resolved] || d.allowed[canon] || d.allowed[trimmed] || (phoneJID != "" && d.allowed[phoneJID])
+		blk = !allowed
+	}
 	d.mu.RUnlock()
 	return blk
 }
@@ -1691,8 +1733,28 @@ func (d *DB) SyncExternalFirewall(_ context.Context) {
 	}
 	_ = rows.Close()
 
+	newMode := FirewallModeBlocklist
+	var modeVal string
+	if d.r.QueryRowContext(qCtx, `SELECT value FROM firewall_settings WHERE key = 'mode' LIMIT 1`).Scan(&modeVal) == nil {
+		if norm, err := NormalizeFirewallMode(modeVal); err == nil {
+			newMode = norm
+		}
+	}
+	newAllowed := make(map[string]bool)
+	if aRows, aErr := d.r.QueryContext(qCtx, `SELECT jid FROM allowed_chats`); aErr == nil {
+		for aRows.Next() {
+			var jid string
+			if aRows.Scan(&jid) == nil && jid != "" {
+				newAllowed[canonicalJIDKey(jid)] = true
+			}
+		}
+		_ = aRows.Close()
+	}
+
 	d.mu.Lock()
+	d.fwMode = newMode
 	d.blocked = newBlocked
+	d.allowed = newAllowed
 	for jid, ch := range d.chatsByJID {
 		ch.Blocked = newBlocked[canonicalJIDKey(jid)]
 		d.chatsByJID[jid] = ch
@@ -4034,11 +4096,16 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 		args = append(args, opt.BeforeTS)
 	}
 
+	d.maybeSyncFirewall()
 	d.mu.RLock()
 	hasBlocked := len(d.blocked) > 0
+	isAllowlist := d.fwMode == FirewallModeAllowlist
 	d.mu.RUnlock()
 	if hasBlocked && opt.ChatJID == "" {
 		conds = append(conds, "m.chat_jid NOT IN (SELECT jid FROM blocked_chats)")
+	}
+	if isAllowlist && opt.ChatJID == "" {
+		conds = append(conds, "m.chat_jid IN (SELECT jid FROM allowed_chats)")
 	}
 
 	whereClause := ""

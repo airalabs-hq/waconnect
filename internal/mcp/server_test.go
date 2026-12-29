@@ -37,9 +37,11 @@ type mockWA struct {
 	actions    []string
 	manageReqs []wa.ManageChatReq
 	evSubs     map[chan wa.LiveEvent]struct{}
-	deviceName string
-	devicePlat string
-	restartCnt int
+	deviceName   string
+	devicePlat   string
+	restartCnt   int
+	downloadData []byte
+	downloadExt  string
 }
 
 func (m *mockWA) SetDeviceIdentity(name, platform string) {
@@ -154,7 +156,7 @@ func (m *mockWA) ForwardMessage(_ context.Context, fromChatJID, msgID, toChatJID
 	return "mock_fwd_1", nil
 }
 
-func (m *mockWA) EditMessage(_ context.Context, chatJID, msgID, newBody string) (string, error) {
+func (m *mockWA) EditMessage(_ context.Context, chatJID, msgID, newBody string, _ []string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.actions = append(m.actions, "edit:"+chatJID+":"+msgID+":"+newBody)
@@ -170,6 +172,15 @@ func (m *mockWA) RevokeMessage(_ context.Context, chatJID, msgID string) (string
 
 func (m *mockWA) DownloadMedia(_ context.Context, msg db.Message, destDir string) (string, []byte, error) {
 	_ = os.MkdirAll(destDir, 0o700)
+	if len(m.downloadData) > 0 {
+		ext := m.downloadExt
+		if ext == "" {
+			ext = ".bin"
+		}
+		p := filepath.Join(destDir, "downloaded_"+msg.ID+ext)
+		_ = os.WriteFile(p, m.downloadData, 0o600)
+		return p, m.downloadData, nil
+	}
 	png := []byte("\x89PNG\r\n\x1a\nmockpngdata")
 	p := filepath.Join(destDir, "downloaded_"+msg.ID+".png")
 	_ = os.WriteFile(p, png, 0o600)

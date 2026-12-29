@@ -1,0 +1,57 @@
+{
+  "manifest_version": "0.3",
+  "name": "waconnect",
+  "display_name": "WhatsApp (waconnect)",
+  "version": "2.0.2",
+  "description": "Zero-hop, pure-Go local WhatsApp MCP server with privacy firewall, FTS5 search, media/voice notes, and native VoIP calling.",
+  "long_description": "Local-first WhatsApp MCP hub powered by Go + SQLite FTS5. Runs privately on localhost with a fail-closed privacy firewall (blocklist, allowlist, or send_allowlist), OTP redaction, inline image & video keyframe viewing, OGG Opus voice notes, local Whisper transcription, scheduled messages, auto-replies, and native voice/video calling.",
+  "author": {
+    "name": "AiRA Labs",
+    "url": "https://airaai.in"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/airalabs-hq/waconnect"
+  },
+  "homepage": "https://github.com/airalabs-hq/waconnect",
+  "documentation": "https://github.com/airalabs-hq/waconnect#readme",
+  "support": "https://github.com/airalabs-hq/waconnect/issues",
+  "license": "MIT",
+  "keywords": [
+    "whatsapp",
+    "mcp",
+    "messaging",
+    "local-first",
+    "privacy",
+    "voip"
+  ],
+  "server": {
+    "type": "binary",
+    "entry_point": "waconnect",
+    "mcp_config": {
+      "command": "${__dirname}/waconnect",
+      "args": ["stdio"],
+      "platform_overrides": {
+        "win32": {
+          "command": "${__dirname}\\waconnect.exe",
+          "args": ["stdio"]
+        }
+      }
+    }
+  },
+  "tools": [
+    {"name": "wa_brief", "description": "WhatsApp status & catch-up brief across unreplied DMs, active groups, and recent media"},
+    {"name": "wa_chat", "description": "Read 1-5 chats with live poll/reaction/RSVP tallies, browse with filters, or export chat archives"},
+    {"name": "wa_search", "description": "Full-text FTS5 search across messages, captions, filenames, and voice transcripts"},
+    {"name": "wa_media", "description": "Download chat or Status media with inline image/video keyframes and optional local transcription"},
+    {"name": "wa_send", "description": "Send or schedule text, link previews, media, OGG Opus voice notes, stickers, view-once, polls, events, replies, mentions, edits, and deletes"},
+    {"name": "wa_manage", "description": "Manage chats, contacts, labels, groups, communities, channels, statuses, and account settings"},
+    {"name": "wa_call", "description": "Native WhatsApp voice/video calls with dual-track recording, audio/TTS playback, and transcripts"},
+    {"name": "wa_pair", "description": "Link WhatsApp via inline QR code or 8-digit phone pairing code"},
+    {"name": "wa_firewall", "description": "Inspect privacy firewall policy (blocklist/allowlist/send_allowlist) or block sensitive chats"}
+  ],
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": ["darwin", "win32", "linux"]
+  }
+}

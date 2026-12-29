@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -31,13 +33,103 @@ func newAutoReplyID() string {
 	return "ar_" + hex.EncodeToString(buf[:])
 }
 
+// SetAutoTranscribe toggles opt-in background transcription of incoming voice notes.
+func (s *Service) SetAutoTranscribe(enabled bool) {
+	s.mu.Lock()
+	s.autoTranscribe = enabled
+	s.mu.Unlock()
+}
+
+func (s *Service) isAutoTranscribeEnabled() bool {
+	s.mu.Lock()
+	en := s.autoTranscribe
+	s.mu.Unlock()
+	if en {
+		return true
+	}
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("WACONNECT_AUTO_TRANSCRIBE")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
 // StartBackgroundWorkers launches the scheduled-message dispatcher, local auto-reply
-// worker, and optional HMAC-signed webhook push worker. Cancel ctx to stop cleanly.
+// worker, optional background voice-note transcriber, and optional HMAC-signed webhook worker.
 func (s *Service) StartBackgroundWorkers(ctx context.Context, webhookURL string) {
 	go s.runSchedulerLoop(ctx)
 	go s.runAutoReplyLoop(ctx)
+	if s.isAutoTranscribeEnabled() {
+		go s.runAutoTranscribeLoop(ctx)
+	}
 	if wh := strings.TrimSpace(webhookURL); wh != "" {
 		go s.runWebhookLoop(ctx, wh)
+	}
+}
+
+// ProcessAutoTranscribeEvent downloads and locally transcribes an incoming voice_note/audio
+// message and persists the transcript into SQLite/FTS5. Respects the privacy firewall.
+func (s *Service) ProcessAutoTranscribeEvent(ctx context.Context, ev wa.LiveEvent) bool {
+	if s.db == nil || s.ctrl == nil {
+		return false
+	}
+	if ev.Type != "message" || ev.FromMe || strings.TrimSpace(ev.ChatJID) == "" || strings.TrimSpace(ev.MessageID) == "" {
+		return false
+	}
+	if ev.MsgType != "voice_note" && ev.MsgType != "audio" {
+		return false
+	}
+	if s.db.IsBlocked(ev.ChatJID) || (ev.SenderJID != "" && s.db.IsBlocked(ev.SenderJID)) {
+		return false
+	}
+	msg, err := s.db.GetMessage(ctx, ev.ChatJID, ev.MessageID)
+	if err != nil || msg == nil || strings.TrimSpace(msg.Transcript) != "" {
+		return false
+	}
+	if msg.MediaDirectPath == "" || len(msg.MediaKey) == 0 {
+		return false
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	savedPath, _, err := s.ctrl.DownloadMedia(tCtx, *msg, filepath.Join(s.dataDir, "downloads"))
+	if err != nil || savedPath == "" {
+		return false
+	}
+	tx, err := transcribeAudioLocal(tCtx, savedPath)
+	if err != nil || strings.TrimSpace(tx) == "" {
+		return false
+	}
+	_ = s.db.UpdateMessageTranscript(ctx, msg.ChatJID, msg.ID, tx)
+	return true
+}
+
+func (s *Service) runAutoTranscribeLoop(ctx context.Context) {
+	es, ok := s.ctrl.(wa.EventSource)
+	if !ok {
+		return
+	}
+	ch, unsub := es.SubscribeEvents()
+	defer unsub()
+	queue := make(chan wa.LiveEvent, 32)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev := <-queue:
+				s.ProcessAutoTranscribeEvent(ctx, ev)
+			}
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-ch:
+			if ev.Type == "message" && !ev.FromMe && (ev.MsgType == "voice_note" || ev.MsgType == "audio") {
+				select {
+				case queue <- ev:
+				default:
+				}
+			}
+		}
 	}
 }
 
@@ -54,7 +146,7 @@ func (s *Service) ProcessAutoReplyEvent(ctx context.Context, ev wa.LiveEvent, no
 	if ev.ChatJID == "status@broadcast" || strings.HasSuffix(ev.ChatJID, "@newsletter") {
 		return false
 	}
-	if s.db.IsBlocked(ev.ChatJID) || (ev.SenderJID != "" && s.db.IsBlocked(ev.SenderJID)) {
+	if s.db.IsSendBlocked(ev.ChatJID) || (ev.SenderJID != "" && s.db.IsBlocked(ev.SenderJID)) {
 		return false
 	}
 	rules, err := s.db.ListAutoReplyRules(ctx, true)
@@ -142,7 +234,7 @@ func (s *Service) ProcessDueSchedules(ctx context.Context, now time.Time) int {
 	dispatched := 0
 	es, _ := s.ctrl.(wa.EventSource)
 	for _, job := range due {
-		if s.db.IsBlocked(job.ChatJID) {
+		if s.db.IsSendBlocked(job.ChatJID) {
 			_ = s.db.UpdateScheduledMessageStatus(ctx, job.ID, "failed", "", "chat is blocked by privacy firewall")
 			if es != nil {
 				es.EmitEvent(wa.LiveEvent{Type: "scheduled_failed", ChatJID: job.ChatJID, MessageID: job.ID, Body: "blocked by privacy firewall", Timestamp: now.Unix()})

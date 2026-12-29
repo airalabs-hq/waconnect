@@ -58,6 +58,10 @@ func main() {
 		err = cmdProfiles(args)
 	case "calls":
 		err = cmdCalls(args)
+	case "doctor":
+		err = cmdDoctor(args)
+	case "service":
+		err = cmdService(args)
 	case "stdio":
 		err = cmdStdio(args)
 	case "serve":
@@ -89,12 +93,14 @@ Usage:
   waconnect pair [flags]      Print terminal QR code or generate an 8-digit phone pairing code
   waconnect status [flags]    Check WhatsApp & sync status via whatsapp://status (--wait 120s)
   waconnect export [flags]    Export a chat or full archive to md, json, jsonl, csv, txt, whatsapp (.txt), or zip (+ media)
-  waconnect firewall <cmd>    Manage privacy firewall (list, block <chat>, unblock <chat>)
+  waconnect firewall <cmd>    Manage privacy firewall (list, mode, allow, disallow, block, unblock)
   waconnect schedule <cmd>    Manage scheduled messages (list, add, cancel <id>)
   waconnect autoreply <cmd>   Manage local auto-reply rules (list, add, enable, disable, delete)
   waconnect calls [flags]     List recorded WhatsApp voice/video calls (--chat, --limit, --json)
   waconnect events [flags]    Stream live WhatsApp events over local SSE (/events)
   waconnect profiles [flags]  List configured WhatsApp account profiles (--profile <name>)
+  waconnect doctor [flags]    Check binary, daemon, WhatsApp, firewall, ffmpeg, whisper & AI clients
+  waconnect service <cmd>     Manage OS login autostart (install, uninstall, status)
   waconnect stdio [flags]     Self-healing stdio-to-HTTP MCP proxy shim
   waconnect serve [flags]     Run the background MCP + WhatsApp daemon in foreground
   waconnect restart [flags]   Cleanly restart running daemon(s) in place (--profile <name>, --all)
@@ -113,6 +119,8 @@ func cmdServe(args []string) error {
 	maxPerHr := fs.Int("max-sends-per-hour", 0, "Hourly send cap (default 15, or WACONNECT_MAX_SENDS_PER_HOUR)")
 	deviceName := fs.String("device-name", "", "WhatsApp Linked Devices name on fresh pairing (default waconnect, or WACONNECT_DEVICE_NAME)")
 	devicePlatform := fs.String("device-platform", "", "Optional WhatsApp Linked Devices platform icon on fresh pairing (default unknown, e.g. desktop, chrome, or WACONNECT_DEVICE_PLATFORM)")
+	autoTranscribe := fs.Bool("auto-transcribe", false, "Automatically download and transcribe incoming voice notes locally (or WACONNECT_AUTO_TRANSCRIBE=1)")
+	allowNonLoopback := fs.Bool("allow-non-loopback", false, "Allow binding to non-loopback address (for Docker containers behind loopback port-forwarding, or WACONNECT_ALLOW_NON_LOOPBACK=1)")
 	_ = fs.Parse(args)
 
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
@@ -123,8 +131,13 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	if !isLoopbackBindAddr(cfg.BindAddr) {
-		return fmt.Errorf("refusing non-loopback bind address %q — waconnect only binds to 127.0.0.1, localhost, or ::1", cfg.BindAddr)
+	allowNonLoop := *allowNonLoopback
+	if !allowNonLoop {
+		envV := strings.ToLower(strings.TrimSpace(os.Getenv("WACONNECT_ALLOW_NON_LOOPBACK")))
+		allowNonLoop = envV == "1" || envV == "true" || envV == "yes"
+	}
+	if !allowNonLoop && !isLoopbackBindAddr(cfg.BindAddr) {
+		return fmt.Errorf("refusing non-loopback bind address %q — waconnect only binds to 127.0.0.1, localhost, or ::1 (pass --allow-non-loopback inside Docker)", cfg.BindAddr)
 	}
 	// Acquire exclusive per-profile lock BEFORE opening WhatsApp/SQLite and release LAST
 	// on shutdown so two daemons can never race on the same whatsapp_session.db during upgrades.
@@ -164,6 +177,12 @@ func cmdServe(args []string) error {
 	defer waMgr.Close()
 
 	svc := mcp.New(database, waMgr, tokens, cfg.DataDir)
+	if *autoTranscribe {
+		svc.SetAutoTranscribe(true)
+	}
+	if allowNonLoop {
+		svc.SetAllowAnyHost(true)
+	}
 	if *sendDelay >= 0 || *maxPerHr > 0 {
 		svc.SetRateLimit(*sendDelay, *maxPerHr)
 	}
@@ -817,6 +836,55 @@ func cmdFirewall(args []string) error {
 	ctx := context.Background()
 	switch action {
 	case "list":
+	case "mode":
+		if target == "" {
+			return fmt.Errorf("usage: waconnect firewall mode <blocklist|allowlist|send_allowlist>")
+		}
+		mode, mErr := database.SetFirewallMode(ctx, target)
+		if mErr != nil {
+			return mErr
+		}
+		fmt.Printf("Firewall mode set to: %s\n", mode)
+	case "allow":
+		if target == "" {
+			return fmt.Errorf("usage: waconnect firewall allow <chat>")
+		}
+		exact, cands := database.ResolveChatAny(target)
+		if exact == nil && len(cands) > 0 {
+			var b strings.Builder
+			fmt.Fprintf(&b, "ambiguous chat %q — specify exact JID or full name:", target)
+			for _, c := range cands {
+				fmt.Fprintf(&b, "\n  - %s (%s)", c.Name, c.JID)
+			}
+			return errors.New(b.String())
+		}
+		if exact == nil {
+			return fmt.Errorf("no chat matched %q (pass full international phone digits or exact JID)", target)
+		}
+		if err := database.SetChatAllowed(ctx, exact.JID, true); err != nil {
+			return err
+		}
+		fmt.Printf("Allowed %s (%s)\n", exact.Name, exact.JID)
+	case "disallow":
+		if target == "" {
+			return fmt.Errorf("usage: waconnect firewall disallow <chat>")
+		}
+		exact, cands := database.ResolveChatAny(target)
+		if exact == nil && len(cands) > 0 {
+			var b strings.Builder
+			fmt.Fprintf(&b, "ambiguous chat %q — specify exact JID or full name:", target)
+			for _, c := range cands {
+				fmt.Fprintf(&b, "\n  - %s (%s)", c.Name, c.JID)
+			}
+			return errors.New(b.String())
+		}
+		if exact == nil {
+			return fmt.Errorf("no allowed chat matched %q", target)
+		}
+		if err := database.SetChatAllowed(ctx, exact.JID, false); err != nil {
+			return err
+		}
+		fmt.Printf("Removed %s from allowlist\n", exact.JID)
 	case "block":
 		if target == "" {
 			return fmt.Errorf("usage: waconnect firewall block <chat>")
@@ -887,12 +955,28 @@ func cmdFirewall(args []string) error {
 		}
 		fmt.Printf("Unblocked %s\n", resolvedJID)
 	default:
-		return fmt.Errorf("unknown firewall action %q (expected list, block, or unblock)", action)
+		return fmt.Errorf("unknown firewall action %q (expected list, mode, allow, disallow, block, or unblock)", action)
 	}
 
+	mode := database.FirewallMode()
+	allowed, err := database.AllowedChats(ctx)
+	if err != nil {
+		return err
+	}
 	blocked, err := database.BlockedChats(ctx)
 	if err != nil {
 		return err
+	}
+	fmt.Printf("Firewall mode: %s\n", mode)
+	if mode != db.FirewallModeBlocklist || len(allowed) > 0 {
+		fmt.Printf("Allowed chats (%d):\n", len(allowed))
+		for _, ch := range allowed {
+			if ch.Name != "" && ch.Name != ch.JID {
+				fmt.Printf("  - %s (%s)\n", ch.Name, ch.JID)
+			} else {
+				fmt.Printf("  - %s\n", ch.JID)
+			}
+		}
 	}
 	fmt.Printf("Blocked chats (%d):\n", len(blocked))
 	for _, ch := range blocked {
@@ -1408,4 +1492,111 @@ func newRandomHexID(prefix string) string {
 		return prefix + hex.EncodeToString(b[:])
 	}
 	return fmt.Sprintf("%s%x", prefix, time.Now().UnixNano()&0xffffffffffff)
+}
+
+func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
+	profile := fs.String("profile", "", "Account profile name")
+	asJSON := fs.Bool("json", false, "Emit strict JSON output")
+	_ = fs.Parse(args)
+
+	dataDir, normProfile, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	home, _ := os.UserHomeDir()
+	exe, _ := os.Executable()
+
+	rep := setup.RunDoctor(context.Background(), setup.DoctorOptions{
+		HomeDir: home,
+		DataDir: dataDir,
+		Profile: normProfile,
+		ExePath: exe,
+	})
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+	fmt.Printf("waconnect doctor — %s (%s/%s) | profile: %s\n\n", rep.Version, rep.OS, rep.Arch, rep.Profile)
+	for _, c := range rep.Checks {
+		icon := "✓"
+		switch c.Status {
+		case "warn":
+			icon = "!"
+		case "fail":
+			icon = "✗"
+		}
+		fmt.Printf("  %s %-14s %s\n", icon, c.Name, c.Detail)
+		if c.Fix != "" {
+			fmt.Printf("                   -> %s\n", c.Fix)
+		}
+	}
+	fmt.Printf("\nSummary: %d failures, %d warnings\n", rep.Failures, rep.Warnings)
+	if !rep.OK {
+		return fmt.Errorf("doctor found %d failure(s)", rep.Failures)
+	}
+	return nil
+}
+
+func cmdService(args []string) error {
+	action := "status"
+	parseArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		parseArgs = args[1:]
+	}
+	fs := flag.NewFlagSet("service", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
+	profile := fs.String("profile", "", "Account profile name")
+	autoTranscribe := fs.Bool("auto-transcribe", false, "Pass --auto-transcribe to background daemon")
+	_ = fs.Parse(parseArgs)
+
+	dataDir, normProfile, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	exe, _ := os.Executable()
+	spec := setup.ServiceSpec{
+		HomeDir:        home,
+		DataDir:        dataDir,
+		Profile:        normProfile,
+		ExePath:        exe,
+		AutoTranscribe: *autoTranscribe,
+	}
+
+	switch action {
+	case "status":
+		info, err := setup.GetServiceStatus(runtime.GOOS, home, normProfile)
+		if err != nil {
+			return err
+		}
+		if info.Installed {
+			fmt.Printf("Autostart service installed (%s): %s\n", info.Platform, info.Path)
+		} else {
+			fmt.Printf("Autostart service not installed (%s). Run `waconnect service install` to start on login.\n", info.Platform)
+		}
+		return nil
+	case "install":
+		info, err := setup.InstallService(spec)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Installed autostart service (%s): %s\n", info.Platform, info.Path)
+		return nil
+	case "uninstall", "remove":
+		info, err := setup.UninstallService(spec)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Removed autostart service (%s): %s\n", info.Platform, info.Path)
+		return nil
+	default:
+		return fmt.Errorf("unknown service action %q (expected status, install, or uninstall)", action)
+	}
 }

@@ -1,0 +1,12 @@
+.git
+.github
+dist/
+*.db
+*.db-wal
+*.db-shm
+*.fw
+waconnect
+waconnect.exe
+docs/assets/*.gif
+docs/assets/*.mp4
+.DS_Store

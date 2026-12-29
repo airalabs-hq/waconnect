@@ -209,7 +209,7 @@ type Controller interface {
 	SendEvent(ctx context.Context, chatJID, name, description, startSpec, endSpec, joinLink string) (string, error)
 	RespondEvent(ctx context.Context, chatJID, eventMsgID, response string) (string, error)
 	ForwardMessage(ctx context.Context, fromChatJID, msgID, toChatJID, mediaDir string) (string, error)
-	EditMessage(ctx context.Context, chatJID, msgID, newBody string) (string, error)
+	EditMessage(ctx context.Context, chatJID, msgID, newBody string, mentions []string) (string, error)
 	RevokeMessage(ctx context.Context, chatJID, msgID string) (string, error)
 	DownloadMedia(ctx context.Context, msg db.Message, destDir string) (string, []byte, error)
 	DownloadStatusMedia(ctx context.Context, st db.StatusUpdate, destDir string) (string, []byte, error)
@@ -689,14 +689,50 @@ func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string,
 		if len(mentionJIDs) > 0 {
 			ci.MentionedJID = mentionJIDs
 		}
-		waMsg = &waE2E.Message{
-			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-				Text:        proto.String(text),
-				ContextInfo: ci,
-			},
+		extMsg := &waE2E.ExtendedTextMessage{
+			Text:        proto.String(text),
+			ContextInfo: ci,
 		}
+		if !isLinkPreviewDisabled(ctx) {
+			if u := extractFirstURL(text); u != "" {
+				if lp := fetchLinkPreviewDefault(ctx, u); lp != nil && lp.Title != "" {
+					extMsg.MatchedText = proto.String(lp.MatchedText)
+					extMsg.Title = proto.String(lp.Title)
+					if lp.Description != "" {
+						extMsg.Description = proto.String(lp.Description)
+					}
+					if len(lp.JPEGThumbnail) > 0 {
+						extMsg.JPEGThumbnail = lp.JPEGThumbnail
+					}
+					extMsg.PreviewType = waE2E.ExtendedTextMessage_NONE.Enum()
+				}
+			}
+		}
+		waMsg = &waE2E.Message{ExtendedTextMessage: extMsg}
 	} else {
-		waMsg = &waE2E.Message{Conversation: proto.String(text)}
+		var lp *linkPreview
+		if !isLinkPreviewDisabled(ctx) {
+			if u := extractFirstURL(text); u != "" {
+				lp = fetchLinkPreviewDefault(ctx, u)
+			}
+		}
+		if lp != nil && lp.Title != "" {
+			extMsg := &waE2E.ExtendedTextMessage{
+				Text:        proto.String(text),
+				MatchedText: proto.String(lp.MatchedText),
+				Title:       proto.String(lp.Title),
+				PreviewType: waE2E.ExtendedTextMessage_NONE.Enum(),
+			}
+			if lp.Description != "" {
+				extMsg.Description = proto.String(lp.Description)
+			}
+			if len(lp.JPEGThumbnail) > 0 {
+				extMsg.JPEGThumbnail = lp.JPEGThumbnail
+			}
+			waMsg = &waE2E.Message{ExtendedTextMessage: extMsg}
+		} else {
+			waMsg = &waE2E.Message{Conversation: proto.String(text)}
+		}
 	}
 	resp, err := cli.SendMessage(ctx, target, waMsg)
 	if err != nil {

@@ -1,0 +1,25 @@
+services:
+  waconnect:
+    build: .
+    container_name: waconnect
+    restart: unless-stopped
+    # Strictly bind to host loopback only — never expose /mcp unencrypted to your LAN.
+    ports:
+      - "127.0.0.1:18742:18742"
+    volumes:
+      - waconnect_data:/data
+    environment:
+      # Set your local timezone so timestamps in wa_brief / wa_chat match your clock.
+      TZ: UTC
+      # Optional: Linked Devices display label on fresh pairing (default: waconnect)
+      # WACONNECT_DEVICE_NAME: waconnect
+      # Optional: Privacy firewall mode: blocklist (default), allowlist, or send_allowlist
+      # WACONNECT_FIREWALL_MODE: send_allowlist
+      # WACONNECT_ALLOWED_CHATS: "919876543210@s.whatsapp.net"
+      # Optional: Auto-transcribe incoming voice notes in background (requires whisper or WACONNECT_TRANSCRIBE_CMD)
+      # WACONNECT_AUTO_TRANSCRIBE: "0"
+      # Optional: Disable outbound URL link preview card fetching
+      # WACONNECT_DISABLE_LINK_PREVIEW: "0"
+
+volumes:
+  waconnect_data:

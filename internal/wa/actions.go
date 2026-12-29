@@ -104,9 +104,14 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	var wmType whatsmeow.MediaType
 	var voiceSeconds uint32
 	var voiceWaveform []byte
+	var imgW, imgH uint32
+	var imgThumb []byte
 	voiceConverted := false
 	switch kind {
 	case "image", "sticker":
+		if kind == "image" {
+			imgW, imgH, imgThumb = extractImageThumbnailAndDims(data)
+		}
 		wmType = whatsmeow.MediaImage
 	case "video":
 		wmType = whatsmeow.MediaVideo
@@ -157,6 +162,7 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	}
 	waMsg := buildMediaE2EMessage(kind, mimeType, fileName, caption, up, ctxInfo, viewOnce)
 	applyAudioMetadata(waMsg, voiceSeconds, voiceWaveform)
+	applyImageMetadata(waMsg, imgW, imgH, imgThumb)
 
 	resp, err := cli.SendMessage(ctx, target, waMsg)
 	if err != nil {
@@ -815,8 +821,9 @@ func (m *Manager) VotePoll(ctx context.Context, chatJID, pollMsgID string, optio
 	return resp.ID, nil
 }
 
-// EditMessage edits one of your previously sent text messages (within WhatsApp's 15-minute window).
-func (m *Manager) EditMessage(ctx context.Context, chatJID, msgID, newBody string) (string, error) {
+// EditMessage edits one of your previously sent text messages (within WhatsApp's 15-minute window),
+// preserving optional @mentions (resolved LID-safely with privacy firewall enforcement).
+func (m *Manager) EditMessage(ctx context.Context, chatJID, msgID, newBody string, mentions []string) (string, error) {
 	cli, err := m.connectedClient()
 	if err != nil {
 		return "", err
@@ -833,7 +840,22 @@ func (m *Manager) EditMessage(ctx context.Context, chatJID, msgID, newBody strin
 	if msgID == "" || newBody == "" {
 		return "", fmt.Errorf("edit_message_id and body are required")
 	}
-	editMsg := cli.BuildEdit(target, msgID, &waE2E.Message{Conversation: proto.String(newBody)})
+	mentionJIDs, err := m.resolveMentionJIDs(ctx, cli, target, mentions)
+	if err != nil {
+		return "", err
+	}
+	var payload *waE2E.Message
+	if len(mentionJIDs) > 0 {
+		payload = &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String(newBody),
+				ContextInfo: &waE2E.ContextInfo{MentionedJID: mentionJIDs},
+			},
+		}
+	} else {
+		payload = &waE2E.Message{Conversation: proto.String(newBody)}
+	}
+	editMsg := cli.BuildEdit(target, msgID, payload)
 	resp, err := cli.SendMessage(ctx, target, editMsg)
 	if err != nil {
 		return "", fmt.Errorf("whatsapp edit failed: %w", err)

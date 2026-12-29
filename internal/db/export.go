@@ -93,6 +93,9 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 			"chat_jid NOT IN (SELECT jid FROM blocked_chats)",
 			"NOT EXISTS (SELECT 1 FROM lid_map lm WHERE lm.lid = messages.chat_jid AND lm.phone_jid IN (SELECT jid FROM blocked_chats))",
 		)
+		if d.FirewallMode() == FirewallModeAllowlist {
+			conds = append(conds, "chat_jid IN (SELECT jid FROM allowed_chats)")
+		}
 	}
 	if opt.AfterTS > 0 {
 		conds = append(conds, "timestamp >= ?")
