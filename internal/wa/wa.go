@@ -853,6 +853,38 @@ func (m *Manager) handleEvent(rawEvt any) {
 		m.updatedAt = time.Now().Unix()
 		m.mu.Unlock()
 
+	case *events.ClientOutdated:
+		m.logger.Printf("WhatsApp rejected connection: client outdated (405) — local pairing preserved; upgrade waconnect")
+		m.mu.Lock()
+		m.state = "client_outdated"
+		m.lastError = "WhatsApp client version outdated (405) — upgrade waconnect and restart; your pairing is preserved (do not reset)"
+		m.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+
+	case *events.StreamReplaced:
+		m.logger.Printf("WhatsApp stream replaced by another instance — local pairing preserved")
+		m.mu.Lock()
+		m.state = "stream_replaced"
+		m.lastError = "WhatsApp session stream replaced by another daemon — stop duplicate instances and restart; your pairing is preserved"
+		m.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+
+	case *events.TemporaryBan:
+		m.logger.Printf("WhatsApp temporary ban (%s, expire=%s) — local pairing preserved", evt.Code, evt.Expire)
+		m.mu.Lock()
+		m.state = "temp_banned"
+		m.lastError = fmt.Sprintf("WhatsApp temporary restriction (%s) — wait before reconnecting; your local session is preserved", evt.String())
+		m.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+
+	case *events.ConnectFailure:
+		m.logger.Printf("WhatsApp connect failure (%s) — local pairing preserved", evt.Reason)
+		m.mu.Lock()
+		m.state = "connect_failed"
+		m.lastError = fmt.Sprintf("WhatsApp connect failed (%s) — your pairing is preserved; retry or upgrade waconnect", evt.Reason)
+		m.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+
 	case *events.LoggedOut:
 		m.logger.Printf("WhatsApp logged out (%s); resetting local session", evt.Reason)
 		go func() {

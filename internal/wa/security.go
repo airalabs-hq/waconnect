@@ -179,7 +179,7 @@ func checkUploadPathAllowed(realPath, dataDir string) error {
 	}
 	deniedBases := map[string]bool{
 		".netrc": true, ".npmrc": true, ".pypirc": true, ".git-credentials": true,
-		"tokens.json": true, "daemon.json": true, "daemon.log": true,
+		"tokens.json": true, "daemon.json": true, "daemon.log": true, "daemon.lock": true,
 		"whatsapp_session.db": true, "whatsapp_session.db-wal": true, "whatsapp_session.db-shm": true,
 		"whatsmeow.db": true, "whatsmeow.db-wal": true, "whatsmeow.db-shm": true,
 		"waconnect.db": true, "waconnect.db-wal": true, "waconnect.db-shm": true,

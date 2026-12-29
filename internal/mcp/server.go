@@ -2154,7 +2154,18 @@ func (s *Service) regPair(srv *sdkmcp.Server) {
 		overrideIdentity := devName != "" || devPlat != ""
 		snap := s.ctrl.Status()
 		if snap.Paired && !args.Reset {
-			return textResult(fmt.Sprintf("WhatsApp is already paired (%s, JID: %s). Pass reset=true to relink.", snap.Phone, snap.JID)), nil
+			switch snap.State {
+			case "client_outdated":
+				return textResult(fmt.Sprintf("WhatsApp is still paired (%s, JID: %s), but WhatsApp rejected this binary as outdated (405). Upgrade waconnect (`brew upgrade waconnect` or re-run the installer) and restart — your pairing is preserved so you do NOT need to reset or rescan.", snap.Phone, snap.JID)), nil
+			case "stream_replaced", "temp_banned", "connect_failed":
+				msg := snap.LastError
+				if msg == "" {
+					msg = "session temporarily disconnected (" + snap.State + ")"
+				}
+				return textResult(fmt.Sprintf("WhatsApp is still paired (%s, JID: %s): %s. Your pairing is preserved; pass reset=true only if you intentionally want to unlink and relink.", snap.Phone, snap.JID, msg)), nil
+			default:
+				return textResult(fmt.Sprintf("WhatsApp is already paired (%s, JID: %s). Pass reset=true to relink.", snap.Phone, snap.JID)), nil
+			}
 		}
 		if overrideIdentity {
 			if setter, ok := s.ctrl.(interface{ SetDeviceIdentity(name, platform string) }); ok {

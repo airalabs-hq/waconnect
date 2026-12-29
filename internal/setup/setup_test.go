@@ -3,13 +3,16 @@ package setup_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/airalabs-hq/waconnect/internal/mcp"
 	"github.com/airalabs-hq/waconnect/internal/setup"
@@ -389,5 +392,50 @@ func TestUpsertJSONCSupport(t *testing.T) {
 	cs, _ := doc["context_servers"].(map[string]any)
 	if cs["existing"] == nil || cs["whatsapp"] == nil {
 		t.Fatalf("expected both existing and whatsapp context_servers, got %#v", cs)
+	}
+}
+
+func TestDataDirLockExclusivityAndHandoff(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	// Unlocked dir reports unlocked immediately.
+	if !setup.WaitDataDirUnlocked(ctx, dir, 50*time.Millisecond) {
+		t.Fatal("expected fresh data dir to be unlocked")
+	}
+
+	// Acquire exclusive lock.
+	lock1, err := setup.AcquireDataDirLock(ctx, dir, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("acquire lock1: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(setup.LockPath(dir)); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 on daemon.lock, got mode=%v err=%v", fi.Mode().Perm(), err)
+		}
+	}
+
+	// Second caller cannot acquire while lock1 is held.
+	if _, err := setup.AcquireDataDirLock(ctx, dir, 100*time.Millisecond); !errors.Is(err, setup.ErrDaemonAlreadyRunning) {
+		t.Fatalf("expected ErrDaemonAlreadyRunning while locked, got %v", err)
+	}
+	if setup.WaitDataDirUnlocked(ctx, dir, 100*time.Millisecond) {
+		t.Fatal("expected WaitDataDirUnlocked to return false while lock1 is held")
+	}
+
+	// Handoff: releasing lock1 asynchronously allows AcquireDataDirLock to succeed cleanly.
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		_ = lock1.Release()
+	}()
+	lock2, err := setup.AcquireDataDirLock(ctx, dir, 2*time.Second)
+	if err != nil {
+		t.Fatalf("expected handoff AcquireDataDirLock to succeed after release, got %v", err)
+	}
+	if err := lock2.Release(); err != nil {
+		t.Fatalf("release lock2: %v", err)
+	}
+	if !setup.WaitDataDirUnlocked(ctx, dir, 100*time.Millisecond) {
+		t.Fatal("expected WaitDataDirUnlocked true after lock2 release")
 	}
 }

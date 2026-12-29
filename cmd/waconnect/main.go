@@ -123,6 +123,13 @@ func cmdServe(args []string) error {
 	if !isLoopbackBindAddr(cfg.BindAddr) {
 		return fmt.Errorf("refusing non-loopback bind address %q — waconnect only binds to 127.0.0.1, localhost, or ::1", cfg.BindAddr)
 	}
+	// Acquire exclusive per-profile lock BEFORE opening WhatsApp/SQLite and release LAST
+	// on shutdown so two daemons can never race on the same whatsapp_session.db during upgrades.
+	dataLock, err := setup.AcquireDataDirLock(context.Background(), cfg.DataDir, 6*time.Second)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dataLock.Release() }()
 	if !cfg.ExplicitAddr {
 		if picked, err := setup.PickAvailableLoopbackAddr(cfg.BindAddr); err == nil {
 			cfg.BindAddr = picked
@@ -568,12 +575,30 @@ func cmdStop(args []string) error {
 	if strings.TrimSpace(m.BindAddr) != "" {
 		stopURL = "http://" + strings.TrimSpace(m.BindAddr)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if h, hErr := setup.CheckHealth(context.Background(), stopURL); hErr != nil || !setup.HealthMatchesDataDir(h, cfg.DataDir, true) {
-			break
+	waitCleanExit := func(budget time.Duration) bool {
+		deadline := time.Now().Add(budget)
+		for time.Now().Before(deadline) {
+			h, hErr := setup.CheckHealth(context.Background(), stopURL)
+			healthGone := hErr != nil || !setup.HealthMatchesDataDir(h, cfg.DataDir, true)
+			if healthGone && setup.WaitDataDirUnlocked(context.Background(), cfg.DataDir, 0) {
+				return true
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
-		time.Sleep(50 * time.Millisecond)
+		return false
+	}
+	if !waitCleanExit(5 * time.Second) {
+		// Escalate to signal if HTTP /shutdown did not finish releasing SQLite/WhatsApp lock.
+		if proc, pErr := os.FindProcess(m.PID); pErr == nil {
+			if runtime.GOOS == "windows" {
+				_ = proc.Kill()
+			} else {
+				_ = proc.Signal(syscall.SIGTERM)
+			}
+		}
+		if !waitCleanExit(5 * time.Second) {
+			return fmt.Errorf("daemon pid %d did not release %s within 10s", m.PID, cfg.DataDir)
+		}
 	}
 	fmt.Printf("Stopped waconnect daemon (pid %d)\n", m.PID)
 	return nil

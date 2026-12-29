@@ -8,12 +8,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/airalabs-hq/waconnect/internal/db"
@@ -247,5 +249,56 @@ func TestSessionDBPermissionsHardened(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 permissions on whatsmeow.db, got %04o", fi.Mode().Perm())
+	}
+}
+
+func TestNonLogoutEventsPreserveSession(t *testing.T) {
+	dir := t.TempDir()
+	appDB, err := db.Open(filepath.Join(dir, "waconnect.db"))
+	if err != nil {
+		t.Fatalf("open app db: %v", err)
+	}
+	defer func() { _ = appDB.Close() }()
+
+	sessPath := filepath.Join(dir, "whatsapp_session.db")
+	mgr := NewManager(sessPath, appDB, nil)
+	defer mgr.Close()
+
+	mgr.mu.Lock()
+	err = mgr.openClientLocked(context.Background())
+	mgr.mu.Unlock()
+	if err != nil {
+		t.Fatalf("openClientLocked: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		evt       any
+		wantState string
+	}{
+		{"ClientOutdated", &events.ClientOutdated{}, "client_outdated"},
+		{"StreamReplaced", &events.StreamReplaced{}, "stream_replaced"},
+		{"TemporaryBan", &events.TemporaryBan{Code: events.TempBanSentToTooManyPeople, Expire: 5 * time.Minute}, "temp_banned"},
+		{"ConnectFailure", &events.ConnectFailure{Reason: events.ConnectFailureServiceUnavailable}, "connect_failed"},
+	}
+
+	for _, tc := range cases {
+		mgr.handleEvent(tc.evt)
+		snap := mgr.Status()
+		if snap.State != tc.wantState {
+			t.Fatalf("%s: expected state %q, got %q", tc.name, tc.wantState, snap.State)
+		}
+		if snap.LastError == "" {
+			t.Fatalf("%s: expected actionable LastError", tc.name)
+		}
+		if _, err := os.Stat(sessPath); err != nil {
+			t.Fatalf("%s: expected session DB preserved, stat err=%v", tc.name, err)
+		}
+		mgr.mu.RLock()
+		cliStillAlive := mgr.client != nil && mgr.sessionDB != nil
+		mgr.mu.RUnlock()
+		if !cliStillAlive {
+			t.Fatalf("%s: must not wipe client or sessionDB on non-logout event", tc.name)
+		}
 	}
 }

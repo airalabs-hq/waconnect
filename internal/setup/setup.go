@@ -447,23 +447,39 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 					stopped = true
 				}
 			}
-			if !stopped && hasMeta && meta.PID > 0 {
-				if proc, pErr := os.FindProcess(meta.PID); pErr == nil {
-					if runtime.GOOS == "windows" {
-						_ = proc.Kill()
-					} else {
-						_ = proc.Signal(syscall.SIGTERM)
+			sendSignalStop := func() {
+				if hasMeta && meta.PID > 0 {
+					if proc, pErr := os.FindProcess(meta.PID); pErr == nil {
+						if runtime.GOOS == "windows" {
+							_ = proc.Kill()
+						} else {
+							_ = proc.Signal(syscall.SIGTERM)
+						}
+						stopped = true
 					}
-					stopped = true
 				}
 			}
+			if !stopped {
+				sendSignalStop()
+			}
 			if stopped {
-				stopDeadline := time.Now().Add(2500 * time.Millisecond)
-				for time.Now().Before(stopDeadline) {
-					if nh, hErr := CheckHealth(ctx, cfg.BaseURL()); hErr != nil || !HealthMatchesDataDir(nh, cfg.DataDir, true) {
-						break
+				waitStopped := func(budget time.Duration) bool {
+					stopDeadline := time.Now().Add(budget)
+					for time.Now().Before(stopDeadline) {
+						nh, hErr := CheckHealth(ctx, cfg.BaseURL())
+						healthGone := hErr != nil || !HealthMatchesDataDir(nh, cfg.DataDir, true)
+						if healthGone && WaitDataDirUnlocked(ctx, cfg.DataDir, 0) {
+							return true
+						}
+						time.Sleep(50 * time.Millisecond)
 					}
-					time.Sleep(40 * time.Millisecond)
+					return false
+				}
+				if !waitStopped(6 * time.Second) {
+					sendSignalStop()
+					if !waitStopped(4 * time.Second) {
+						return nil, false, fmt.Errorf("previous waconnect daemon (v%s) did not release %s in time; stop it before retrying so WhatsApp pairing stays safe", h.Version, cfg.DataDir)
+					}
 				}
 			}
 		} else if cfg.ExplicitAddr {
