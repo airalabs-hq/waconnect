@@ -1,0 +1,24 @@
+name: Feature Request
+description: Suggest a new capability, AI host integration, or improvement
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or pain point are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you'd like it to work (CLI flag, MCP tool action, host integration, etc.).
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Any relevant examples, links, or constraints (e.g., token budget, privacy/firewall considerations).

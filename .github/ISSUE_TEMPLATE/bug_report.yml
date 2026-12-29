@@ -1,0 +1,59 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in waconnect
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Please scrub phone numbers, chat contents, and Bearer tokens before posting.**
+        For security vulnerabilities, see [SECURITY.md](../../SECURITY.md) instead of opening a public issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `waconnect ...`
+        2. Call `wa_...`
+        3. Observe error ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: waconnect version
+      description: Output of `waconnect version`
+      placeholder: v2.0.1
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (amd64)
+        - Linux (arm64)
+        - Windows (amd64)
+        - Windows (arm64)
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: AI Host / MCP Client
+      placeholder: Claude Code, Antigravity, Cursor, Codex, etc.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output (redacted)
+      description: Paste relevant CLI or MCP errors with private details removed.
+      render: shell
