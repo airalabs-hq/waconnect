@@ -16,6 +16,9 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-181A1F?style=flat&labelColor=0B0C0F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-101114?style=flat&labelColor=F4F5F7" /><img src="https://img.shields.io/badge/macOS%20·%20Linux%20·%20Windows-Pure%20Go-101114?style=flat&labelColor=F4F5F7" alt="macOS, Linux, Windows, Pure Go" /></picture>
   <a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/license-MIT-181A1F?style=flat&labelColor=0B0C0F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/license-MIT-101114?style=flat&labelColor=F4F5F7" /><img src="https://img.shields.io/badge/license-MIT-101114?style=flat&labelColor=F4F5F7" alt="MIT License" /></picture></a>
   <a href="https://github.com/airalabs-hq/waconnect/stargazers"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=F7F8FA&labelColor=0B0C0F&color=181A1F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=101114&labelColor=F4F5F7&color=101114" /><img src="https://img.shields.io/github/stars/airalabs-hq/waconnect?label=stars&style=flat&logo=github&logoColor=101114&labelColor=F4F5F7&color=101114" alt="GitHub Stars" /></picture></a>
+  <br />
+  <a href="https://registry.modelcontextprotocol.io"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/MCP%20Registry-Official-181A1F?style=flat&labelColor=0B0C0F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/MCP%20Registry-Official-101114?style=flat&labelColor=F4F5F7" /><img src="https://img.shields.io/badge/MCP%20Registry-Official-101114?style=flat&labelColor=F4F5F7" alt="Official MCP Registry" /></picture></a>
+  <a href="https://www.tensorblock.co/mcp/servers/github-airalabs-hq-waconnect-fbf57d08"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/TensorBlock-MCP%20Indexed-181A1F?style=flat&labelColor=0B0C0F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/TensorBlock-MCP%20Indexed-101114?style=flat&labelColor=F4F5F7" /><img src="https://img.shields.io/badge/TensorBlock-MCP%20Indexed-101114?style=flat&labelColor=F4F5F7" alt="Indexed on TensorBlock MCP Index" /></picture></a>
 </p>
 
 <p align="center">
@@ -341,8 +344,7 @@ Requires Go 1.27+ (see [`go.mod`](go.mod)), with no CGO or external system libra
 <br />
 
 <p align="center">
-  Built with <a href="https://github.com/tulir/whatsmeow">whatsmeow</a>, <a href="https://github.com/rotsch-repos/agentcaller">agentcaller</a>, <a href="https://github.com/modelcontextprotocol/go-sdk">go-sdk</a>, and <a href="https://gitlab.com/cznic/sqlite">modernc.org/sqlite</a>.<br />
-  Indexed on <a href="https://registry.modelcontextprotocol.io">Official MCP Registry</a> &nbsp;·&nbsp; <a href="https://www.tensorblock.co/mcp/servers/github-airalabs-hq-waconnect-fbf57d08">TensorBlock MCP Index</a>.
+  Built with <a href="https://github.com/tulir/whatsmeow">whatsmeow</a>, <a href="https://github.com/rotsch-repos/agentcaller">agentcaller</a>, <a href="https://github.com/modelcontextprotocol/go-sdk">go-sdk</a>, and <a href="https://gitlab.com/cznic/sqlite">modernc.org/sqlite</a>.
 </p>
 
 <br />

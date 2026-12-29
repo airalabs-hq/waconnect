@@ -30,7 +30,7 @@ body:
     attributes:
       label: waconnect version
       description: Output of `waconnect version`
-      placeholder: v2.0.2
+      placeholder: v2.0.3
     validations:
       required: true
   - type: dropdown

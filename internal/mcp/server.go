@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	Version            = "2.0.2"
+	Version            = "2.0.3"
 	maxPayloadRunes    = 12000
 	maxBatchChatsRead  = 5
 	maxBatchManage     = 25
