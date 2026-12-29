@@ -290,6 +290,20 @@ func DSN(dbPath string, readOnly bool) string {
 	return u.String() + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)"
 }
 
+// ChmodSQLiteFiles locks down a SQLite database file and its WAL/SHM sidecars
+// to owner-only (0600) permissions. No-op for in-memory databases or missing files.
+func ChmodSQLiteFiles(dbPath string) {
+	if dbPath == "" || dbPath == ":memory:" {
+		return
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		p := dbPath + suffix
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+			_ = os.Chmod(p, 0o600)
+		}
+	}
+}
+
 func Open(dbPath string) (*DB, error) {
 	w, err := sql.Open("sqlite", DSN(dbPath, false))
 	if err != nil {
@@ -349,6 +363,7 @@ func Open(dbPath string) (*DB, error) {
 		_ = d.Close()
 		return nil, err
 	}
+	ChmodSQLiteFiles(dbPath)
 	if err := d.BackfillChatNames(context.Background()); err != nil {
 		_ = d.Close()
 		return nil, err
@@ -1142,6 +1157,22 @@ func (d *DB) ResolveLID(jid string) string {
 		return pn
 	}
 	return canon
+}
+
+// ResolvePNToLID returns a known @lid JID mapped to the given phone JID, or "".
+func (d *DB) ResolvePNToLID(pnJID string) string {
+	canon := canonicalJIDKey(strings.TrimSpace(pnJID))
+	if canon == "" || strings.HasSuffix(canon, "@lid") {
+		return ""
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	for lid, pn := range d.lids {
+		if pn == canon && strings.HasSuffix(lid, "@lid") {
+			return lid
+		}
+	}
+	return ""
 }
 
 // IsBlocked returns true in O(1) if the chat (or its resolved @lid, AD-stripped JID, or raw phone) is blocked.

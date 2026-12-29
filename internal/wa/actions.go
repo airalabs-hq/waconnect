@@ -123,15 +123,9 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	}
 
 	var ctxInfo *waE2E.ContextInfo
-	var mentionJIDs []string
-	for _, raw := range mentions {
-		if j, pErr := parseTargetJID(m.resolveLID(raw)); pErr == nil && !j.IsEmpty() {
-			canon := j.ToNonAD().String()
-			if err := m.checkNotBlocked(raw, canon); err != nil {
-				return "", err
-			}
-			mentionJIDs = append(mentionJIDs, canon)
-		}
+	mentionJIDs, err := m.resolveMentionJIDs(ctx, cli, target, mentions)
+	if err != nil {
+		return "", err
 	}
 	if rt := strings.TrimSpace(replyToID); rt != "" {
 		var orig *db.Message
@@ -1095,7 +1089,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		if pushName == "" {
 			return "", fmt.Errorf("name (or text) is required for set_push_name")
 		}
-		if err := cli.SendAppState(ctx, appstate.BuildSettingPushName(pushName)); err != nil {
+		if err := m.sendAppState(ctx, cli, appstate.BuildSettingPushName(pushName)); err != nil {
 			return "", fmt.Errorf("set_push_name failed: %w", err)
 		}
 		m.mu.Lock()
@@ -1210,7 +1204,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			return "", fmt.Errorf("name is required for label_edit (or pass enabled=false with label=<id> to delete)")
 		}
 		color := parseLabelColor(req.Text)
-		if err := cli.SendAppState(ctx, appstate.BuildLabelEdit(id, name, color, deleted)); err != nil {
+		if err := m.sendAppState(ctx, cli, appstate.BuildLabelEdit(id, name, color, deleted)); err != nil {
 			return "", fmt.Errorf("label_edit failed: %w", err)
 		}
 		if m.db != nil {
@@ -1324,7 +1318,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			}
 			_ = cli.MarkRead(ctx, []types.MessageID{req.MessageID}, time.Now(), target, sender)
 		}
-		if err := cli.SendAppState(ctx, appstate.BuildMarkChatAsRead(target, read, time.Now(), nil)); err != nil {
+		if err := m.sendAppState(ctx, cli, appstate.BuildMarkChatAsRead(target, read, time.Now(), nil)); err != nil {
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
 		if read {
@@ -1358,7 +1352,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 
 	case "archive", "unarchive":
 		arch := action == "archive"
-		if err := cli.SendAppState(ctx, appstate.BuildArchive(target, arch, time.Time{}, nil)); err != nil {
+		if err := m.sendAppState(ctx, cli, appstate.BuildArchive(target, arch, time.Time{}, nil)); err != nil {
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
 		_ = m.db.SetChatArchived(ctx, canonical, arch)
@@ -1376,7 +1370,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 				return "", err
 			}
 		}
-		if err := cli.SendAppState(ctx, appstate.BuildMute(target, mute, dur)); err != nil {
+		if err := m.sendAppState(ctx, cli, appstate.BuildMute(target, mute, dur)); err != nil {
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
 		var mutedUntil int64
@@ -1398,7 +1392,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 
 	case "pin", "unpin":
 		pin := action == "pin"
-		if err := cli.SendAppState(ctx, appstate.BuildPin(target, pin)); err != nil {
+		if err := m.sendAppState(ctx, cli, appstate.BuildPin(target, pin)); err != nil {
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
 		_ = m.db.SetChatPinned(ctx, canonical, pin)
@@ -1422,7 +1416,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			}
 		}
 		starred := action == "star"
-		if err := cli.SendAppState(ctx, appstate.BuildStar(target, sender, msgID, req.FromMe, starred)); err != nil {
+		if err := m.sendAppState(ctx, cli, appstate.BuildStar(target, sender, msgID, req.FromMe, starred)); err != nil {
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
 		_ = m.db.SetMessageStarred(ctx, canonical, msgID, starred)
@@ -1517,7 +1511,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 
 	case "lock_chat", "unlock_chat":
 		locked := action == "lock_chat"
-		if err := cli.SendAppState(ctx, buildLockChatPatch(target, locked)); err != nil {
+		if err := m.sendAppState(ctx, cli, buildLockChatPatch(target, locked)); err != nil {
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
 		if locked {
@@ -1527,7 +1521,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 
 	case "status_mute", "status_unmute":
 		muted := action == "status_mute"
-		if err := cli.SendAppState(ctx, buildUserStatusMutePatch(target, muted)); err != nil {
+		if err := m.sendAppState(ctx, cli, buildUserStatusMutePatch(target, muted)); err != nil {
 			return "", fmt.Errorf("%s failed: %w", action, err)
 		}
 		if muted {
@@ -1581,7 +1575,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		if fullName == "" {
 			return "", fmt.Errorf("name is required for contact_save")
 		}
-		if err := cli.SendAppState(ctx, buildContactSavePatch(target, fullName, "")); err != nil {
+		if err := m.sendAppState(ctx, cli, buildContactSavePatch(target, fullName, "")); err != nil {
 			return "", fmt.Errorf("contact_save failed: %w", err)
 		}
 		if m.db != nil {
@@ -1592,7 +1586,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		return fmt.Sprintf("Saved contact %q (%s)", fullName, canonical), nil
 
 	case "contact_delete":
-		if err := cli.SendAppState(ctx, buildContactDeletePatch(target)); err != nil {
+		if err := m.sendAppState(ctx, cli, buildContactDeletePatch(target)); err != nil {
 			return "", fmt.Errorf("contact_delete failed: %w", err)
 		}
 		if m.db != nil {
@@ -1620,13 +1614,13 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			}
 		}
 		if action == "delete_chat" {
-			if err := cli.SendAppState(ctx, appstate.BuildDeleteChat(target, lastTS, lastKey, req.DeleteMedia)); err != nil {
+			if err := m.sendAppState(ctx, cli, appstate.BuildDeleteChat(target, lastTS, lastKey, req.DeleteMedia)); err != nil {
 				return "", fmt.Errorf("delete_chat failed: %w", err)
 			}
 			_ = m.db.DeleteChatLocal(ctx, canonical)
 			return fmt.Sprintf("Deleted chat %s (WhatsApp + local store)", canonical), nil
 		}
-		if err := cli.SendAppState(ctx, buildClearChatPatch(target, lastTS, lastKey, req.DeleteMedia)); err != nil {
+		if err := m.sendAppState(ctx, cli, buildClearChatPatch(target, lastTS, lastKey, req.DeleteMedia)); err != nil {
 			return "", fmt.Errorf("clear_chat failed: %w", err)
 		}
 		_ = m.db.ClearChatLocal(ctx, canonical)
@@ -1757,7 +1751,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 				}
 			}
 		}
-		if err := cli.SendAppState(ctx, buildDeleteForMePatch(target, sender, msgID, fromMe, msgTS, req.DeleteMedia)); err != nil {
+		if err := m.sendAppState(ctx, cli, buildDeleteForMePatch(target, sender, msgID, fromMe, msgTS, req.DeleteMedia)); err != nil {
 			return "", fmt.Errorf("delete_for_me failed: %w", err)
 		}
 		if m.db != nil {
@@ -1781,7 +1775,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			labeled = *req.Enabled
 		}
 		if action == "label_chat" {
-			if err := cli.SendAppState(ctx, appstate.BuildLabelChat(target, labelID, labeled)); err != nil {
+			if err := m.sendAppState(ctx, cli, appstate.BuildLabelChat(target, labelID, labeled)); err != nil {
 				return "", fmt.Errorf("label_chat failed: %w", err)
 			}
 			if m.db != nil {
@@ -1796,7 +1790,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 		if msgID == "" {
 			return "", fmt.Errorf("message_id is required for label_message")
 		}
-		if err := cli.SendAppState(ctx, appstate.BuildLabelMessage(target, labelID, msgID, labeled)); err != nil {
+		if err := m.sendAppState(ctx, cli, appstate.BuildLabelMessage(target, labelID, msgID, labeled)); err != nil {
 			return "", fmt.Errorf("label_message failed: %w", err)
 		}
 		if m.db != nil {

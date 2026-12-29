@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1419,5 +1420,38 @@ func TestExportWhatsAppNativeTxtAndZip(t *testing.T) {
 	}
 	if _, err := os.Stat(cancelOut); !os.IsNotExist(err) {
 		t.Fatalf("cancelled export must not leave committed file %q", cancelOut)
+	}
+}
+
+func TestSQLiteFilePermissionsAndResolvePNToLID(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "waconnect.db")
+	d, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(dbPath)
+		if err != nil {
+			t.Fatalf("stat db: %v", err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 permissions on waconnect.db, got %04o", fi.Mode().Perm())
+		}
+	}
+
+	if err := d.UpsertLID(ctx, "123456789012345@lid", "919876543210@s.whatsapp.net"); err != nil {
+		t.Fatalf("upsert lid: %v", err)
+	}
+	if got := d.ResolvePNToLID("919876543210@s.whatsapp.net"); got != "123456789012345@lid" {
+		t.Fatalf("expected 123456789012345@lid, got %q", got)
+	}
+	if got := d.ResolvePNToLID("919876543210:12@s.whatsapp.net"); got != "123456789012345@lid" {
+		t.Fatalf("expected AD-stripped PN lookup to return @lid, got %q", got)
+	}
+	if got := d.ResolvePNToLID("910000000000@s.whatsapp.net"); got != "" {
+		t.Fatalf("expected empty for unmapped PN, got %q", got)
 	}
 }

@@ -37,6 +37,16 @@ type mockWA struct {
 	actions    []string
 	manageReqs []wa.ManageChatReq
 	evSubs     map[chan wa.LiveEvent]struct{}
+	deviceName string
+	devicePlat string
+	restartCnt int
+}
+
+func (m *mockWA) SetDeviceIdentity(name, platform string) {
+	m.mu.Lock()
+	m.deviceName = name
+	m.devicePlat = platform
+	m.mu.Unlock()
 }
 
 func (m *mockWA) SubscribeEvents() (<-chan wa.LiveEvent, func()) {
@@ -264,7 +274,12 @@ func (m *mockWA) Status() wa.StatusSnapshot {
 	return wa.StatusSnapshot{State: "pairing", Paired: false, QRPNG: png, QRASCII: ascii}
 }
 
-func (m *mockWA) RestartPairing(context.Context) error { return nil }
+func (m *mockWA) RestartPairing(context.Context) error {
+	m.mu.Lock()
+	m.restartCnt++
+	m.mu.Unlock()
+	return nil
+}
 func (m *mockWA) PairWithPhone(_ context.Context, phone string) (string, error) {
 	return "ABCD-1234", nil
 }
@@ -1727,6 +1742,40 @@ func TestMCPWhatsAppNativeAndZipExport(t *testing.T) {
 	})
 	if err != nil || blkRes == nil || !blkRes.IsError {
 		t.Fatalf("expected blocked chat export denied, got err=%v body=%s", err, extractText(blkRes))
+	}
+}
+
+func TestPairDeviceIdentityOverride(t *testing.T) {
+	ctx := context.Background()
+	ts, _, ctrl, tokens := setupTestServer(t, true)
+
+	// Calling wa_pair with device_name while already paired (without reset=true) must NOT mutate identity.
+	res, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_pair", map[string]any{
+		"device_name": "whatsmeow",
+	})
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("wa_pair paired check failed: err=%v body=%s", err, extractText(res))
+	}
+	ctrl.mu.Lock()
+	if ctrl.deviceName != "" {
+		t.Fatalf("expected device identity untouched while paired without reset, got %q", ctrl.deviceName)
+	}
+	ctrl.paired = false
+	ctrl.mu.Unlock()
+
+	// Calling wa_pair with device_name/device_platform when unpaired applies override and refreshes QR.
+	res, err = mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_pair", map[string]any{
+		"device_name":     "whatsmeow",
+		"device_platform": "chrome",
+	})
+	if err != nil || res == nil || res.IsError {
+		t.Fatalf("wa_pair override failed: err=%v body=%s", err, extractText(res))
+	}
+	ctrl.mu.Lock()
+	gotName, gotPlat, gotRestarts := ctrl.deviceName, ctrl.devicePlat, ctrl.restartCnt
+	ctrl.mu.Unlock()
+	if gotName != "whatsmeow" || gotPlat != "chrome" || gotRestarts == 0 {
+		t.Fatalf("expected override whatsmeow/chrome with RestartPairing, got name=%q plat=%q restarts=%d", gotName, gotPlat, gotRestarts)
 	}
 }
 

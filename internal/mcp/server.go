@@ -2131,15 +2131,17 @@ func (s *Service) regCall(srv *sdkmcp.Server) {
 // --- Tool 8: wa_pair ---
 
 type pairArgs struct {
-	Phone string `json:"phone,omitempty"`
-	Reset bool   `json:"reset,omitempty"`
+	Phone          string `json:"phone,omitempty"`
+	Reset          bool   `json:"reset,omitempty"`
+	DeviceName     string `json:"device_name,omitempty"`
+	DevicePlatform string `json:"device_platform,omitempty"`
 }
 
 func (s *Service) regPair(srv *sdkmcp.Server) {
 	srv.AddTool(&sdkmcp.Tool{
 		Name:        "wa_pair",
-		Description: "Link WhatsApp via inline QR or 8-digit code (pass phone digits).",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"phone":{"type":"string"},"reset":{"type":"boolean"}}}`),
+		Description: "Link WhatsApp via inline QR or 8-digit code (pass phone digits; optional device_name/device_platform override).",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"phone":{"type":"string"},"reset":{"type":"boolean"},"device_name":{"type":"string"},"device_platform":{"type":"string"}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{DestructiveHint: boolPtr(false)},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args pairArgs
@@ -2147,14 +2149,23 @@ func (s *Service) regPair(srv *sdkmcp.Server) {
 			return er, nil
 		}
 		phone := strings.TrimSpace(args.Phone)
+		devName := strings.TrimSpace(args.DeviceName)
+		devPlat := strings.TrimSpace(args.DevicePlatform)
+		overrideIdentity := devName != "" || devPlat != ""
+		snap := s.ctrl.Status()
+		if snap.Paired && !args.Reset {
+			return textResult(fmt.Sprintf("WhatsApp is already paired (%s, JID: %s). Pass reset=true to relink.", snap.Phone, snap.JID)), nil
+		}
+		if overrideIdentity {
+			if setter, ok := s.ctrl.(interface{ SetDeviceIdentity(name, platform string) }); ok {
+				setter.SetDeviceIdentity(devName, devPlat)
+			}
+		}
 		if args.Reset {
 			if err := s.ctrl.ResetSession(ctx, phone == ""); err != nil {
 				return errResult(fmt.Sprintf("Failed to reset WhatsApp session: %v", err)), nil
 			}
-		}
-		snap := s.ctrl.Status()
-		if snap.Paired && !args.Reset {
-			return textResult(fmt.Sprintf("WhatsApp is already paired (%s, JID: %s). Pass reset=true to relink.", snap.Phone, snap.JID)), nil
+			snap = s.ctrl.Status()
 		}
 		if phone != "" {
 			code, err := s.ctrl.PairWithPhone(ctx, phone)
@@ -2163,7 +2174,7 @@ func (s *Service) regPair(srv *sdkmcp.Server) {
 			}
 			return textResult(fmt.Sprintf("WhatsApp 8-digit pairing code: **%s**\n\nOn your phone: **WhatsApp → Settings → Linked Devices → Link a Device → Link with phone number instead** and enter `%s`.", code, code)), nil
 		}
-		if len(snap.QRPNG) == 0 && snap.QRASCII == "" {
+		if (len(snap.QRPNG) == 0 && snap.QRASCII == "") || (overrideIdentity && !args.Reset) {
 			_ = s.ctrl.RestartPairing(ctx)
 			snap = s.ctrl.WaitForQR(ctx, 8*time.Second)
 		}

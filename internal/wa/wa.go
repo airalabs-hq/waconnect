@@ -257,6 +257,9 @@ type Manager struct {
 	baseCancel          context.CancelFunc
 	syncContactsRunning atomic.Bool
 	syncGroupsRunning   atomic.Bool
+	appStateMu          sync.Mutex
+	presenceLoopOnce    sync.Once
+	groupAddrModes      map[string]types.AddressingMode
 	activeCalls       map[string]activeCall
 	histWaiters       map[chan struct{}]struct{}
 	mediaRetryWaiters map[string]*mediaRetryWaiter
@@ -378,6 +381,7 @@ func (m *Manager) openClientLocked(ctx context.Context) error {
 		_ = sDB.Close()
 		return fmt.Errorf("upgrade whatsmeow store: %w", err)
 	}
+	db.ChmodSQLiteFiles(m.sessionDBPath)
 	dev, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		_ = sDB.Close()
@@ -656,14 +660,9 @@ func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string,
 		return "", err
 	}
 	var waMsg *waE2E.Message
-	var mentionJIDs []string
-	for _, raw := range mentions {
-		if j, pErr := parseTargetJID(m.resolveLID(raw)); pErr == nil && !j.IsEmpty() {
-			if err := m.checkNotBlocked(raw, j.ToNonAD().String()); err != nil {
-				return "", err
-			}
-			mentionJIDs = append(mentionJIDs, j.ToNonAD().String())
-		}
+	mentionJIDs, err := m.resolveMentionJIDs(ctx, cli, target, mentions)
+	if err != nil {
+		return "", err
 	}
 	if rt := strings.TrimSpace(replyToID); rt != "" || len(mentionJIDs) > 0 {
 		var ci *waE2E.ContextInfo
@@ -843,6 +842,8 @@ func (m *Manager) handleEvent(rawEvt any) {
 		m.mu.Unlock()
 		go m.syncGroups(cli)
 		go m.syncContacts(cli)
+		go m.pulsePresence(cli)
+		m.startPresenceKeepalive()
 
 	case *events.Disconnected:
 		m.mu.Lock()
@@ -1443,15 +1444,26 @@ func (m *Manager) syncGroups(cli *whatsmeow.Client) {
 	if err != nil {
 		return
 	}
-	chats := make([]db.Chat, 0, len(groups))
+	batch := db.Batch{
+		Chats: make([]db.Chat, 0, len(groups)),
+	}
 	for _, g := range groups {
 		if g != nil && !g.JID.IsEmpty() {
-			chats = append(chats, db.Chat{
-				JID: g.JID.ToNonAD().String(), Name: g.Name, IsGroup: true, UnreadCount: -1,
+			gjid := g.JID.ToNonAD().String()
+			if g.AddressingMode != "" {
+				m.setGroupAddressingMode(gjid, g.AddressingMode)
+			}
+			batch.Chats = append(batch.Chats, db.Chat{
+				JID: gjid, Name: g.Name, IsGroup: true, UnreadCount: -1,
 			})
+			for _, p := range g.Participants {
+				if !p.LID.IsEmpty() && !p.PhoneNumber.IsEmpty() {
+					batch.LIDs = append(batch.LIDs, [2]string{p.LID.ToNonAD().String(), p.PhoneNumber.ToNonAD().String()})
+				}
+			}
 		}
 	}
-	_ = m.db.UpsertChats(ctx, chats)
+	_ = m.db.UpsertBatch(ctx, batch)
 }
 
 func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync) {
@@ -1494,6 +1506,7 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	var keepEvts []*events.Message
 	var pollVoteEvts []*events.Message
 	var eventRespEvts []*events.Message
+	var standaloneReactions []db.Reaction
 	for _, conv := range evt.Data.GetConversations() {
 		rawID := strings.TrimSpace(conv.GetID())
 		if rawID == "" || strings.HasSuffix(rawID, "@broadcast") || strings.HasSuffix(rawID, "@newsletter") {
@@ -1511,8 +1524,12 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 		if conv.GetMarkedAsUnread() && unread == 0 {
 			unread = 1
 		}
+		chatName := firstNonEmpty(conv.GetDisplayName(), conv.GetName())
+		if chatName == "" && resolvedChat == "0@s.whatsapp.net" {
+			chatName = "WhatsApp"
+		}
 		batch.Chats = append(batch.Chats, db.Chat{
-			JID: resolvedChat, Name: firstNonEmpty(conv.GetDisplayName(), conv.GetName()),
+			JID: resolvedChat, Name: chatName,
 			Phone: phoneOf(resolvedChat), LID: conv.GetLidJID(),
 			IsGroup: chatJID.Server == types.GroupServer, IsBusiness: conv.GetIsMarketingMessageThread(),
 			UnreadCount: unread, Archived: conv.GetArchived(), ArchivedSet: true,
@@ -1539,7 +1556,7 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 					}
 					if rx, ok := m.parseReactionEvent(ctx, parsed, localLIDs); ok {
 						if rx.TargetMsgID != "" && rx.ChatJID != "" {
-							batch.Reactions = append(batch.Reactions, rx)
+							standaloneReactions = append(standaloneReactions, rx)
 						}
 						continue
 					}
@@ -1559,10 +1576,16 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 						if poll := extractPollMeta(msg.ChatJID, parsed); poll != nil {
 							batch.Polls = append(batch.Polls, *poll)
 						}
+						if embedded := m.extractHistoryEmbeddedReactions(ctx, msg.ChatJID, msg.ID, msg.Timestamp, webMsg.GetReactions(), localLIDs); len(embedded) > 0 {
+							batch.Reactions = append(batch.Reactions, embedded...)
+						}
 					}
 				}
 			}
 		}
+	}
+	if len(standaloneReactions) > 0 {
+		batch.Reactions = append(batch.Reactions, standaloneReactions...)
 	}
 	_ = m.db.UpsertBatch(ctx, batch)
 	for _, pe := range protoEvts {
@@ -2297,7 +2320,11 @@ func cleanDigits(s string) string {
 
 func phoneOf(jid string) string {
 	if strings.HasSuffix(jid, "@s.whatsapp.net") {
-		return strings.Split(jid, "@")[0]
+		user := strings.Split(jid, "@")[0]
+		if user == "" || user == "0" {
+			return ""
+		}
+		return user
 	}
 	return ""
 }

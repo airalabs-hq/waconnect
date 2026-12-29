@@ -198,9 +198,18 @@ func cmdConnect(args []string) error {
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
 	profile := fs.String("profile", "", "Account profile name for multi-account setups (e.g. work)")
 	addr := fs.String("addr", "", "Loopback bind address")
+	deviceName := fs.String("device-name", "", "Optional WhatsApp Linked Devices name on fresh pairing (e.g. whatsmeow, or WACONNECT_DEVICE_NAME)")
+	devicePlatform := fs.String("device-platform", "", "Optional WhatsApp Linked Devices platform icon on fresh pairing (e.g. desktop, chrome, or WACONNECT_DEVICE_PLATFORM)")
 	noWrite := fs.Bool("no-write", false, "Output config snippets without modifying agent config files")
 	asJSON := fs.Bool("json", false, "Emit strict JSON output")
 	_ = fs.Parse(args)
+
+	if dn := strings.TrimSpace(*deviceName); dn != "" {
+		_ = os.Setenv("WACONNECT_DEVICE_NAME", dn)
+	}
+	if dp := strings.TrimSpace(*devicePlatform); dp != "" {
+		_ = os.Setenv("WACONNECT_DEVICE_PLATFORM", dp)
+	}
 
 	if *mode != "read_send" && *mode != "read_only" {
 		return fmt.Errorf("invalid --mode %q (expected read_send or read_only)", *mode)
@@ -451,7 +460,16 @@ func cmdPair(args []string) error {
 	addr := fs.String("addr", "", "Daemon address")
 	phone := fs.String("phone", "", "Optional phone number with country code for 8-digit pairing code")
 	reset := fs.Bool("reset", false, "Unlink existing session before pairing")
+	deviceName := fs.String("device-name", "", "Optional WhatsApp Linked Devices name on fresh pairing (e.g. whatsmeow)")
+	devicePlatform := fs.String("device-platform", "", "Optional WhatsApp Linked Devices platform icon on fresh pairing (e.g. desktop, chrome)")
 	_ = fs.Parse(args)
+
+	if dn := strings.TrimSpace(*deviceName); dn != "" {
+		_ = os.Setenv("WACONNECT_DEVICE_NAME", dn)
+	}
+	if dp := strings.TrimSpace(*devicePlatform); dp != "" {
+		_ = os.Setenv("WACONNECT_DEVICE_PLATFORM", dp)
+	}
 
 	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
 	if err != nil {
@@ -475,6 +493,12 @@ func cmdPair(args []string) error {
 	}
 	if *reset {
 		callArgs["reset"] = true
+	}
+	if dn := strings.TrimSpace(*deviceName); dn != "" {
+		callArgs["device_name"] = dn
+	}
+	if dp := strings.TrimSpace(*devicePlatform); dp != "" {
+		callArgs["device_platform"] = dp
 	}
 	res, err := mcp.CallTool(context.Background(), cfg.MCPURL(), tokens.Full, "wa_pair", callArgs)
 	if err != nil {
