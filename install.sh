@@ -25,11 +25,24 @@ print_path_hint() {
   esac
 }
 
+WORK_DIR="$(mktemp -d)"
+TMP_DEST="$INSTALL_DIR/.${BIN_NAME}.new.$$"
+trap 'rm -rf "$WORK_DIR" "$TMP_DEST"' EXIT
+
+# Atomic same-filesystem replace so upgrading works even while waconnect is running
+# (avoids Linux ETXTBSY when /tmp and $INSTALL_DIR are on different filesystems).
+install_binary_atomic() {
+  src="$1"
+  cp "$src" "$TMP_DEST"
+  chmod +x "$TMP_DEST"
+  mv -f "$TMP_DEST" "$INSTALL_DIR/$BIN_NAME"
+}
+
 # 1. If executed inside a local checkout, build directly from source.
 if [ -f "./go.mod" ] && [ -f "./cmd/waconnect/main.go" ] && command -v go >/dev/null 2>&1; then
   echo "Building $BIN_NAME from local checkout (CGO_ENABLED=0)..."
-  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$INSTALL_DIR/$BIN_NAME" ./cmd/waconnect
-  chmod +x "$INSTALL_DIR/$BIN_NAME"
+  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$WORK_DIR/$BIN_NAME" ./cmd/waconnect
+  install_binary_atomic "$WORK_DIR/$BIN_NAME"
   echo "Installed: $INSTALL_DIR/$BIN_NAME"
   print_path_hint
   exit 0
@@ -40,8 +53,6 @@ ASSET="${BIN_NAME}_${OS}_${ARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/latest/download"
 RELEASE_URL="${BASE_URL}/${ASSET}"
 CHECKSUMS_URL="${BASE_URL}/checksums.txt"
-WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "$WORK_DIR"' EXIT
 
 verify_sha256() {
   file="$1"
@@ -76,8 +87,7 @@ if command -v curl >/dev/null 2>&1; then
     fi
     tar -xzf "$WORK_DIR/$ASSET" -C "$WORK_DIR"
     if [ -f "$WORK_DIR/$BIN_NAME" ]; then
-      chmod +x "$WORK_DIR/$BIN_NAME"
-      mv -f "$WORK_DIR/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
+      install_binary_atomic "$WORK_DIR/$BIN_NAME"
       echo "Installed prebuilt binary: $INSTALL_DIR/$BIN_NAME"
       print_path_hint
       exit 0
@@ -95,10 +105,10 @@ fi
 echo "Building $BIN_NAME from https://github.com/${REPO} (pure Go, CGO_ENABLED=0)..."
 if command -v git >/dev/null 2>&1; then
   git clone --depth 1 "https://github.com/${REPO}.git" "$WORK_DIR/src" >/dev/null 2>&1
-  (cd "$WORK_DIR/src" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$INSTALL_DIR/$BIN_NAME" ./cmd/waconnect)
+  (cd "$WORK_DIR/src" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$WORK_DIR/$BIN_NAME" ./cmd/waconnect)
 else
-  GOBIN="$INSTALL_DIR" CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" "github.com/${REPO}/cmd/waconnect@latest"
+  GOBIN="$WORK_DIR" CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" "github.com/${REPO}/cmd/waconnect@latest"
 fi
-chmod +x "$INSTALL_DIR/$BIN_NAME"
+install_binary_atomic "$WORK_DIR/$BIN_NAME"
 echo "Installed: $INSTALL_DIR/$BIN_NAME"
 print_path_hint
