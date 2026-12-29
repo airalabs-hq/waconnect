@@ -40,3 +40,40 @@ jobs:
             arch="${target#*/}"
             CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o /dev/null ./cmd/waconnect
           done
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Validate install.ps1 syntax
+        shell: pwsh
+        run: |
+          $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "install.ps1"), [ref]$null, [ref]$errs)
+          if ($errs.Count -gt 0) {
+            $errs | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+
+      - name: Vet (Windows)
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          go vet ./...
+
+      - name: Test (Windows, CGO_ENABLED=0)
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          go test -count=1 ./...
+
+      - name: Build waconnect.exe
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          go build -trimpath -o waconnect.exe ./cmd/waconnect

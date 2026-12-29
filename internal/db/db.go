@@ -274,6 +274,24 @@ type ChatSummary struct {
 	Contact      *Contact `json:"contact,omitempty"`
 }
 
+// FormatSQLiteFileURI converts a local filesystem path (POSIX or Windows) into a
+// valid SQLite file: URI per https://www.sqlite.org/uri.html.
+func FormatSQLiteFileURI(abs string) string {
+	slash := strings.ReplaceAll(abs, `\`, "/")
+	if strings.HasPrefix(slash, "//") {
+		rest := strings.TrimPrefix(slash, "//")
+		if idx := strings.IndexByte(rest, '/'); idx > 0 {
+			u := url.URL{Scheme: "file", Host: rest[:idx], Path: rest[idx:]}
+			return u.String()
+		}
+	}
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	u := url.URL{Scheme: "file", Path: slash}
+	return u.String()
+}
+
 // DSN constructs a modernc.org/sqlite DSN tuned for WAL speed and safe concurrency.
 func DSN(dbPath string, readOnly bool) string {
 	if dbPath == ":memory:" {
@@ -283,11 +301,11 @@ func DSN(dbPath string, readOnly bool) string {
 	if err != nil {
 		abs = dbPath
 	}
-	u := url.URL{Scheme: "file", Path: abs}
+	uri := FormatSQLiteFileURI(abs)
 	if readOnly {
-		return u.String() + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)&_pragma=query_only(1)"
+		return uri + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)&_pragma=query_only(1)"
 	}
-	return u.String() + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)"
+	return uri + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(67108864)"
 }
 
 // ChmodSQLiteFiles locks down a SQLite database file and its WAL/SHM sidecars

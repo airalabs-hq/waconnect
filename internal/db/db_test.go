@@ -1455,3 +1455,32 @@ func TestSQLiteFilePermissionsAndResolvePNToLID(t *testing.T) {
 		t.Fatalf("expected empty for unmapped PN, got %q", got)
 	}
 }
+
+func TestFormatSQLiteFileURIWindowsAndPOSIX(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{
+			in:   `/Users/alice/.waconnect/waconnect.db`,
+			want: `file:///Users/alice/.waconnect/waconnect.db`,
+		},
+		{
+			in:   `C:\Users\Alice Smith\.waconnect\waconnect.db`,
+			want: `file:///C:/Users/Alice%20Smith/.waconnect/waconnect.db`,
+		},
+		{
+			in:   `D:\data\team#1\whatsapp_session.db`,
+			want: `file:///D:/data/team%231/whatsapp_session.db`,
+		},
+		{
+			in:   `\\fileserver\share\waconnect.db`,
+			want: `file://fileserver/share/waconnect.db`,
+		},
+	}
+	for _, tc := range cases {
+		if got := db.FormatSQLiteFileURI(tc.in); got != tc.want {
+			t.Errorf("FormatSQLiteFileURI(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
