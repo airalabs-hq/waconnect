@@ -5,10 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,6 +37,93 @@ type DaemonMeta struct {
 	PID      int    `json:"pid"`
 	BindAddr string `json:"bind_addr"`
 	Version  string `json:"version"`
+}
+
+// NormalizeClientAddr converts wildcard bind hosts (0.0.0.0, ::, or empty host)
+// into loopback equivalents (127.0.0.1 / ::1) so client HTTP calls work cross-OS.
+func NormalizeClientAddr(addr string) string {
+	a := strings.TrimSpace(addr)
+	if a == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(a)
+	if err != nil {
+		return a
+	}
+	switch strings.TrimSpace(host) {
+	case "", "0.0.0.0":
+		return net.JoinHostPort("127.0.0.1", port)
+	case "::":
+		return net.JoinHostPort("::1", port)
+	default:
+		return net.JoinHostPort(host, port)
+	}
+}
+
+// ClientBaseURL builds an http:// base URL with wildcard hosts normalized to loopback.
+func ClientBaseURL(addr string) string {
+	return "http://" + NormalizeClientAddr(addr)
+}
+
+// NormalizeClientURL converts wildcard hosts (0.0.0.0, ::) in an HTTP(S) URL to loopback.
+func NormalizeClientURL(rawURL string) string {
+	s := strings.TrimSpace(rawURL)
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return s
+	}
+	var normHost string
+	switch u.Hostname() {
+	case "0.0.0.0":
+		normHost = "127.0.0.1"
+	case "::":
+		normHost = "::1"
+	default:
+		return s
+	}
+	if port := u.Port(); port != "" {
+		u.Host = net.JoinHostPort(normHost, port)
+	} else if strings.Contains(normHost, ":") {
+		u.Host = "[" + normHost + "]"
+	} else {
+		u.Host = normHost
+	}
+	return u.String()
+}
+
+// IsLoopbackURL reports whether rawURL is an http(s) URL pointing strictly to a
+// loopback host (127.0.0.1, localhost, ::1, or any loopback IP) and rejects spoofed
+// hostnames such as 127.0.0.1.evil.com.
+func IsLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// BaseURL returns the normalized client base URL for this daemon metadata.
+func (m *DaemonMeta) BaseURL() string {
+	if m == nil || strings.TrimSpace(m.BindAddr) == "" {
+		return ""
+	}
+	return ClientBaseURL(m.BindAddr)
+}
+
+// MCPURL returns the normalized client MCP URL for this daemon metadata.
+func (m *DaemonMeta) MCPURL() string {
+	if base := m.BaseURL(); base != "" {
+		return base + "/mcp"
+	}
+	return ""
 }
 
 type Health struct {
@@ -149,7 +239,7 @@ func ListProfiles(ctx context.Context, baseDir string) ([]ProfileInfo, error) {
 		pi := ProfileInfo{Name: name, DataDir: dir, State: "stopped"}
 		if m, err := ReadDaemonMeta(dir); err == nil && strings.TrimSpace(m.BindAddr) != "" {
 			pi.BindAddr = strings.TrimSpace(m.BindAddr)
-			if h, hErr := CheckHealth(ctx, "http://"+pi.BindAddr); hErr == nil && HealthMatchesDataDir(h, dir, true) {
+			if h, hErr := CheckHealth(ctx, m.BaseURL()); hErr == nil && HealthMatchesDataDir(h, dir, true) {
 				pi.Running = true
 				pi.Paired = h.Paired
 				pi.Connected = h.Connected
@@ -231,6 +321,9 @@ func PreferredBindAddr(dataDir string) string {
 	if key == "" {
 		key = filepath.Clean(dataDir)
 	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		key = strings.ToLower(key)
+	}
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key))
 	port := 18743 + int(h.Sum32()%1000)
@@ -270,7 +363,7 @@ func (c *Config) AppDBPath() string     { return filepath.Join(c.DataDir, "wacon
 func (c *Config) TokensPath() string    { return filepath.Join(c.DataDir, "tokens.json") }
 func (c *Config) MetaPath() string      { return filepath.Join(c.DataDir, "daemon.json") }
 func (c *Config) LogPath() string       { return filepath.Join(c.DataDir, "daemon.log") }
-func (c *Config) BaseURL() string       { return "http://" + c.BindAddr }
+func (c *Config) BaseURL() string       { return ClientBaseURL(c.BindAddr) }
 func (c *Config) MCPURL() string        { return c.BaseURL() + "/mcp" }
 
 func LoadOrCreateTokens(dataDir string) (mcp.Tokens, error) {
@@ -318,11 +411,19 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	_ = os.Chmod(tmp, perm)
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	backoffs := []time.Duration{15 * time.Millisecond, 30 * time.Millisecond, 50 * time.Millisecond, 80 * time.Millisecond}
+	var renameErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		renameErr = os.Rename(tmp, path)
+		if renameErr == nil {
+			return nil
+		}
+		if attempt < len(backoffs) {
+			time.Sleep(backoffs[attempt])
+		}
 	}
-	return nil
+	_ = os.Remove(tmp)
+	return renameErr
 }
 
 func ReadDaemonMeta(dataDir string) (*DaemonMeta, error) {
@@ -347,6 +448,7 @@ func RemoveDaemonMetaIfSelf(dataDir string, myPID int) {
 }
 
 func CheckHealth(ctx context.Context, baseURL string) (*Health, error) {
+	baseURL = NormalizeClientURL(baseURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/healthz", nil)
 	if err != nil {
 		return nil, err
@@ -372,6 +474,7 @@ func CheckHealth(ctx context.Context, baseURL string) (*Health, error) {
 // RequestShutdown asks a running local daemon to exit cleanly via authenticated POST /shutdown
 // (works identically across macOS, Linux, and Windows without relying on POSIX SIGTERM).
 func RequestShutdown(ctx context.Context, baseURL, fullToken string) error {
+	baseURL = NormalizeClientURL(baseURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/shutdown", nil)
 	if err != nil {
 		return err
@@ -381,9 +484,85 @@ func RequestShutdown(ctx context.Context, baseURL, fullToken string) error {
 	if err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("shutdown HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// StopDaemon cleanly stops an already-running daemon for dataDir (if any) and waits until
+// it releases daemon.lock so an OS service or replacement daemon can start without lock contention.
+func StopDaemon(ctx context.Context, dataDir string) error {
+	m, err := ReadDaemonMeta(dataDir)
+	if err != nil {
+		return nil
+	}
+	stopURL := m.BaseURL()
+	if stopURL != "" {
+		if h, hErr := CheckHealth(ctx, stopURL); hErr == nil && !HealthMatchesDataDir(h, dataDir, true) {
+			RemoveDaemonMetaIfSelf(dataDir, m.PID)
+			return nil
+		}
+	}
+	stopped := false
+	if stopURL != "" {
+		if toks, tErr := LoadOrCreateTokens(dataDir); tErr == nil && toks.Full != "" {
+			if RequestShutdown(ctx, stopURL, toks.Full) == nil {
+				stopped = true
+			}
+		}
+	}
+	if !stopped && m.PID > 0 {
+		if proc, pErr := os.FindProcess(m.PID); pErr == nil {
+			var sigErr error
+			if runtime.GOOS == "windows" {
+				sigErr = proc.Kill()
+			} else {
+				sigErr = proc.Signal(syscall.SIGTERM)
+			}
+			if sigErr != nil {
+				if errors.Is(sigErr, os.ErrProcessDone) || errors.Is(sigErr, syscall.ESRCH) {
+					RemoveDaemonMetaIfSelf(dataDir, m.PID)
+					return nil
+				}
+				return fmt.Errorf("stop pid %d: %w", m.PID, sigErr)
+			}
+			stopped = true
+		}
+	}
+	if !stopped {
+		return nil
+	}
+	waitCleanExit := func(budget time.Duration) bool {
+		deadline := time.Now().Add(budget)
+		for time.Now().Before(deadline) {
+			healthGone := true
+			if stopURL != "" {
+				nh, hErr := CheckHealth(ctx, stopURL)
+				healthGone = hErr != nil || !HealthMatchesDataDir(nh, dataDir, true)
+			}
+			if healthGone && WaitDataDirUnlocked(ctx, dataDir, 0) {
+				return true
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		return false
+	}
+	if !waitCleanExit(12 * time.Second) {
+		if m.PID > 0 {
+			if proc, pErr := os.FindProcess(m.PID); pErr == nil {
+				if runtime.GOOS == "windows" {
+					_ = proc.Kill()
+				} else {
+					_ = proc.Signal(syscall.SIGTERM)
+				}
+			}
+		}
+		if !waitCleanExit(5 * time.Second) {
+			return fmt.Errorf("daemon pid %d did not release %s in time", m.PID, dataDir)
+		}
 	}
 	return nil
 }
@@ -435,7 +614,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 		trustLegacy = true
 	}
 
-	if h, err := CheckHealth(ctx, "http://"+probeAddr); err == nil {
+	if h, err := CheckHealth(ctx, ClientBaseURL(probeAddr)); err == nil {
 		if HealthMatchesDataDir(h, cfg.DataDir, trustLegacy) {
 			cfg.BindAddr = probeAddr
 			if h.Version == "" || h.Version == mcp.Version {
@@ -475,7 +654,7 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 					}
 					return false
 				}
-				if !waitStopped(6 * time.Second) {
+				if !waitStopped(12 * time.Second) {
 					sendSignalStop()
 					if !waitStopped(4 * time.Second) {
 						return nil, false, fmt.Errorf("previous waconnect daemon (v%s) did not release %s in time; stop it before retrying so WhatsApp pairing stays safe", h.Version, cfg.DataDir)
@@ -539,6 +718,19 @@ func EnsureDaemonRunning(ctx context.Context, cfg *Config, exePath string) (*Hea
 		}
 		if h, err := CheckHealth(ctx, cfg.BaseURL()); err == nil && HealthMatchesDataDir(h, cfg.DataDir, true) {
 			return h, true, nil
+		}
+		// If a concurrent sibling stdio client won daemon.lock on a different port
+		// (e.g. :18742 while we picked :18743), discover it from daemon.json immediately.
+		if !cfg.ExplicitAddr {
+			if m, mErr := ReadDaemonMeta(cfg.DataDir); mErr == nil && strings.TrimSpace(m.BindAddr) != "" {
+				metaAddr := strings.TrimSpace(m.BindAddr)
+				if metaAddr != cfg.BindAddr {
+					if h, err := CheckHealth(ctx, m.BaseURL()); err == nil && HealthMatchesDataDir(h, cfg.DataDir, true) {
+						cfg.BindAddr = metaAddr
+						return h, false, nil
+					}
+				}
+			}
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
@@ -631,6 +823,7 @@ func ConfigureTargetForProfile(target, home, exePath, mcpURL, token, profile str
 	target = normalizeTarget(target)
 	normProf, _ := NormalizeProfile(profile)
 	serverName := ProfileServerName(normProf)
+	exePath = StableExecutablePath(exePath)
 
 	httpSnippet := map[string]any{
 		"type": "http", "url": mcpURL,
@@ -732,10 +925,10 @@ func ConfigureTargetForProfile(target, home, exePath, mcpURL, token, profile str
 		}
 
 	case "openclaw":
-		res.Transport, res.ConfigPath = "http", filepath.Join(home, ".openclaw", "mcp.json")
-		res.ReloadHint = "Reload OpenClaw MCP configuration."
+		res.Transport, res.ConfigPath = "stdio", filepath.Join(home, ".openclaw", "openclaw.json")
+		res.ReloadHint = "Restart OpenClaw gateway (or reload ~/.openclaw/openclaw.json)."
 		if !dryRun {
-			if err := upsertJSON(res.ConfigPath, "mcpServers", serverName, httpSnippet); err != nil {
+			if err := upsertNestedJSON(res.ConfigPath, []string{"mcp", "servers"}, serverName, stdioSnippet); err != nil {
 				res.Error = err.Error()
 			} else {
 				res.Applied = true
@@ -1072,6 +1265,10 @@ func findYAMLTopKey(doc, key string) int {
 }
 
 func upsertJSON(path, rootKey, name string, entry map[string]any) error {
+	return upsertNestedJSON(path, []string{rootKey}, name, entry)
+}
+
+func upsertNestedJSON(path string, keys []string, name string, entry map[string]any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -1084,12 +1281,16 @@ func upsertJSON(path, rootKey, name string, entry map[string]any) error {
 			}
 		}
 	}
-	servers, _ := doc[rootKey].(map[string]any)
-	if servers == nil {
-		servers = map[string]any{}
+	cur := doc
+	for _, k := range keys {
+		next, _ := cur[k].(map[string]any)
+		if next == nil {
+			next = map[string]any{}
+			cur[k] = next
+		}
+		cur = next
 	}
-	servers[name] = entry
-	doc[rootKey] = servers
+	cur[name] = entry
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return err

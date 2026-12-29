@@ -148,6 +148,9 @@ func (d *DB) EventTallies(ctx context.Context, chatJID string, eventMsgIDs []str
 		if rows.Scan(&eid, &sjid, &sname, &resp) != nil || resp == "" {
 			continue
 		}
+		if sjid != "" && d.IsExplicitlyBlocked(sjid) {
+			continue
+		}
 		if byEvent[eid] == nil {
 			byEvent[eid] = make(map[string][]string)
 		}
@@ -179,22 +182,31 @@ func (d *DB) EventTallies(ctx context.Context, chatJID string, eventMsgIDs []str
 
 // ListContacts returns synced contacts filtered by optional query and privacy firewall, sorted by display name.
 func (d *DB) ListContacts(_ context.Context, query string, limit int) []Contact {
+	d.maybeSyncFirewall()
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	qLower := strings.ToLower(strings.TrimSpace(query))
+	qLower := foldAccents(strings.TrimSpace(query))
 	qDigits := stripNonDigits(query)
 
 	d.mu.RLock()
 	out := make([]Contact, 0, minInt(len(d.contactsByJID), limit))
 	for jid, ct := range d.contactsByJID {
-		if d.blocked[jid] || (ct.LID != "" && d.blocked[ct.LID]) || d.blocked[d.resolveLIDLocked(jid)] {
+		canon := canonicalJIDKey(jid)
+		resolved := d.resolveLIDLocked(canon)
+		if d.blocked[jid] || d.blocked[canon] || d.blocked[resolved] || (ct.LID != "" && (d.blocked[ct.LID] || d.blocked[canonicalJIDKey(ct.LID)])) {
 			continue
 		}
+		if d.fwMode == FirewallModeAllowlist {
+			allowed := d.allowed[jid] || d.allowed[canon] || d.allowed[resolved] || (ct.LID != "" && (d.allowed[ct.LID] || d.allowed[canonicalJIDKey(ct.LID)]))
+			if !allowed {
+				continue
+			}
+		}
 		if qLower != "" {
-			matched := strings.Contains(strings.ToLower(ct.FullName), qLower) ||
-				strings.Contains(strings.ToLower(ct.PushName), qLower) ||
-				strings.Contains(strings.ToLower(ct.BusinessName), qLower) ||
+			matched := strings.Contains(foldAccents(ct.FullName), qLower) ||
+				strings.Contains(foldAccents(ct.PushName), qLower) ||
+				strings.Contains(foldAccents(ct.BusinessName), qLower) ||
 				strings.Contains(strings.ToLower(ct.JID), qLower) ||
 				(qDigits != "" && strings.Contains(ct.Phone, qDigits))
 			if !matched {
@@ -290,6 +302,9 @@ func (d *DB) GetCallRecording(ctx context.Context, callID string) (*CallRecordin
 	if r.ChatJID != "" && d.IsBlocked(r.ChatJID) {
 		return nil, nil
 	}
+	if r.ChatJID == "" && d.FirewallMode() == FirewallModeAllowlist {
+		return nil, nil
+	}
 	if r.ChatName == "" && r.ChatJID != "" {
 		r.ChatName = d.ChatName(r.ChatJID)
 	}
@@ -302,6 +317,7 @@ func (d *DB) ListCallRecordings(ctx context.Context, chatJID string, limit int) 
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
+	isAllowlist := d.FirewallMode() == FirewallModeAllowlist
 	var rows *sql.Rows
 	var err error
 	if cj := strings.TrimSpace(chatJID); cj != "" {
@@ -314,9 +330,16 @@ func (d *DB) ListCallRecordings(ctx context.Context, chatJID string, limit int) 
 			FROM call_recordings WHERE chat_jid = ? ORDER BY started_at DESC LIMIT ?
 		`, resolved, limit)
 	} else {
+		allowClause := ""
+		if isAllowlist {
+			allowClause = ` AND (chat_jid IN (SELECT jid FROM allowed_chats) OR EXISTS (SELECT 1 FROM lid_map lm WHERE lm.lid = call_recordings.chat_jid AND lm.phone_jid IN (SELECT jid FROM allowed_chats)))`
+		}
 		rows, err = d.r.QueryContext(ctx, `
 			SELECT call_id, chat_jid, chat_name, direction, media_type, started_at, ended_at, duration_sec, audio_path, video_path, muxed_path, transcript, status
-			FROM call_recordings WHERE chat_jid NOT IN (SELECT jid FROM blocked_chats) ORDER BY started_at DESC LIMIT ?
+			FROM call_recordings
+			WHERE chat_jid NOT IN (SELECT jid FROM blocked_chats)
+			  AND NOT EXISTS (SELECT 1 FROM lid_map lm WHERE lm.lid = call_recordings.chat_jid AND lm.phone_jid IN (SELECT jid FROM blocked_chats))`+allowClause+`
+			ORDER BY started_at DESC LIMIT ?
 		`, limit)
 	}
 	if err != nil {
@@ -330,7 +353,7 @@ func (d *DB) ListCallRecordings(ctx context.Context, chatJID string, limit int) 
 			&r.DurationSec, &r.AudioPath, &r.VideoPath, &r.MuxedPath, &r.Transcript, &r.Status) != nil {
 			continue
 		}
-		if r.ChatJID != "" && d.IsBlocked(r.ChatJID) {
+		if (r.ChatJID != "" && d.IsBlocked(r.ChatJID)) || (r.ChatJID == "" && isAllowlist) {
 			continue
 		}
 		if r.ChatName == "" && r.ChatJID != "" {

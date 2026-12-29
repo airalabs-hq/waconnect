@@ -9,6 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/airalabs-hq/waconnect/internal/db"
 )
 
 const maxTranscribeOutputBytes = 2 << 20 // 2 MiB stdout/stderr safety cap
@@ -53,13 +57,111 @@ func findWhisperCppModel() string {
 	return ""
 }
 
+const maxTranscribePromptRunes = 220
+
+// sanitizeTranscribePrompt strips leading dashes (preventing CLI flag injection into
+// whisper-cli / whisper / mlx_whisper) and truncates safely on UTF-8 rune boundaries.
+func sanitizeTranscribePrompt(prompt string) string {
+	prompt = strings.TrimSpace(prompt)
+	for strings.HasPrefix(prompt, "-") {
+		prompt = strings.TrimSpace(strings.TrimLeft(prompt, "-"))
+	}
+	if utf8.RuneCountInString(prompt) > maxTranscribePromptRunes {
+		prompt = strings.TrimSuffix(truncateRunes(prompt, maxTranscribePromptRunes), "...")
+	}
+	return strings.TrimSpace(prompt)
+}
+
+func isUnknownOptionError(stderr string) bool {
+	low := strings.ToLower(stderr)
+	for _, needle := range []string{
+		"unknown option",
+		"unknown argument",
+		"unrecognized option",
+		"unrecognized arguments",
+		"unrecognized argument",
+		"no such option",
+		"invalid option",
+		"flag provided but not defined",
+		"unknown flag",
+		"unexpected argument",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildTranscriptionPrompt builds a compact, OTP-redacted vocabulary hint from the chat name
+// and recent messages so local Whisper models spell names, acronyms, and project terms accurately.
+func buildTranscriptionPrompt(ctx context.Context, database *db.DB, chatJID string) string {
+	if database == nil || strings.TrimSpace(chatJID) == "" || database.IsBlocked(chatJID) {
+		return ""
+	}
+	var terms []string
+	seen := make(map[string]bool)
+	addTerm := func(raw string) {
+		raw = strings.TrimSpace(db.RedactOTP(raw))
+		raw = strings.TrimSpace(strings.TrimLeft(raw, "-"))
+		if raw == "" || strings.Contains(raw, "@") || strings.Contains(raw, "[REDACTED") {
+			return
+		}
+		key := strings.ToLower(raw)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		terms = append(terms, raw)
+	}
+	if name := database.ChatName(chatJID); name != "" {
+		addTerm(name)
+	}
+	if recent, err := database.ReadThread(ctx, chatJID, 8, 0, 0); err == nil {
+		for _, m := range recent {
+			if m.SenderJID != "" && database.IsExplicitlyBlocked(m.SenderJID) {
+				continue
+			}
+			if m.SenderName != "" && m.SenderName != "Me" {
+				addTerm(m.SenderName)
+			}
+			for _, w := range strings.Fields(db.RedactOTP(m.Body)) {
+				w = strings.Trim(w, ".,!?:;\"'()[]{}<>")
+				w = strings.TrimLeft(w, "-")
+				rc := utf8.RuneCountInString(w)
+				if rc >= 3 && rc <= 28 && !strings.HasPrefix(w, "http") && !strings.HasPrefix(w, "[") {
+					r, _ := utf8.DecodeRuneInString(w)
+					if unicode.IsUpper(r) || strings.ContainsAny(w, "-_") {
+						addTerm(w)
+					}
+				}
+				if len(terms) >= 24 {
+					break
+				}
+			}
+			if len(terms) >= 24 {
+				break
+			}
+		}
+	}
+	if len(terms) == 0 {
+		return ""
+	}
+	return sanitizeTranscribePrompt(strings.Join(terms, ", "))
+}
+
 // transcribeAudioLocal transcribes a downloaded local audio/voice-note/call file using either
 // WACONNECT_TRANSCRIBE_CMD (with optional {file} placeholder) or locally installed
 // whisper-cli / whisper-cpp / mlx_whisper / whisper, falling through if one backend fails.
 // No shell interpolation is performed on audioPath.
 func transcribeAudioLocal(ctx context.Context, audioPath string) (string, error) {
+	return transcribeAudioLocalWithPrompt(ctx, audioPath, "")
+}
+
+func transcribeAudioLocalWithPrompt(ctx context.Context, audioPath, prompt string) (string, error) {
 	tCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
+	prompt = sanitizeTranscribePrompt(prompt)
 
 	if custom := strings.TrimSpace(os.Getenv("WACONNECT_TRANSCRIBE_CMD")); custom != "" {
 		argv := splitCmdArgs(custom)
@@ -72,12 +174,15 @@ func transcribeAudioLocal(ctx context.Context, audioPath string) (string, error)
 				argv[i] = strings.ReplaceAll(a, "{file}", audioPath)
 				replaced = true
 			}
+			if strings.Contains(a, "{prompt}") {
+				argv[i] = strings.ReplaceAll(a, "{prompt}", prompt)
+			}
 		}
 		if !replaced {
 			argv = append(argv, audioPath)
 		}
 		cmd := exec.CommandContext(tCtx, argv[0], argv[1:]...)
-		cmd.Env = append(os.Environ(), "WACONNECT_AUDIO_FILE="+audioPath)
+		cmd.Env = append(os.Environ(), "WACONNECT_AUDIO_FILE="+audioPath, "WACONNECT_TRANSCRIBE_PROMPT="+prompt)
 		stdout := &limitedBuffer{max: maxTranscribeOutputBytes}
 		stderr := &limitedBuffer{max: maxTranscribeOutputBytes}
 		cmd.Stdout = stdout
@@ -101,16 +206,29 @@ func transcribeAudioLocal(ctx context.Context, audioPath string) (string, error)
 			if err != nil {
 				continue
 			}
-			cmd := exec.CommandContext(tCtx, path, "-m", modelPath, "-nt", "-f", audioPath)
-			stdout := &limitedBuffer{max: maxTranscribeOutputBytes}
-			stderr := &limitedBuffer{max: maxTranscribeOutputBytes}
-			cmd.Stdout = stdout
-			cmd.Stderr = stderr
-			if err := cmd.Run(); err != nil {
-				errs = append(errs, fmt.Sprintf("%s: %v (%s)", bin, err, strings.TrimSpace(stderr.String())))
+			baseArgs := []string{"-m", modelPath, "-nt", "-f", audioPath}
+			wArgs := baseArgs
+			if prompt != "" {
+				wArgs = append(append([]string(nil), baseArgs...), "--prompt", prompt)
+			}
+			runOnce := func(args []string) (string, string, error) {
+				cmd := exec.CommandContext(tCtx, path, args...)
+				stdout := &limitedBuffer{max: maxTranscribeOutputBytes}
+				stderr := &limitedBuffer{max: maxTranscribeOutputBytes}
+				cmd.Stdout = stdout
+				cmd.Stderr = stderr
+				runErr := cmd.Run()
+				return strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String()), runErr
+			}
+			out, errTxt, runErr := runOnce(wArgs)
+			if runErr != nil && prompt != "" && isUnknownOptionError(errTxt) {
+				out, errTxt, runErr = runOnce(baseArgs)
+			}
+			if runErr != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v (%s)", bin, runErr, errTxt))
 				continue
 			}
-			if out := strings.TrimSpace(stdout.String()); out != "" {
+			if out != "" {
 				return out, nil
 			}
 			errs = append(errs, fmt.Sprintf("%s produced empty output", bin))
@@ -128,18 +246,34 @@ func transcribeAudioLocal(ctx context.Context, audioPath string) (string, error)
 			errs = append(errs, fmt.Sprintf("%s temp dir: %v", bin, err))
 			continue
 		}
-		var cmd *exec.Cmd
+		var baseArgs, wArgs []string
 		if bin == "mlx_whisper" {
-			cmd = exec.CommandContext(tCtx, path, audioPath, "--output-format", "txt", "--output-dir", tmpDir)
+			baseArgs = []string{audioPath, "--output-format", "txt", "--output-dir", tmpDir}
+			wArgs = baseArgs
+			if prompt != "" {
+				wArgs = append(append([]string(nil), baseArgs...), "--initial-prompt", prompt)
+			}
 		} else {
-			cmd = exec.CommandContext(tCtx, path, audioPath, "--output_format", "txt", "--output_dir", tmpDir, "--fp16", "False")
+			baseArgs = []string{audioPath, "--output_format", "txt", "--output_dir", tmpDir, "--fp16", "False"}
+			wArgs = baseArgs
+			if prompt != "" {
+				wArgs = append(append([]string(nil), baseArgs...), "--initial_prompt", prompt)
+			}
 		}
-		stderr := &limitedBuffer{max: maxTranscribeOutputBytes}
-		cmd.Stderr = stderr
-		runErr := cmd.Run()
+		runOnce := func(args []string) (string, error) {
+			cmd := exec.CommandContext(tCtx, path, args...)
+			stderr := &limitedBuffer{max: maxTranscribeOutputBytes}
+			cmd.Stderr = stderr
+			runErr := cmd.Run()
+			return strings.TrimSpace(stderr.String()), runErr
+		}
+		errTxt, runErr := runOnce(wArgs)
+		if runErr != nil && prompt != "" && isUnknownOptionError(errTxt) {
+			errTxt, runErr = runOnce(baseArgs)
+		}
 		if runErr != nil {
 			_ = os.RemoveAll(tmpDir)
-			errs = append(errs, fmt.Sprintf("%s failed: %v (%s)", bin, runErr, strings.TrimSpace(stderr.String())))
+			errs = append(errs, fmt.Sprintf("%s failed: %v (%s)", bin, runErr, errTxt))
 			continue
 		}
 		base := strings.TrimSuffix(filepath.Base(audioPath), filepath.Ext(audioPath))

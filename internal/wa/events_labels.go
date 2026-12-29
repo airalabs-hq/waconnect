@@ -33,9 +33,10 @@ func (m *Manager) SendEvent(ctx context.Context, chatJID, name, description, sta
 	if err != nil {
 		return "", err
 	}
-	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+	if err := m.checkSendAllowed(chatJID, target.ToNonAD().String()); err != nil {
 		return "", err
 	}
+	m.ensureRecipientLID(ctx, cli, target)
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", fmt.Errorf("event_name is required")
@@ -65,9 +66,10 @@ func (m *Manager) SendEvent(ctx context.Context, chatJID, name, description, sta
 		return "", fmt.Errorf("generate event secret: %w", err)
 	}
 	ev := &waE2E.EventMessage{
-		Name:      proto.String(name),
-		StartTime: proto.Int64(startTS),
-		EndTime:   endPtr,
+		Name:        proto.String(name),
+		StartTime:   proto.Int64(startTS),
+		EndTime:     endPtr,
+		ContextInfo: m.attachChatEphemeral(target.ToNonAD().String(), nil),
 	}
 	if desc := strings.TrimSpace(description); desc != "" {
 		ev.Description = proto.String(desc)
@@ -123,7 +125,7 @@ func (m *Manager) RespondEvent(ctx context.Context, chatJID, eventMsgID, respons
 	if err != nil {
 		return "", err
 	}
-	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+	if err := m.checkSendAllowed(chatJID, target.ToNonAD().String()); err != nil {
 		return "", err
 	}
 	eventMsgID = strings.TrimSpace(eventMsgID)
@@ -142,24 +144,31 @@ func (m *Manager) RespondEvent(ctx context.Context, chatJID, eventMsgID, respons
 	}
 	ownPN := cli.Store.ID.ToNonAD()
 	ownLID := cli.Store.LID.ToNonAD()
-	creator := resolveReactionSender(target, ownPN, orig)
+	rawCreator := resolveReactionSender(target, ownPN, orig)
+	creator := m.resolveGroupParticipantForTarget(ctx, cli, target, rawCreator)
 
 	var secret []byte
 	if cli.Store != nil && cli.Store.MsgSecrets != nil {
-		if s, actualSender, sErr := cli.Store.MsgSecrets.GetMessageSecret(ctx, target, creator, eventMsgID); sErr == nil && len(s) == 32 {
-			secret = s
-			if !actualSender.IsEmpty() {
-				creator = actualSender.ToNonAD()
-			}
-		} else if !ownLID.IsEmpty() && creator == ownPN {
-			if s, actualSender, sErr := cli.Store.MsgSecrets.GetMessageSecret(ctx, target, ownLID, eventMsgID); sErr == nil && len(s) == 32 {
+		candidates := []types.JID{creator}
+		if rawCreator != creator {
+			candidates = append(candidates, rawCreator)
+		}
+		if !ownLID.IsEmpty() && (rawCreator == ownPN || creator == ownPN) && creator != ownLID {
+			candidates = append(candidates, ownLID)
+		}
+		for _, cand := range candidates {
+			if s, actualSender, sErr := cli.Store.MsgSecrets.GetMessageSecret(ctx, target, cand, eventMsgID); sErr == nil && len(s) == 32 {
 				secret = s
 				if !actualSender.IsEmpty() {
 					creator = actualSender.ToNonAD()
+				} else {
+					creator = cand
 				}
+				break
 			}
 		}
 	}
+	creator = m.resolveGroupParticipantForTarget(ctx, cli, target, creator)
 	if len(secret) != 32 {
 		return "", fmt.Errorf("event secret not found for %q (only events synced while connected can be RSVP'd)", eventMsgID)
 	}
@@ -257,6 +266,9 @@ func (m *Manager) DownloadStatusMedia(ctx context.Context, st db.StatusUpdate, d
 
 // DeleteStatus revokes one of your own posted WhatsApp Status updates.
 func (m *Manager) DeleteStatus(ctx context.Context, statusID string) (string, error) {
+	if err := m.checkSendAllowed("status@broadcast"); err != nil {
+		return "", err
+	}
 	cli, err := m.connectedClient()
 	if err != nil {
 		return "", err

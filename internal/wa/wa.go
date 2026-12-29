@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,8 +20,10 @@ import (
 	"github.com/rotsch-repos/agentcaller"
 	qrcode "github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -100,18 +103,25 @@ func ConfigureDeviceProps(deviceName, platform string) (string, waCompanionReg.D
 }
 
 type StatusSnapshot struct {
-	State       string `json:"state"`
-	Paired      bool   `json:"paired"`
-	Connected   bool   `json:"connected"`
-	JID         string `json:"jid,omitempty"`
-	Phone       string `json:"phone,omitempty"`
-	PushName    string `json:"push_name,omitempty"`
-	QRCode      string `json:"qr_code,omitempty"`
-	QRPNG       []byte `json:"-"`
-	QRASCII     string `json:"qr_ascii,omitempty"`
-	PairingCode string `json:"pairing_code,omitempty"`
-	LastError   string `json:"last_error,omitempty"`
-	UpdatedAt   int64  `json:"updated_at"`
+	State           string `json:"state"`
+	Paired          bool   `json:"paired"`
+	Connected       bool   `json:"connected"`
+	JID             string `json:"jid,omitempty"`
+	Phone           string `json:"phone,omitempty"`
+	PushName        string `json:"push_name,omitempty"`
+	QRCode          string `json:"qr_code,omitempty"`
+	QRPNG           []byte `json:"-"`
+	QRASCII         string `json:"qr_ascii,omitempty"`
+	PairingCode     string `json:"pairing_code,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+	UpdatedAt       int64  `json:"updated_at"`
+	PasskeyRequired bool   `json:"passkey_required,omitempty"`
+	PasskeyMessage  string `json:"passkey_message,omitempty"`
+	TimelockActive  bool   `json:"timelock_active,omitempty"`
+	TimelockUntil   int64  `json:"timelock_until,omitempty"`
+	TimelockType    string `json:"timelock_type,omitempty"`
+	SyncingHistory  bool   `json:"syncing_history,omitempty"`
+	HistoryProgress int    `json:"history_progress,omitempty"`
 }
 
 type ManageChatReq struct {
@@ -147,18 +157,19 @@ type ManageGroupReq struct {
 }
 
 type ManageChannelReq struct {
-	Action      string
-	ChannelJID  string
-	InviteLink  string
-	Name        string
-	Description string
-	Text        string
-	FilePath    string
-	MediaType   string
-	ServerID    int
-	MessageID   string
-	Emoji       string
-	Limit       int
+	Action         string
+	ChannelJID     string
+	InviteLink     string
+	Name           string
+	Description    string
+	Text           string
+	FilePath       string
+	MediaType      string
+	ServerID       int
+	BeforeServerID int
+	MessageID      string
+	Emoji          string
+	Limit          int
 }
 
 // LiveEvent represents a real-time WhatsApp event emitted on /events SSE and optional webhooks.
@@ -234,42 +245,56 @@ type Manager struct {
 	db            *db.DB
 	logger        *log.Logger
 
-	mu             sync.RWMutex
-	deviceName     string
-	devicePlatform string
-	sessionDB      *sql.DB
-	client      *whatsmeow.Client
-	voipClient  *agentcaller.Client
-	voipMu      sync.Mutex
-	voipCalls   map[string]*voipCallState
-	autoRecord  atomic.Bool
-	state       string
-	pushName    string
-	qrCode      string
-	qrPNG       []byte
-	qrASCII     string
-	pairingCode string
-	lastError   string
-	updatedAt   int64
-	disconnectedSince time.Time
-	connectFailReason events.ConnectFailureReason
-	pairCancel  context.CancelFunc
-	closed      bool
-	baseCtx             context.Context
-	baseCancel          context.CancelFunc
-	syncContactsRunning atomic.Bool
-	syncGroupsRunning   atomic.Bool
-	appStateMu          sync.Mutex
-	presenceLoopOnce    sync.Once
-	reconnectLoopOnce   sync.Once
-	reconnectRunning    atomic.Bool
-	groupAddrModes      map[string]types.AddressingMode
-	activeCalls       map[string]activeCall
-	histWaiters       map[chan struct{}]struct{}
-	mediaRetryWaiters map[string]*mediaRetryWaiter
-	evSubs            map[chan LiveEvent]struct{}
-	presences   map[string]presenceState
-	presWaiters map[string][]chan presenceState
+	mu                     sync.RWMutex
+	deviceName             string
+	devicePlatform         string
+	proxyURL               string
+	waLogLevel             string
+	downloadsDir           string
+	sessionDB              *sql.DB
+	client                 *whatsmeow.Client
+	voipClient             *agentcaller.Client
+	voipMu                 sync.Mutex
+	voipCalls              map[string]*voipCallState
+	autoRecord             atomic.Bool
+	state                  string
+	pushName               string
+	qrCode                 string
+	qrPNG                  []byte
+	qrASCII                string
+	pairingCode            string
+	lastError              string
+	updatedAt              int64
+	passkeyRequired        bool
+	passkeyMessage         string
+	timelockActive         bool
+	timelockUntil          int64
+	timelockType           string
+	syncingHistory         bool
+	historyProgress        int
+	disconnectedSince      time.Time
+	connectFailReason      events.ConnectFailureReason
+	pairCancel             context.CancelFunc
+	closed                 bool
+	baseCtx                context.Context
+	baseCancel             context.CancelFunc
+	syncContactsRunning    atomic.Bool
+	syncGroupsRunning      atomic.Bool
+	appStateCatchUpRunning atomic.Bool
+	appStateMu             sync.Mutex
+	appStateResyncAt       map[appstate.WAPatchName]time.Time
+	presenceLoopOnce       sync.Once
+	reconnectLoopOnce      sync.Once
+	reconnectRunning       atomic.Bool
+	groupAddrModes         map[string]types.AddressingMode
+	checkedPhones          map[string]time.Time
+	activeCalls            map[string]activeCall
+	histWaiters            map[chan struct{}]struct{}
+	mediaRetryWaiters      map[string]*mediaRetryWaiter
+	mediaRetryAt           map[string]time.Time
+	evSubs                 map[chan LiveEvent]struct{}
+	presences              map[string]presenceState
+	presWaiters            map[string][]chan presenceState
 }
 
 func NewManager(sessionDBPath string, database *db.DB, logger *log.Logger) *Manager {
@@ -307,6 +332,36 @@ func (m *Manager) SetDeviceIdentity(name, platform string) {
 	m.devicePlatform = strings.TrimSpace(platform)
 	m.mu.Unlock()
 	ConfigureDeviceProps(name, platform)
+}
+
+// SetProxyURL validates and configures an outbound HTTP/HTTPS/SOCKS5/SOCKS5H proxy for
+// WhatsApp WebSocket and media traffic. Pass "" to clear the proxy.
+func (m *Manager) SetProxyURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed != "" {
+		if _, err := validateProxyURL(trimmed); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.proxyURL = trimmed
+	cli := m.client
+	m.mu.Unlock()
+	if cli != nil {
+		if err := applyProxyToClient(cli, trimmed); err != nil {
+			return fmt.Errorf("apply proxy %s: %w", maskProxyURL(trimmed), err)
+		}
+	}
+	return nil
+}
+
+// SetWALogLevel sets the optional whatsmeow internal log level (OFF, ERROR, WARN, INFO, DEBUG).
+// Defaults to OFF and routes through m.logger (never stdout, preserving MCP stdio framing).
+func (m *Manager) SetWALogLevel(level string) {
+	norm := normalizeWALogLevel(level)
+	m.mu.Lock()
+	m.waLogLevel = norm
+	m.mu.Unlock()
 }
 
 func (m *Manager) Start(ctx context.Context) error {
@@ -396,10 +451,19 @@ func (m *Manager) openClientLocked(ctx context.Context) error {
 		return fmt.Errorf("get device: %w", err)
 	}
 	ConfigureDeviceProps(m.deviceName, m.devicePlatform)
-	cli := whatsmeow.NewClient(dev, waLog.Noop)
+	waLogger := newManagerWALogger("WA", m.waLogLevel, m.logger)
+	cli := whatsmeow.NewClient(dev, waLogger)
 	cli.EnableAutoReconnect = true
 	cli.InitialAutoReconnect = dev != nil && dev.ID != nil
+	cli.UseRetryMessageStore = true
+	cli.EmitAppStateEventsOnFullSync = true
 	cli.AutoReconnectHook = m.makeAutoReconnectHook(cli)
+	if m.proxyURL != "" {
+		if err := applyProxyToClient(cli, m.proxyURL); err != nil {
+			_ = sDB.Close()
+			return fmt.Errorf("configure proxy %s: %w", maskProxyURL(m.proxyURL), err)
+		}
+	}
 	cli.AddEventHandler(m.handleEvent)
 	m.initVoIPLocked(cli)
 	m.sessionDB, m.client = sDB, cli
@@ -483,8 +547,19 @@ func (m *Manager) RestartPairing(ctx context.Context) error {
 			m.mu.Unlock()
 			return err
 		}
+		if m.client.Store != nil && m.client.Store.ID != nil {
+			cli := m.client
+			m.qrCode, m.qrPNG, m.qrASCII, m.pairingCode, m.lastError = "", nil, "", "", ""
+			m.passkeyRequired, m.passkeyMessage = false, ""
+			m.state, m.updatedAt, m.disconnectedSince, m.connectFailReason = "connecting", time.Now().Unix(), time.Now(), 0
+			m.mu.Unlock()
+			go m.connectAsync(cli, false)
+			m.startReconnectWatchdog()
+			return nil
+		}
 	}
 	m.pairingCode, m.lastError = "", ""
+	m.passkeyRequired, m.passkeyMessage = false, ""
 	cli := m.client
 	m.mu.Unlock()
 	return m.startQR(cli)
@@ -575,6 +650,9 @@ func (m *Manager) ResetSession(ctx context.Context, restartQR bool) error {
 	m.voipClient = nil
 	m.sessionDB = nil
 	m.qrCode, m.qrPNG, m.qrASCII, m.pairingCode, m.lastError, m.pushName = "", nil, "", "", "", ""
+	m.passkeyRequired, m.passkeyMessage = false, ""
+	m.timelockActive, m.timelockUntil, m.timelockType = false, 0, ""
+	m.syncingHistory, m.historyProgress = false, 0
 	m.state, m.updatedAt = "disconnected", time.Now().Unix()
 	m.mu.Unlock()
 
@@ -613,9 +691,16 @@ func (m *Manager) Status() StatusSnapshot {
 	if len(m.qrPNG) > 0 {
 		pngCopy = append([]byte(nil), m.qrPNG...)
 	}
+	timelockActive := m.timelockActive
+	if timelockActive && m.timelockUntil > 0 && time.Now().Unix() >= m.timelockUntil {
+		timelockActive = false
+	}
 	snap := StatusSnapshot{
 		State: m.state, QRCode: m.qrCode, QRPNG: pngCopy, QRASCII: m.qrASCII,
 		PairingCode: m.pairingCode, LastError: m.lastError, UpdatedAt: m.updatedAt,
+		PasskeyRequired: m.passkeyRequired, PasskeyMessage: m.passkeyMessage,
+		TimelockActive: timelockActive, TimelockUntil: m.timelockUntil, TimelockType: m.timelockType,
+		SyncingHistory: m.syncingHistory, HistoryProgress: m.historyProgress,
 	}
 	if m.client != nil {
 		snap.Connected = m.client.IsConnected()
@@ -667,20 +752,26 @@ func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string,
 	if err != nil {
 		return "", err
 	}
-	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+	canonical := target.ToNonAD().String()
+	if err := m.checkSendAllowed(chatJID, canonical); err != nil {
 		return "", err
 	}
+	m.ensureRecipientLID(ctx, cli, target)
 	var waMsg *waE2E.Message
 	mentionJIDs, err := m.resolveMentionJIDs(ctx, cli, target, mergeMentions(mentions, text))
 	if err != nil {
 		return "", err
 	}
 	var origReply *db.Message
-	if rt := strings.TrimSpace(replyToID); rt != "" || len(mentionJIDs) > 0 {
+	ephemeralExp := uint32(0)
+	if m.db != nil {
+		ephemeralExp = m.db.ChatEphemeralExpiration(canonical)
+	}
+	if rt := strings.TrimSpace(replyToID); rt != "" || len(mentionJIDs) > 0 || ephemeralExp > 0 {
 		var ci *waE2E.ContextInfo
 		if rt != "" {
 			if m.db != nil {
-				origReply, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
+				origReply, _ = m.db.GetMessage(ctx, canonical, rt)
 			}
 			ci = m.buildReplyContextInfoForTarget(ctx, cli, target, rt, origReply)
 		} else {
@@ -689,6 +780,7 @@ func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string,
 		if len(mentionJIDs) > 0 {
 			ci.MentionedJID = mentionJIDs
 		}
+		ci = m.attachChatEphemeral(canonical, ci)
 		extMsg := &waE2E.ExtendedTextMessage{
 			Text:        proto.String(text),
 			ContextInfo: ci,
@@ -771,7 +863,7 @@ func (m *Manager) SendReaction(ctx context.Context, chatJID, targetMsgID, emoji 
 	if err != nil {
 		return "", err
 	}
-	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
+	if err := m.checkSendAllowed(chatJID, target.ToNonAD().String()); err != nil {
 		return "", err
 	}
 	var orig *db.Message
@@ -910,6 +1002,7 @@ func (m *Manager) handleEvent(rawEvt any) {
 	case *events.Connected:
 		m.mu.Lock()
 		m.state, m.qrCode, m.qrPNG, m.qrASCII, m.pairingCode, m.lastError = "connected", "", nil, "", "", ""
+		m.passkeyRequired, m.passkeyMessage = false, ""
 		m.disconnectedSince = time.Time{}
 		m.connectFailReason = 0
 		m.updatedAt = time.Now().Unix()
@@ -923,6 +1016,127 @@ func (m *Manager) handleEvent(rawEvt any) {
 		go m.pulsePresence(cli)
 		m.startPresenceKeepalive()
 		m.startReconnectWatchdog()
+
+	case *events.PairPasskeyRequest:
+		msg := "WhatsApp requires passkey verification on your phone to complete linking — confirm on your phone or temporarily disable passkey requirement for linked devices, then retry pairing."
+		m.logger.Printf("WhatsApp pairing requested passkey verification")
+		m.mu.Lock()
+		m.passkeyRequired = true
+		m.passkeyMessage = msg
+		m.lastError = msg
+		m.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+
+	case *events.PairPasskeyConfirmation:
+		msg := "WhatsApp passkey confirmation required on your phone to complete linking."
+		if code := strings.TrimSpace(evt.Code); code != "" {
+			msg = fmt.Sprintf("WhatsApp passkey confirmation code: %s — verify on your phone to complete linking.", code)
+		}
+		m.logger.Printf("WhatsApp pairing passkey confirmation requested")
+		m.mu.Lock()
+		m.passkeyRequired = true
+		m.passkeyMessage = msg
+		m.lastError = msg
+		m.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+
+	case *events.PairPasskeyError:
+		msg := "WhatsApp passkey verification failed"
+		if evt.Error != nil {
+			msg = fmt.Sprintf("WhatsApp passkey verification failed: %v", evt.Error)
+		}
+		m.logger.Printf("%s", msg)
+		m.mu.Lock()
+		m.passkeyRequired = true
+		m.passkeyMessage = msg
+		m.lastError = msg
+		m.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+
+	case *events.PairError:
+		msg := "WhatsApp pairing failed"
+		if evt.Error != nil {
+			msg = fmt.Sprintf("WhatsApp pairing failed: %v", evt.Error)
+		}
+		m.logger.Printf("%s", msg)
+		m.mu.Lock()
+		m.state = "error"
+		m.lastError = msg
+		m.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+
+	case *events.NotifyAccountReachoutTimelock:
+		var until int64
+		if !evt.TimeEnforcementEnds.IsZero() {
+			until = evt.TimeEnforcementEnds.Unix()
+		}
+		tType := strings.TrimSpace(evt.EnforcementType)
+		body := "WhatsApp reachout timelock cleared"
+		if evt.IsActive {
+			body = fmt.Sprintf("WhatsApp reachout timelock active (%s)", firstNonEmpty(tType, "reachout"))
+			if until > 0 {
+				body += fmt.Sprintf(" until %s", time.Unix(until, 0).UTC().Format(time.RFC3339))
+			}
+		}
+		m.logger.Printf("%s", body)
+		m.mu.Lock()
+		m.timelockActive = evt.IsActive
+		m.timelockUntil = until
+		m.timelockType = tType
+		if evt.IsActive {
+			m.lastError = body
+		}
+		m.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+		m.EmitEvent(LiveEvent{
+			Type:      "timelock",
+			MsgType:   "system",
+			Body:      body,
+			Timestamp: time.Now().Unix(),
+		})
+
+	case *events.UndecryptableMessage:
+		m.handleUndecryptableMessage(ctx, evt)
+
+	case *events.AppStateSyncError:
+		if evt != nil && !evt.FullSync && isAppStateDiverged(evt.Error) {
+			m.mu.RLock()
+			cli := m.client
+			closed := m.closed
+			m.mu.RUnlock()
+			if !closed && cli != nil {
+				go func(name appstate.WAPatchName, errStr string) {
+					if err := m.resyncAppStateCollection(m.lifecycleCtx(), cli, name, errStr); err != nil && m.logger != nil {
+						m.logger.Printf("app-state full resync for %s failed: %v", name, err)
+					}
+				}(evt.Name, evt.Error.Error())
+			}
+		}
+
+	case *events.OfflineSyncPreview:
+		if evt != nil && evt.Total > 0 {
+			m.mu.Lock()
+			m.syncingHistory = true
+			m.updatedAt = time.Now().Unix()
+			m.mu.Unlock()
+		}
+
+	case *events.OfflineSyncCompleted:
+		m.mu.Lock()
+		m.syncingHistory = false
+		cli := m.client
+		closed := m.closed
+		m.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+		if !closed && cli != nil {
+			go m.catchUpAppState(cli)
+		}
+
+	case *events.NewsletterLiveUpdate:
+		m.handleNewsletterLiveUpdate(evt)
+
+	case *events.MediaRetryError:
+		m.handleMediaRetryError(evt)
 
 	case *events.Disconnected:
 		m.mu.Lock()
@@ -1055,6 +1269,8 @@ func (m *Manager) handleEvent(rawEvt any) {
 		m.ingestHistorySync(ctx, evt)
 
 	case *events.Receipt:
+		m.recordAltLIDPair(ctx, evt.Sender, evt.SenderAlt, nil)
+		m.recordAltLIDPair(ctx, evt.Chat, evt.RecipientAlt, nil)
 		chatJID := m.normalizeJID(ctx, evt.Chat, nil)
 		if chatJID != "" {
 			if evt.Type == types.ReceiptTypeReadSelf || (evt.Type == types.ReceiptTypeRead && evt.IsFromMe) {
@@ -1076,6 +1292,20 @@ func (m *Manager) handleEvent(rawEvt any) {
 						ids[i] = string(id)
 					}
 					_ = m.db.UpdateReceiptStatus(ctx, chatJID, ids, st)
+					if evt.Type != types.ReceiptTypeSender {
+						readerJID := m.normalizeJID(ctx, evt.Sender, nil)
+						if readerJID == "" && !evt.IsGroup {
+							readerJID = chatJID
+						}
+						ownJID, ownLID := m.ownJIDStrings()
+						if readerJID != "" && readerJID != ownJID && readerJID != ownLID {
+							rTS := evt.Timestamp.Unix()
+							if rTS <= 0 {
+								rTS = time.Now().Unix()
+							}
+							_ = m.db.UpsertMessageReceipts(ctx, chatJID, ids, readerJID, "", st, rTS)
+						}
+					}
 				}
 			}
 		}
@@ -1188,10 +1418,20 @@ func (m *Manager) handleEvent(rawEvt any) {
 		}
 
 	case *events.GroupInfo:
-		if !evt.JID.IsEmpty() && evt.Name != nil && strings.TrimSpace(evt.Name.Name) != "" {
-			_ = m.db.UpsertChats(ctx, []db.Chat{{
-				JID: evt.JID.ToNonAD().String(), Name: strings.TrimSpace(evt.Name.Name), IsGroup: true, UnreadCount: -1,
-			}})
+		if !evt.JID.IsEmpty() {
+			gjid := evt.JID.ToNonAD().String()
+			if evt.Name != nil && strings.TrimSpace(evt.Name.Name) != "" {
+				_ = m.db.UpsertChats(ctx, []db.Chat{{
+					JID: gjid, Name: strings.TrimSpace(evt.Name.Name), IsGroup: true, UnreadCount: -1,
+				}})
+			}
+			if evt.Ephemeral != nil && m.db != nil {
+				var secs uint32
+				if evt.Ephemeral.IsEphemeral {
+					secs = evt.Ephemeral.DisappearingTimer
+				}
+				_ = m.db.SetChatEphemeral(ctx, gjid, secs)
+			}
 		}
 
 	case *events.JoinedGroup:
@@ -1210,6 +1450,9 @@ func (m *Manager) handleEvent(rawEvt any) {
 		}
 
 	case *events.Contact:
+		if evt.FromFullSync {
+			return
+		}
 		if !evt.JID.IsEmpty() {
 			jidStr := m.normalizeJID(ctx, evt.JID, nil)
 			fullName := ""
@@ -1501,7 +1744,11 @@ func (m *Manager) SubscribeEvents() (<-chan LiveEvent, func()) {
 // EmitEvent fans out a privacy-filtered, OTP-redacted live event to all active subscribers.
 func (m *Manager) EmitEvent(ev LiveEvent) {
 	if m.db != nil {
-		if (ev.ChatJID != "" && m.db.IsBlocked(ev.ChatJID)) || (ev.SenderJID != "" && m.db.IsBlocked(ev.SenderJID)) {
+		if ev.ChatJID != "" {
+			if m.db.IsBlocked(ev.ChatJID) || (ev.SenderJID != "" && m.db.IsExplicitlyBlocked(ev.SenderJID)) {
+				return
+			}
+		} else if ev.SenderJID != "" && m.db.IsBlocked(ev.SenderJID) {
 			return
 		}
 		if ev.ChatName == "" && ev.ChatJID != "" {
@@ -1522,6 +1769,147 @@ func (m *Manager) EmitEvent(ev LiveEvent) {
 		}
 	}
 	m.mu.RUnlock()
+}
+
+func (m *Manager) ownJIDStrings() (ownJID, ownLID string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.client != nil && m.client.Store != nil {
+		if m.client.Store.ID != nil {
+			ownJID = m.client.Store.ID.ToNonAD().String()
+		}
+		if !m.client.Store.LID.IsEmpty() {
+			ownLID = m.client.Store.LID.ToNonAD().String()
+		}
+	}
+	return ownJID, ownLID
+}
+
+func (m *Manager) recordAltLIDPair(ctx context.Context, a, b types.JID, localLIDs map[string]string) {
+	if a.IsEmpty() || b.IsEmpty() {
+		return
+	}
+	ca, cb := a.ToNonAD(), b.ToNonAD()
+	var lid, pn string
+	switch {
+	case ca.Server == types.HiddenUserServer && cb.Server == types.DefaultUserServer:
+		lid, pn = ca.String(), cb.String()
+	case cb.Server == types.HiddenUserServer && ca.Server == types.DefaultUserServer:
+		lid, pn = cb.String(), ca.String()
+	default:
+		return
+	}
+	if localLIDs != nil {
+		localLIDs[lid] = pn
+	}
+	if m.db != nil {
+		_ = m.db.UpsertLID(ctx, lid, pn)
+	}
+}
+
+func (m *Manager) handleUndecryptableMessage(ctx context.Context, evt *events.UndecryptableMessage) {
+	if evt == nil || evt.Info.Chat.Server == types.BroadcastServer || evt.Info.Chat.Server == types.NewsletterServer {
+		return
+	}
+	m.recordAltLIDPair(ctx, evt.Info.Sender, evt.Info.SenderAlt, nil)
+	m.recordAltLIDPair(ctx, evt.Info.Chat, evt.Info.RecipientAlt, nil)
+	chatJID := m.normalizeJID(ctx, evt.Info.Chat, nil)
+	msgID := strings.TrimSpace(evt.Info.ID)
+	if chatJID == "" || msgID == "" || m.db == nil {
+		return
+	}
+	// Never overwrite an already-decrypted message if a late undecryptable duplicate arrives.
+	if existing, _ := m.db.GetMessage(ctx, chatJID, msgID); existing != nil && existing.MsgType != "undecryptable" {
+		return
+	}
+	senderJID := m.normalizeJID(ctx, evt.Info.Sender, nil)
+	senderName := evt.Info.PushName
+	if evt.Info.IsFromMe {
+		senderName = "Me"
+	} else if senderName == "" {
+		senderName = senderJID
+	}
+	ts := evt.Info.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	body := "[Message could not be decrypted — check your phone]"
+	if evt.UnavailableType == events.UnavailableTypeViewOnce {
+		body = "[View-once media — open on your phone]"
+	}
+	msg := db.Message{
+		ChatJID:    chatJID,
+		ID:         msgID,
+		SenderJID:  senderJID,
+		SenderName: senderName,
+		FromMe:     evt.Info.IsFromMe,
+		Timestamp:  ts,
+		MsgType:    "undecryptable",
+		Body:       body,
+	}
+	_ = m.db.UpsertBatch(ctx, db.Batch{
+		IncrementUnread: true,
+		Messages:        []db.Message{msg},
+	})
+	m.EmitEvent(LiveEvent{
+		Type:       "message",
+		ChatJID:    chatJID,
+		SenderJID:  senderJID,
+		SenderName: senderName,
+		FromMe:     evt.Info.IsFromMe,
+		MessageID:  msgID,
+		MsgType:    "undecryptable",
+		Body:       body,
+		Timestamp:  ts,
+	})
+}
+
+func (m *Manager) handleNewsletterLiveUpdate(evt *events.NewsletterLiveUpdate) {
+	if evt == nil || evt.JID.IsEmpty() {
+		return
+	}
+	chatJID := evt.JID.ToNonAD().String()
+	if m.db != nil && m.db.IsBlocked(chatJID) {
+		return
+	}
+	for _, nm := range evt.Messages {
+		if nm == nil {
+			continue
+		}
+		body := "[" + firstNonEmpty(nm.Type, "post") + "]"
+		msgType := firstNonEmpty(nm.Type, "channel_post")
+		if nm.Message != nil {
+			mt, txt, capTxt, _, fname, _, _, skip := extractContent(nm.Message)
+			if !skip {
+				msgType = firstNonEmpty(mt, msgType)
+				switch {
+				case txt != "" && capTxt != "" && txt != capTxt:
+					body = txt + " | " + capTxt
+				default:
+					body = firstNonEmpty(txt, capTxt, fname, "["+mt+"]")
+				}
+			}
+		}
+		ts := nm.Timestamp.Unix()
+		if ts <= 0 && !evt.Time.IsZero() {
+			ts = evt.Time.Unix()
+		}
+		if ts <= 0 {
+			ts = time.Now().Unix()
+		}
+		msgID := strings.TrimSpace(string(nm.MessageID))
+		if msgID == "" && nm.MessageServerID > 0 {
+			msgID = strconv.Itoa(int(nm.MessageServerID))
+		}
+		m.EmitEvent(LiveEvent{
+			Type:      "channel_post",
+			ChatJID:   chatJID,
+			MessageID: msgID,
+			MsgType:   msgType,
+			Body:      body,
+			Timestamp: ts,
+		})
+	}
 }
 
 func (m *Manager) syncContacts(cli *whatsmeow.Client) {
@@ -1595,8 +1983,12 @@ func (m *Manager) syncGroups(cli *whatsmeow.Client) {
 			if g.AddressingMode != "" {
 				m.setGroupAddressingMode(gjid, g.AddressingMode)
 			}
+			var exp uint32
+			if g.IsEphemeral {
+				exp = g.DisappearingTimer
+			}
 			batch.Chats = append(batch.Chats, db.Chat{
-				JID: gjid, Name: g.Name, IsGroup: true, UnreadCount: -1,
+				JID: gjid, Name: g.Name, IsGroup: true, UnreadCount: -1, EphemeralExpiration: exp,
 			})
 			for _, p := range g.Participants {
 				if !p.LID.IsEmpty() && !p.PhoneNumber.IsEmpty() {
@@ -1612,6 +2004,27 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	if evt == nil || evt.Data == nil {
 		return
 	}
+	syncType := evt.Data.GetSyncType()
+	prog := int(evt.Data.GetProgress())
+	if syncType != waHistorySync.HistorySync_ON_DEMAND {
+		m.mu.Lock()
+		if prog > 0 && prog < 100 {
+			m.syncingHistory = true
+			m.historyProgress = prog
+		} else if prog >= 100 {
+			m.syncingHistory = false
+			m.historyProgress = 100
+		} else if syncType == waHistorySync.HistorySync_INITIAL_BOOTSTRAP ||
+			syncType == waHistorySync.HistorySync_RECENT ||
+			syncType == waHistorySync.HistorySync_FULL {
+			if m.historyProgress < 100 {
+				m.syncingHistory = true
+			}
+		}
+		m.updatedAt = time.Now().Unix()
+		m.mu.Unlock()
+	}
+
 	var batch db.Batch
 	localLIDs := make(map[string]string)
 
@@ -1649,6 +2062,12 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	var pollVoteEvts []*events.Message
 	var eventRespEvts []*events.Message
 	var standaloneReactions []db.Reaction
+	var embeddedEventResps []db.EventResponse
+	type ephUpdate struct {
+		chatJID string
+		secs    uint32
+	}
+	var ephUpdates []ephUpdate
 	for _, conv := range evt.Data.GetConversations() {
 		rawID := strings.TrimSpace(conv.GetID())
 		if rawID == "" || strings.HasSuffix(rawID, "@broadcast") || strings.HasSuffix(rawID, "@newsletter") {
@@ -1662,21 +2081,36 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 		if resolvedChat == "" {
 			continue
 		}
-		unread := int(conv.GetUnreadCount())
-		if conv.GetMarkedAsUnread() && unread == 0 {
-			unread = 1
+		unread := -1
+		if (conv.UnreadCount != nil || conv.MarkedAsUnread != nil) && syncType != waHistorySync.HistorySync_ON_DEMAND {
+			unread = int(conv.GetUnreadCount())
+			if conv.GetMarkedAsUnread() && unread == 0 {
+				unread = 1
+			}
 		}
 		chatName := firstNonEmpty(conv.GetDisplayName(), conv.GetName())
 		if chatName == "" && resolvedChat == "0@s.whatsapp.net" {
 			chatName = "WhatsApp"
 		}
+		lastMsgAt := max(int64(conv.GetLastMsgTimestamp()), int64(conv.GetConversationTimestamp()))
+		if conv.EphemeralExpiration != nil {
+			ephUpdates = append(ephUpdates, ephUpdate{chatJID: resolvedChat, secs: conv.GetEphemeralExpiration()})
+		}
+		archivedSet := conv.Archived != nil && syncType != waHistorySync.HistorySync_ON_DEMAND
+		archived := false
+		if archivedSet {
+			archived = conv.GetArchived()
+		}
 		batch.Chats = append(batch.Chats, db.Chat{
 			JID: resolvedChat, Name: chatName,
 			Phone: phoneOf(resolvedChat), LID: conv.GetLidJID(),
 			IsGroup: chatJID.Server == types.GroupServer, IsBusiness: conv.GetIsMarketingMessageThread(),
-			UnreadCount: unread, Archived: conv.GetArchived(), ArchivedSet: true,
-			Pinned: conv.GetPinned() > 0, MutedUntil: normalizeMuteEnd(int64(conv.GetMuteEndTime())),
-			LastMessageAt: int64(conv.GetLastMsgTimestamp()),
+			UnreadCount: unread,
+			Archived:    archived,
+			ArchivedSet: archivedSet,
+			Pinned:      conv.GetPinned() > 0, MutedUntil: normalizeMuteEnd(int64(conv.GetMuteEndTime())),
+			EphemeralExpiration: conv.GetEphemeralExpiration(),
+			LastMessageAt:       lastMsgAt,
 		})
 		if cli == nil {
 			continue
@@ -1715,11 +2149,18 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 							batch.Contacts = append(batch.Contacts, *contact)
 						}
 						batch.Messages = append(batch.Messages, *msg)
-						if poll := extractPollMeta(msg.ChatJID, parsed); poll != nil {
+						poll := extractPollMeta(msg.ChatJID, parsed)
+						if poll != nil {
 							batch.Polls = append(batch.Polls, *poll)
 						}
 						if embedded := m.extractHistoryEmbeddedReactions(ctx, msg.ChatJID, msg.ID, msg.Timestamp, webMsg.GetReactions(), localLIDs); len(embedded) > 0 {
 							batch.Reactions = append(batch.Reactions, embedded...)
+						}
+						if pVotes := m.extractHistoryEmbeddedPollVotes(ctx, msg.ChatJID, msg.ID, msg.Timestamp, poll, webMsg.GetPollUpdates(), localLIDs); len(pVotes) > 0 {
+							batch.PollVotes = append(batch.PollVotes, pVotes...)
+						}
+						if eResps := m.extractHistoryEmbeddedEventResponses(ctx, msg.ChatJID, msg.ID, msg.Timestamp, webMsg.GetEventResponses(), localLIDs); len(eResps) > 0 {
+							embeddedEventResps = append(embeddedEventResps, eResps...)
 						}
 					}
 				}
@@ -1729,7 +2170,18 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	if len(standaloneReactions) > 0 {
 		batch.Reactions = append(batch.Reactions, standaloneReactions...)
 	}
+	if callMsgs := m.extractHistoryCallLogs(ctx, evt.Data.GetCallLogRecords(), localLIDs); len(callMsgs) > 0 {
+		batch.Messages = append(batch.Messages, callMsgs...)
+	}
 	_ = m.db.UpsertBatch(ctx, batch)
+	if m.db != nil {
+		for _, eu := range ephUpdates {
+			_ = m.db.SetChatEphemeral(ctx, eu.chatJID, eu.secs)
+		}
+		for _, er := range embeddedEventResps {
+			_ = m.db.UpsertEventResponse(ctx, er)
+		}
+	}
 	for _, pe := range protoEvts {
 		m.applyProtocolEvent(ctx, pe, localLIDs)
 	}
@@ -1787,7 +2239,9 @@ func (m *Manager) handleStatusEvent(ctx context.Context, evt *events.Message) bo
 	if evt.Info.Chat.Server != types.BroadcastServer || evt.Info.Chat.User != "status" {
 		return false
 	}
-	msgType, body, caption, mime, _, _, media, skip := extractContent(evt.Message)
+	m.recordAltLIDPair(ctx, evt.Info.Sender, evt.Info.SenderAlt, nil)
+	isVO := evt.IsViewOnce || evt.IsViewOnceV2 || evt.IsViewOnceV2Extension || isViewOnceWrapped(evt.RawMessage)
+	msgType, body, caption, mime, _, _, media, skip := extractContentWithFlags(evt.Message, isVO)
 	if skip || m.db == nil {
 		return true
 	}
@@ -1828,19 +2282,22 @@ func (m *Manager) parseEventMsgWithLIDs(ctx context.Context, evt *events.Message
 	if evt == nil || evt.Message == nil || evt.Info.Chat.Server == types.BroadcastServer || evt.Info.Chat.Server == types.NewsletterServer {
 		return nil, nil
 	}
+	m.recordAltLIDPair(ctx, evt.Info.Sender, evt.Info.SenderAlt, localLIDs)
+	m.recordAltLIDPair(ctx, evt.Info.Chat, evt.Info.RecipientAlt, localLIDs)
 	chatJID := m.normalizeJID(ctx, evt.Info.Chat, localLIDs)
 	senderJID := m.normalizeJID(ctx, evt.Info.Sender, localLIDs)
 	if chatJID == "" {
 		return nil, nil
 	}
-	msgType, body, caption, mime, filename, replyTo, media, skip := extractContent(evt.Message)
+	isVO := evt.IsViewOnce || evt.IsViewOnceV2 || evt.IsViewOnceV2Extension || isViewOnceWrapped(evt.RawMessage)
+	msgType, body, caption, mime, filename, replyTo, media, skip := extractContentWithFlags(evt.Message, isVO)
 	if skip && evt.Message.GetEncCommentMessage() != nil {
 		m.mu.RLock()
 		cli := m.client
 		m.mu.RUnlock()
 		if cli != nil {
 			if dec, err := cli.DecryptComment(ctx, evt); err == nil && dec != nil {
-				msgType, body, caption, mime, filename, replyTo, media, skip = extractContent(dec)
+				msgType, body, caption, mime, filename, replyTo, media, skip = extractContentWithFlags(dec, isVO)
 				if !skip {
 					if replyTo == "" {
 						replyTo = evt.Message.GetEncCommentMessage().GetTargetMessageKey().GetID()
@@ -1855,19 +2312,24 @@ func (m *Manager) parseEventMsgWithLIDs(ctx context.Context, evt *events.Message
 	if skip {
 		return nil, nil
 	}
-	if ci := extractContextInfo(evt.Message); ci != nil && (ci.GetIsForwarded() || ci.GetForwardingScore() > 0) {
-		fwdTag := "[Forwarded]"
-		if ci.GetForwardingScore() >= 5 {
-			fwdTag = "[Forwarded many times]"
+	if ci := extractContextInfo(evt.Message); ci != nil {
+		if exp := ci.GetExpiration(); exp > 0 && m.db != nil && m.db.ChatEphemeralExpiration(chatJID) != exp {
+			_ = m.db.SetChatEphemeral(ctx, chatJID, exp)
 		}
-		if body != "" {
-			if !strings.HasPrefix(body, "[Forwarded") {
-				body = fwdTag + " " + body
+		if ci.GetIsForwarded() || ci.GetForwardingScore() > 0 {
+			fwdTag := "[Forwarded]"
+			if ci.GetForwardingScore() >= 5 {
+				fwdTag = "[Forwarded many times]"
 			}
-		} else if msgType == "document" {
-			body = fwdTag
-		} else if msgType != "" && msgType != "text" {
-			body = fwdTag + " [" + msgType + "]"
+			if body != "" {
+				if !strings.HasPrefix(body, "[Forwarded") {
+					body = fwdTag + " " + body
+				}
+			} else if msgType == "document" {
+				body = fwdTag
+			} else if msgType != "" && msgType != "text" {
+				body = fwdTag + " [" + msgType + "]"
+			}
 		}
 	}
 	var contact *db.Contact
@@ -1925,6 +2387,7 @@ func (m *Manager) parseEventMsgWithLIDs(ctx context.Context, evt *events.Message
 		MediaEncSHA256: media.encSHA256, MediaSHA256: media.fileSHA256,
 		MediaFileLength: media.fileLength, ReplyToID: replyTo,
 		ReplySender: replySender, ReplyPreview: replyPreview,
+		Edited: evt.IsEdit,
 	}, contact
 }
 
@@ -2077,8 +2540,8 @@ func (m *Manager) applyReactionEvent(ctx context.Context, evt *events.Message, l
 	return true
 }
 
-// applyProtocolEvent handles live/synced message edits and revokes in place against
-// the original message ID so local SQLite stays consistent with WhatsApp.
+// applyProtocolEvent handles live/synced message edits, revokes, and ephemeral setting updates
+// in place so local SQLite stays consistent with WhatsApp.
 func (m *Manager) applyProtocolEvent(ctx context.Context, evt *events.Message, localLIDs map[string]string) bool {
 	if evt == nil || evt.Message == nil {
 		return false
@@ -2087,7 +2550,15 @@ func (m *Manager) applyProtocolEvent(ctx context.Context, evt *events.Message, l
 	if pm == nil {
 		return false
 	}
+	m.recordAltLIDPair(ctx, evt.Info.Sender, evt.Info.SenderAlt, localLIDs)
+	m.recordAltLIDPair(ctx, evt.Info.Chat, evt.Info.RecipientAlt, localLIDs)
 	chatJID := m.normalizeJID(ctx, evt.Info.Chat, localLIDs)
+	if pm.GetType() == waE2E.ProtocolMessage_EPHEMERAL_SETTING {
+		if chatJID != "" && m.db != nil {
+			_ = m.db.SetChatEphemeral(ctx, chatJID, pm.GetEphemeralExpiration())
+		}
+		return true
+	}
 	targetID := strings.TrimSpace(pm.GetKey().GetID())
 	if chatJID == "" || targetID == "" {
 		return false
@@ -2097,13 +2568,56 @@ func (m *Manager) applyProtocolEvent(ctx context.Context, evt *events.Message, l
 		if m.db != nil {
 			_ = m.db.MarkMessageDeleted(ctx, chatJID, targetID)
 		}
+		if localLIDs == nil {
+			ts := evt.Info.Timestamp.Unix()
+			if ts <= 0 {
+				ts = time.Now().Unix()
+			}
+			m.EmitEvent(LiveEvent{
+				Type:       "revoke",
+				ChatJID:    chatJID,
+				SenderJID:  m.normalizeJID(ctx, evt.Info.Sender, nil),
+				SenderName: evt.Info.PushName,
+				FromMe:     evt.Info.IsFromMe,
+				MessageID:  targetID,
+				MsgType:    "deleted",
+				Body:       "[deleted]",
+				Timestamp:  ts,
+			})
+		}
 		return true
 	case waE2E.ProtocolMessage_MESSAGE_EDIT:
 		if edited := pm.GetEditedMessage(); edited != nil {
-			_, body, caption, _, _, _, _, skip := extractContent(edited)
-			if !skip {
-				if text := firstNonEmpty(body, caption); text != "" && m.db != nil {
-					_ = m.db.UpdateMessageBody(ctx, chatJID, targetID, text)
+			mt, body, caption, _, _, _, _, skip := extractContent(edited)
+			if !skip && m.db != nil {
+				var newText string
+				shouldUpdate := false
+				if mt != "text" {
+					newText = caption
+					shouldUpdate = true
+				} else if text := firstNonEmpty(body, caption); text != "" {
+					newText = text
+					shouldUpdate = true
+				}
+				if shouldUpdate {
+					_ = m.db.UpdateMessageBody(ctx, chatJID, targetID, newText)
+					if localLIDs == nil {
+						ts := evt.Info.Timestamp.Unix()
+						if ts <= 0 {
+							ts = time.Now().Unix()
+						}
+						m.EmitEvent(LiveEvent{
+							Type:       "edit",
+							ChatJID:    chatJID,
+							SenderJID:  m.normalizeJID(ctx, evt.Info.Sender, nil),
+							SenderName: evt.Info.PushName,
+							FromMe:     evt.Info.IsFromMe,
+							MessageID:  targetID,
+							MsgType:    mt,
+							Body:       newText,
+							Timestamp:  ts,
+						})
+					}
 				}
 			}
 		}
@@ -2113,60 +2627,100 @@ func (m *Manager) applyProtocolEvent(ctx context.Context, evt *events.Message, l
 	}
 }
 
+func unwrapMessageOnce(msg *waE2E.Message) *waE2E.Message {
+	if msg == nil {
+		return nil
+	}
+	switch {
+	case msg.GetEphemeralMessage().GetMessage() != nil:
+		return msg.GetEphemeralMessage().GetMessage()
+	case msg.GetViewOnceMessage().GetMessage() != nil:
+		return msg.GetViewOnceMessage().GetMessage()
+	case msg.GetViewOnceMessageV2().GetMessage() != nil:
+		return msg.GetViewOnceMessageV2().GetMessage()
+	case msg.GetViewOnceMessageV2Extension().GetMessage() != nil:
+		return msg.GetViewOnceMessageV2Extension().GetMessage()
+	case msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
+		return msg.GetDocumentWithCaptionMessage().GetMessage()
+	case msg.GetPollCreationMessageV4().GetMessage() != nil:
+		return msg.GetPollCreationMessageV4().GetMessage()
+	case msg.GetPollCreationOptionImageMessage().GetMessage() != nil:
+		return msg.GetPollCreationOptionImageMessage().GetMessage()
+	case msg.GetDeviceSentMessage().GetMessage() != nil:
+		return msg.GetDeviceSentMessage().GetMessage()
+	case msg.GetAssociatedChildMessage().GetMessage() != nil:
+		return msg.GetAssociatedChildMessage().GetMessage()
+	case msg.GetGroupMentionedMessage().GetMessage() != nil:
+		return msg.GetGroupMentionedMessage().GetMessage()
+	case msg.GetLottieStickerMessage().GetMessage() != nil:
+		return msg.GetLottieStickerMessage().GetMessage()
+	case msg.GetBotInvokeMessage().GetMessage() != nil:
+		return msg.GetBotInvokeMessage().GetMessage()
+	case msg.GetBotForwardedMessage().GetMessage() != nil:
+		return msg.GetBotForwardedMessage().GetMessage()
+	case msg.GetBotTaskMessage().GetMessage() != nil:
+		return msg.GetBotTaskMessage().GetMessage()
+	case msg.GetSpoilerMessage().GetMessage() != nil:
+		return msg.GetSpoilerMessage().GetMessage()
+	case msg.GetLimitSharingMessage().GetMessage() != nil:
+		return msg.GetLimitSharingMessage().GetMessage()
+	case msg.GetQuestionMessage().GetMessage() != nil:
+		return msg.GetQuestionMessage().GetMessage()
+	case msg.GetQuestionReplyMessage().GetMessage() != nil:
+		return msg.GetQuestionReplyMessage().GetMessage()
+	case msg.GetEventCoverImage().GetMessage() != nil:
+		return msg.GetEventCoverImage().GetMessage()
+	case msg.GetGroupStatusMessage().GetMessage() != nil:
+		return msg.GetGroupStatusMessage().GetMessage()
+	case msg.GetGroupStatusMessageV2().GetMessage() != nil:
+		return msg.GetGroupStatusMessageV2().GetMessage()
+	case msg.GetAudioStickerMessage().GetMessage() != nil:
+		return msg.GetAudioStickerMessage().GetMessage()
+	case msg.GetAudioStickerPackMessage().GetMessage() != nil:
+		return msg.GetAudioStickerPackMessage().GetMessage()
+	case msg.GetStatusMentionMessage().GetMessage() != nil:
+		return msg.GetStatusMentionMessage().GetMessage()
+	case msg.GetStatusAddYours().GetMessage() != nil:
+		return msg.GetStatusAddYours().GetMessage()
+	case msg.GetGroupStatusMentionMessage().GetMessage() != nil:
+		return msg.GetGroupStatusMentionMessage().GetMessage()
+	case msg.GetNewsletterAdminProfileMessage().GetMessage() != nil:
+		return msg.GetNewsletterAdminProfileMessage().GetMessage()
+	case msg.GetNewsletterAdminProfileStatusMessage().GetMessage() != nil:
+		return msg.GetNewsletterAdminProfileStatusMessage().GetMessage()
+	case msg.GetNewsletterScheduledMessage().GetMessage() != nil:
+		return msg.GetNewsletterScheduledMessage().GetMessage()
+	case msg.GetEditedMessage().GetMessage().GetProtocolMessage().GetEditedMessage() != nil:
+		return msg.GetEditedMessage().GetMessage().GetProtocolMessage().GetEditedMessage()
+	default:
+		return msg
+	}
+}
+
 func unwrapMessage(msg *waE2E.Message) *waE2E.Message {
 	for depth := 0; depth < 6 && msg != nil; depth++ {
-		switch {
-		case msg.GetEphemeralMessage().GetMessage() != nil:
-			msg = msg.GetEphemeralMessage().GetMessage()
-		case msg.GetViewOnceMessage().GetMessage() != nil:
-			msg = msg.GetViewOnceMessage().GetMessage()
-		case msg.GetViewOnceMessageV2().GetMessage() != nil:
-			msg = msg.GetViewOnceMessageV2().GetMessage()
-		case msg.GetViewOnceMessageV2Extension().GetMessage() != nil:
-			msg = msg.GetViewOnceMessageV2Extension().GetMessage()
-		case msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
-			msg = msg.GetDocumentWithCaptionMessage().GetMessage()
-		case msg.GetPollCreationMessageV4().GetMessage() != nil:
-			msg = msg.GetPollCreationMessageV4().GetMessage()
-		case msg.GetDeviceSentMessage().GetMessage() != nil:
-			msg = msg.GetDeviceSentMessage().GetMessage()
-		case msg.GetAssociatedChildMessage().GetMessage() != nil:
-			msg = msg.GetAssociatedChildMessage().GetMessage()
-		case msg.GetGroupMentionedMessage().GetMessage() != nil:
-			msg = msg.GetGroupMentionedMessage().GetMessage()
-		case msg.GetLottieStickerMessage().GetMessage() != nil:
-			msg = msg.GetLottieStickerMessage().GetMessage()
-		case msg.GetBotInvokeMessage().GetMessage() != nil:
-			msg = msg.GetBotInvokeMessage().GetMessage()
-		case msg.GetBotForwardedMessage().GetMessage() != nil:
-			msg = msg.GetBotForwardedMessage().GetMessage()
-		case msg.GetSpoilerMessage().GetMessage() != nil:
-			msg = msg.GetSpoilerMessage().GetMessage()
-		case msg.GetLimitSharingMessage().GetMessage() != nil:
-			msg = msg.GetLimitSharingMessage().GetMessage()
-		case msg.GetQuestionMessage().GetMessage() != nil:
-			msg = msg.GetQuestionMessage().GetMessage()
-		case msg.GetQuestionReplyMessage().GetMessage() != nil:
-			msg = msg.GetQuestionReplyMessage().GetMessage()
-		case msg.GetEventCoverImage().GetMessage() != nil:
-			msg = msg.GetEventCoverImage().GetMessage()
-		case msg.GetGroupStatusMessage().GetMessage() != nil:
-			msg = msg.GetGroupStatusMessage().GetMessage()
-		case msg.GetGroupStatusMessageV2().GetMessage() != nil:
-			msg = msg.GetGroupStatusMessageV2().GetMessage()
-		case msg.GetAudioStickerMessage().GetMessage() != nil:
-			msg = msg.GetAudioStickerMessage().GetMessage()
-		case msg.GetStatusMentionMessage().GetMessage() != nil:
-			msg = msg.GetStatusMentionMessage().GetMessage()
-		case msg.GetGroupStatusMentionMessage().GetMessage() != nil:
-			msg = msg.GetGroupStatusMentionMessage().GetMessage()
-		case msg.GetEditedMessage().GetMessage().GetProtocolMessage().GetEditedMessage() != nil:
-			msg = msg.GetEditedMessage().GetMessage().GetProtocolMessage().GetEditedMessage()
-		default:
+		next := unwrapMessageOnce(msg)
+		if next == msg {
 			return msg
 		}
+		msg = next
 	}
 	return msg
+}
+
+func extractAssociationParentID(msg *waE2E.Message) string {
+	cur := msg
+	for depth := 0; depth < 6 && cur != nil; depth++ {
+		if id := strings.TrimSpace(cur.GetMessageContextInfo().GetMessageAssociation().GetParentMessageKey().GetID()); id != "" {
+			return id
+		}
+		next := unwrapMessageOnce(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return ""
 }
 
 func firstPollMessage(msg *waE2E.Message) *waE2E.PollCreationMessage {
@@ -2318,19 +2872,17 @@ func (m *Manager) applyPollVoteEvent(ctx context.Context, evt *events.Message, l
 }
 
 func isViewOnceWrapped(msg *waE2E.Message) bool {
-	for depth := 0; depth < 4 && msg != nil; depth++ {
-		switch {
-		case msg.GetViewOnceMessage().GetMessage() != nil,
-			msg.GetViewOnceMessageV2().GetMessage() != nil,
-			msg.GetViewOnceMessageV2Extension().GetMessage() != nil:
+	for depth := 0; depth < 6 && msg != nil; depth++ {
+		if msg.GetViewOnceMessage().GetMessage() != nil ||
+			msg.GetViewOnceMessageV2().GetMessage() != nil ||
+			msg.GetViewOnceMessageV2Extension().GetMessage() != nil {
 			return true
-		case msg.GetEphemeralMessage().GetMessage() != nil:
-			msg = msg.GetEphemeralMessage().GetMessage()
-		case msg.GetDocumentWithCaptionMessage().GetMessage() != nil:
-			msg = msg.GetDocumentWithCaptionMessage().GetMessage()
-		default:
+		}
+		next := unwrapMessageOnce(msg)
+		if next == msg {
 			return false
 		}
+		msg = next
 	}
 	return false
 }
@@ -2361,11 +2913,24 @@ func extractVCardPhone(vcard string) string {
 }
 
 func extractContent(msg *waE2E.Message) (msgType, body, caption, mime, filename, replyTo string, media mediaMeta, skip bool) {
-	viewOnce := isViewOnceWrapped(msg)
+	return extractContentWithFlags(msg, false)
+}
+
+func extractContentWithFlags(msg *waE2E.Message, forceViewOnce bool) (msgType, body, caption, mime, filename, replyTo string, media mediaMeta, skip bool) {
+	viewOnce := forceViewOnce || isViewOnceWrapped(msg)
+	assocParent := extractAssociationParentID(msg)
 	msg = unwrapMessage(msg)
 	if msg == nil {
 		return "", "", "", "", "", "", mediaMeta{}, true
 	}
+	msgType, body, caption, mime, filename, replyTo, media, skip = extractUnwrappedContent(msg, viewOnce)
+	if !skip && replyTo == "" && assocParent != "" {
+		replyTo = assocParent
+	}
+	return msgType, body, caption, mime, filename, replyTo, media, skip
+}
+
+func extractUnwrappedContent(msg *waE2E.Message, viewOnce bool) (msgType, body, caption, mime, filename, replyTo string, media mediaMeta, skip bool) {
 	switch {
 	case msg.GetConversation() != "":
 		return "text", msg.GetConversation(), "", "", "", "", mediaMeta{}, false
@@ -2378,7 +2943,7 @@ func extractContent(msg *waE2E.Message) (msgType, body, caption, mime, filename,
 		if viewOnce || im.GetViewOnce() {
 			b = "[view-once image]"
 		}
-		return "image", b, im.GetCaption(), im.GetMimetype(), "", im.GetContextInfo().GetStanzaID(),
+		return "image", b, im.GetCaption(), defaultMediaMime(im.GetMimetype(), "image/jpeg"), "", im.GetContextInfo().GetStanzaID(),
 			mediaMeta{im.GetDirectPath(), im.GetMediaKey(), im.GetFileEncSHA256(), im.GetFileSHA256(), im.GetFileLength()}, false
 	case msg.GetInstantImageMessage() != nil:
 		im := msg.GetInstantImageMessage()
@@ -2386,7 +2951,7 @@ func extractContent(msg *waE2E.Message) (msgType, body, caption, mime, filename,
 		if viewOnce || im.GetViewOnce() {
 			b = "[view-once image]"
 		}
-		return "image", b, im.GetCaption(), im.GetMimetype(), "", im.GetContextInfo().GetStanzaID(),
+		return "image", b, im.GetCaption(), defaultMediaMime(im.GetMimetype(), "image/jpeg"), "", im.GetContextInfo().GetStanzaID(),
 			mediaMeta{im.GetDirectPath(), im.GetMediaKey(), im.GetFileEncSHA256(), im.GetFileSHA256(), im.GetFileLength()}, false
 	case msg.GetVideoMessage() != nil:
 		vm := msg.GetVideoMessage()
@@ -2394,7 +2959,7 @@ func extractContent(msg *waE2E.Message) (msgType, body, caption, mime, filename,
 		if viewOnce || vm.GetViewOnce() {
 			b = "[view-once video]"
 		}
-		return "video", b, vm.GetCaption(), vm.GetMimetype(), "", vm.GetContextInfo().GetStanzaID(),
+		return "video", b, vm.GetCaption(), defaultMediaMime(vm.GetMimetype(), "video/mp4"), "", vm.GetContextInfo().GetStanzaID(),
 			mediaMeta{vm.GetDirectPath(), vm.GetMediaKey(), vm.GetFileEncSHA256(), vm.GetFileSHA256(), vm.GetFileLength()}, false
 	case msg.GetInstantVideoMessage() != nil:
 		vm := msg.GetInstantVideoMessage()
@@ -2402,7 +2967,7 @@ func extractContent(msg *waE2E.Message) (msgType, body, caption, mime, filename,
 		if viewOnce || vm.GetViewOnce() {
 			b = "[view-once video]"
 		}
-		return "video", b, vm.GetCaption(), vm.GetMimetype(), "", vm.GetContextInfo().GetStanzaID(),
+		return "video", b, vm.GetCaption(), defaultMediaMime(vm.GetMimetype(), "video/mp4"), "", vm.GetContextInfo().GetStanzaID(),
 			mediaMeta{vm.GetDirectPath(), vm.GetMediaKey(), vm.GetFileEncSHA256(), vm.GetFileSHA256(), vm.GetFileLength()}, false
 	case msg.GetPtvMessage() != nil:
 		vm := msg.GetPtvMessage()
@@ -2414,7 +2979,7 @@ func extractContent(msg *waE2E.Message) (msgType, body, caption, mime, filename,
 		if sec := vm.GetSeconds(); sec > 0 {
 			b = fmt.Sprintf("[%s, %ds]", label, sec)
 		}
-		return "video", b, vm.GetCaption(), vm.GetMimetype(), "", vm.GetContextInfo().GetStanzaID(),
+		return "video", b, vm.GetCaption(), defaultMediaMime(vm.GetMimetype(), "video/mp4"), "", vm.GetContextInfo().GetStanzaID(),
 			mediaMeta{vm.GetDirectPath(), vm.GetMediaKey(), vm.GetFileEncSHA256(), vm.GetFileSHA256(), vm.GetFileLength()}, false
 	case msg.GetAudioMessage() != nil:
 		am := msg.GetAudioMessage()
@@ -2430,7 +2995,7 @@ func extractContent(msg *waE2E.Message) (msgType, body, caption, mime, filename,
 			mediaMeta{am.GetDirectPath(), am.GetMediaKey(), am.GetFileEncSHA256(), am.GetFileSHA256(), am.GetFileLength()}, false
 	case msg.GetDocumentMessage() != nil:
 		dm := msg.GetDocumentMessage()
-		return "document", "", dm.GetCaption(), dm.GetMimetype(), firstNonEmpty(dm.GetFileName(), dm.GetTitle()), dm.GetContextInfo().GetStanzaID(),
+		return "document", "", dm.GetCaption(), defaultMediaMime(dm.GetMimetype(), "application/octet-stream"), firstNonEmpty(dm.GetFileName(), dm.GetTitle()), dm.GetContextInfo().GetStanzaID(),
 			mediaMeta{dm.GetDirectPath(), dm.GetMediaKey(), dm.GetFileEncSHA256(), dm.GetFileSHA256(), dm.GetFileLength()}, false
 	case msg.GetLocationMessage() != nil:
 		lm := msg.GetLocationMessage()
@@ -2444,14 +3009,24 @@ func extractContent(msg *waE2E.Message) (msgType, body, caption, mime, filename,
 		return "contact", fmt.Sprintf("[Contact: %s]", name), "", "", "", cm.GetContextInfo().GetStanzaID(), mediaMeta{}, false
 	case msg.GetContactsArrayMessage() != nil:
 		ca := msg.GetContactsArrayMessage()
-		names := make([]string, 0, len(ca.GetContacts()))
+		entries := make([]string, 0, len(ca.GetContacts()))
 		for _, c := range ca.GetContacts() {
-			if n := strings.TrimSpace(c.GetDisplayName()); n != "" {
-				names = append(names, n)
+			if c == nil {
+				continue
+			}
+			n := strings.TrimSpace(c.GetDisplayName())
+			p := extractVCardPhone(c.GetVcard())
+			switch {
+			case n != "" && p != "":
+				entries = append(entries, fmt.Sprintf("%s (%s)", n, p))
+			case n != "":
+				entries = append(entries, n)
+			case p != "":
+				entries = append(entries, p)
 			}
 		}
-		if len(names) > 0 {
-			return "contact", fmt.Sprintf("[Contacts: %s]", strings.Join(names, ", ")), "", "", "", ca.GetContextInfo().GetStanzaID(), mediaMeta{}, false
+		if len(entries) > 0 {
+			return "contact", fmt.Sprintf("[Contacts: %s]", strings.Join(entries, ", ")), "", "", "", ca.GetContextInfo().GetStanzaID(), mediaMeta{}, false
 		}
 		return "contact", fmt.Sprintf("[Contacts: %s]", firstNonEmpty(ca.GetDisplayName(), "multiple")), "", "", "", ca.GetContextInfo().GetStanzaID(), mediaMeta{}, false
 	case firstPollMessage(msg) != nil:
@@ -2533,6 +3108,8 @@ func extractContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
 		return msg.GetOrderMessage().GetContextInfo()
 	case msg.GetGroupInviteMessage() != nil:
 		return msg.GetGroupInviteMessage().GetContextInfo()
+	case msg.GetAlbumMessage() != nil:
+		return msg.GetAlbumMessage().GetContextInfo()
 	case msg.GetNewsletterAdminInviteMessage() != nil:
 		return msg.GetNewsletterAdminInviteMessage().GetContextInfo()
 	default:
@@ -2600,6 +3177,28 @@ func (m *Manager) recordPresence(jid string, ps presenceState) {
 	m.mu.Lock()
 	if m.presences == nil {
 		m.presences = make(map[string]presenceState)
+	}
+	if len(m.presences) > 1000 {
+		cutoff := time.Now().Add(-10 * time.Minute)
+		for k, v := range m.presences {
+			if v.UpdatedAt.Before(cutoff) {
+				delete(m.presences, k)
+			}
+		}
+		for len(m.presences) > 1000 {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range m.presences {
+				if oldestKey == "" || v.UpdatedAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.UpdatedAt
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(m.presences, oldestKey)
+		}
 	}
 	m.presences[jid] = ps
 	waiters := m.presWaiters[jid]

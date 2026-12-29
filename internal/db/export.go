@@ -94,9 +94,12 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 			"NOT EXISTS (SELECT 1 FROM lid_map lm WHERE lm.lid = messages.chat_jid AND lm.phone_jid IN (SELECT jid FROM blocked_chats))",
 		)
 		if d.FirewallMode() == FirewallModeAllowlist {
-			conds = append(conds, "chat_jid IN (SELECT jid FROM allowed_chats)")
+			conds = append(conds, "(chat_jid IN (SELECT jid FROM allowed_chats) OR EXISTS (SELECT 1 FROM lid_map lm WHERE lm.lid = messages.chat_jid AND lm.phone_jid IN (SELECT jid FROM allowed_chats)))")
 		}
 	}
+	conds = append(conds,
+		"(from_me = 1 OR (sender_jid NOT IN (SELECT jid FROM blocked_chats) AND NOT EXISTS (SELECT 1 FROM lid_map lm WHERE lm.lid = messages.sender_jid AND lm.phone_jid IN (SELECT jid FROM blocked_chats))))",
+	)
 	if opt.AfterTS > 0 {
 		conds = append(conds, "timestamp >= ?")
 		args = append(args, opt.AfterTS)
@@ -117,7 +120,7 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 		}
 	}
 
-	query := `SELECT chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, media_direct_path, media_key, media_enc_sha256, media_sha256, media_file_length, transcript, reply_to_id, starred, receipt_status, pinned_until, kept FROM messages`
+	query := `SELECT chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, media_direct_path, media_key, media_enc_sha256, media_sha256, media_file_length, transcript, reply_to_id, reply_sender, reply_preview, edited, original_body, starred, receipt_status, pinned_until, kept FROM messages`
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -208,7 +211,7 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 	var csvW *csv.Writer
 	if format == "csv" {
 		csvW = csv.NewWriter(bw)
-		_ = csvW.Write([]string{"timestamp", "time", "chat_jid", "chat_name", "message_id", "sender", "from_me", "type", "text", "caption", "filename", "reply_to_id", "starred", "receipt_status"})
+		_ = csvW.Write([]string{"timestamp", "time", "chat_jid", "chat_name", "message_id", "sender", "from_me", "type", "text", "caption", "filename", "reply_to_id", "starred", "receipt_status", "edited", "original_body", "reply_sender", "reply_preview"})
 	} else if format == "json" {
 		_, _ = bw.WriteString("[\n")
 	} else if format == "md" {
@@ -235,10 +238,12 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 	blockedSnap := make(map[string]bool, len(d.blocked))
 	for jid := range d.blocked {
 		blockedSnap[jid] = true
+		blockedSnap[canonicalJIDKey(jid)] = true
 	}
 	lidSnap := make(map[string]string, len(d.lids))
 	for lid, phone := range d.lids {
 		lidSnap[lid] = phone
+		lidSnap[canonicalJIDKey(lid)] = canonicalJIDKey(phone)
 	}
 	d.mu.RUnlock()
 
@@ -273,24 +278,35 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 			return ExportResult{}, err
 		}
 		var m Message
-		var fromMe, starred, kept int
+		var fromMe, edited, starred, kept int
 		var mediaLen int64
 		if err := rows.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
 			&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename,
 			&m.MediaDirectPath, &m.MediaKey, &m.MediaEncSHA256, &m.MediaSHA256, &mediaLen,
-			&m.Transcript, &m.ReplyToID, &starred, &m.ReceiptStatus, &m.PinnedUntil, &kept); err != nil {
+			&m.Transcript, &m.ReplyToID, &m.ReplySender, &m.ReplyPreview, &edited, &m.OriginalBody, &starred, &m.ReceiptStatus, &m.PinnedUntil, &kept); err != nil {
 			return ExportResult{}, err
 		}
-		if blockedSnap[m.ChatJID] {
+		m.FromMe = fromMe != 0
+		m.Edited = edited != 0
+		chatCanon := canonicalJIDKey(m.ChatJID)
+		if blockedSnap[m.ChatJID] || blockedSnap[chatCanon] {
 			continue
 		}
-		if mapped, ok := lidSnap[m.ChatJID]; ok && blockedSnap[mapped] {
+		if mapped, ok := lidSnap[chatCanon]; ok && blockedSnap[mapped] {
 			continue
+		}
+		if !m.FromMe && m.SenderJID != "" {
+			senderCanon := canonicalJIDKey(m.SenderJID)
+			if blockedSnap[m.SenderJID] || blockedSnap[senderCanon] {
+				continue
+			}
+			if mapped, ok := lidSnap[senderCanon]; ok && blockedSnap[mapped] {
+				continue
+			}
 		}
 		if mediaLen > 0 {
 			m.MediaFileLength = uint64(mediaLen)
 		}
-		m.FromMe = fromMe != 0
 		m.Starred = starred != 0
 		m.Kept = kept != 0
 		m.ChatName = chatNames[m.ChatJID]
@@ -315,6 +331,7 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 				m.ChatJID, m.ChatName, m.ID, sender, strconv.FormatBool(m.FromMe),
 				m.MsgType, m.Body, m.MediaCaption, m.MediaFilename, m.ReplyToID,
 				strconv.FormatBool(m.Starred), m.ReceiptStatus,
+				strconv.FormatBool(m.Edited), m.OriginalBody, m.ReplySender, m.ReplyPreview,
 			})
 		case "jsonl":
 			b, _ := json.Marshal(m)

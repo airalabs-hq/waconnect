@@ -29,19 +29,23 @@ import (
 )
 
 type mockWA struct {
-	mu      sync.Mutex
-	paired  bool
-	sendErr error
-	sent    []struct{ JID, Text string }
-	reacted []struct{ JID, MsgID, Emoji string }
-	actions    []string
-	manageReqs []wa.ManageChatReq
-	evSubs     map[chan wa.LiveEvent]struct{}
-	deviceName   string
-	devicePlat   string
-	restartCnt   int
-	downloadData []byte
-	downloadExt  string
+	mu                 sync.Mutex
+	paired             bool
+	sendErr            error
+	sent               []struct{ JID, Text string }
+	reacted            []struct{ JID, MsgID, Emoji string }
+	actions            []string
+	manageReqs         []wa.ManageChatReq
+	channelReqs        []wa.ManageChannelReq
+	evSubs             map[chan wa.LiveEvent]struct{}
+	deviceName         string
+	devicePlat         string
+	restartCnt         int
+	downloadData       []byte
+	downloadExt        string
+	downloadStatusData []byte
+	downloadStatusExt  string
+	statusOverride     *wa.StatusSnapshot
 }
 
 func (m *mockWA) SetDeviceIdentity(name, platform string) {
@@ -206,6 +210,7 @@ func (m *mockWA) ManageChannel(_ context.Context, req wa.ManageChannelReq) (stri
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.actions = append(m.actions, "manage_channel:"+req.Action+":"+req.ChannelJID)
+	m.channelReqs = append(m.channelReqs, req)
 	return "ok:" + req.Action, nil
 }
 
@@ -225,6 +230,15 @@ func (m *mockWA) PostStatus(_ context.Context, text, filePath, _, _ string) (str
 
 func (m *mockWA) DownloadStatusMedia(_ context.Context, st db.StatusUpdate, destDir string) (string, []byte, error) {
 	_ = os.MkdirAll(destDir, 0o700)
+	if len(m.downloadStatusData) > 0 {
+		ext := m.downloadStatusExt
+		if ext == "" {
+			ext = ".bin"
+		}
+		p := filepath.Join(destDir, "status_"+st.ID+ext)
+		_ = os.WriteFile(p, m.downloadStatusData, 0o600)
+		return p, m.downloadStatusData, nil
+	}
 	png := []byte("\x89PNG\r\n\x1a\nmockstatuspng")
 	p := filepath.Join(destDir, "status_"+st.ID+".png")
 	_ = os.WriteFile(p, png, 0o600)
@@ -268,8 +282,12 @@ func (m *mockWA) FetchOlderHistory(_ context.Context, chatJID string, count int)
 
 func (m *mockWA) Status() wa.StatusSnapshot {
 	m.mu.Lock()
+	override := m.statusOverride
 	paired := m.paired
 	m.mu.Unlock()
+	if override != nil {
+		return *override
+	}
 	if paired {
 		return wa.StatusSnapshot{
 			State: "connected", Paired: true, Connected: true,
@@ -864,11 +882,17 @@ func TestScheduledMessagesSSEAndWebhook(t *testing.T) {
 		}
 	}
 
-	// 3. HMAC-signed webhook receives live event too
-	whGot := make(chan struct{ body, sig, ev string }, 2)
+	// 3. HMAC-signed webhook receives live event with derived key + anti-replay headers
+	whGot := make(chan struct{ body, sig, ev, ts, delivery string }, 2)
 	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
-		whGot <- struct{ body, sig, ev string }{string(raw), r.Header.Get("X-WAConnect-Signature"), r.Header.Get("X-WAConnect-Event")}
+		whGot <- struct{ body, sig, ev, ts, delivery string }{
+			string(raw),
+			r.Header.Get("X-WAConnect-Signature"),
+			r.Header.Get("X-WAConnect-Event"),
+			r.Header.Get("X-WAConnect-Timestamp"),
+			r.Header.Get("X-WAConnect-Delivery"),
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer whSrv.Close()
@@ -893,8 +917,12 @@ func TestScheduledMessagesSSEAndWebhook(t *testing.T) {
 
 	select {
 	case got := <-whGot:
-		mac := hmac.New(sha256.New, []byte(tokens.Full))
-		_, _ = mac.Write([]byte(got.body))
+		if got.ts == "" || got.delivery == "" {
+			t.Fatalf("expected X-WAConnect-Timestamp and X-WAConnect-Delivery headers, got ts=%q delivery=%q", got.ts, got.delivery)
+		}
+		derived := sha256.Sum256([]byte("waconnect-webhook-v1:" + tokens.Full))
+		mac := hmac.New(sha256.New, derived[:])
+		_, _ = mac.Write([]byte(got.ts + "." + got.delivery + "." + got.body))
 		wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 		if got.sig != wantSig || got.ev != "message" {
 			t.Fatalf("webhook signature/event mismatch: got sig=%s ev=%s wantSig=%s", got.sig, got.ev, wantSig)
@@ -1028,8 +1056,8 @@ func TestPrivacyPhotoMarkPlayedViewOnceAndAutoReply(t *testing.T) {
 	if svc.ProcessAutoReplyEvent(ctx, wa.LiveEvent{Type: "message", ChatJID: "919876543210@s.whatsapp.net", MessageID: "in_2", Body: "urgent again"}, t0.Add(10*time.Second)) {
 		t.Fatal("auto-reply must respect per-chat cooldown")
 	}
-	// After cooldown & rate-limit -> FIRES again
-	time.Sleep(2100 * time.Millisecond)
+	// After cooldown & rate-limit (including up to +25% anti-ban jitter) -> FIRES again
+	time.Sleep(2600 * time.Millisecond)
 	if !svc.ProcessAutoReplyEvent(ctx, wa.LiveEvent{Type: "message", ChatJID: "919876543210@s.whatsapp.net", MessageID: "in_3", Body: "still urgent"}, t0.Add(65*time.Second)) {
 		t.Fatal("expected auto-reply to fire again after cooldown")
 	}

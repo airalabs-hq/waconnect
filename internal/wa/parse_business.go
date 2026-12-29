@@ -11,9 +11,50 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
+func defaultMediaMime(mimeType, fallback string) string {
+	return firstNonEmpty(mimeType, fallback)
+}
+
+func formatProductParts(pm *waE2E.ProductMessage) (parts []string, mimeType string, mm mediaMeta) {
+	if pm == nil {
+		return nil, "", mediaMeta{}
+	}
+	prod := pm.GetProduct()
+	if prod != nil {
+		if title := strings.TrimSpace(prod.GetTitle()); title != "" {
+			parts = append(parts, title)
+		}
+		if prod.GetPriceAmount1000() > 0 {
+			price := fmt.Sprintf("%s %.2f", firstNonEmpty(prod.GetCurrencyCode(), ""), float64(prod.GetPriceAmount1000())/1000.0)
+			parts = append(parts, strings.TrimSpace(price))
+		}
+	}
+	pmBody := strings.TrimSpace(pm.GetBody())
+	prodDesc := strings.TrimSpace(prod.GetDescription())
+	if pmBody != "" {
+		parts = append(parts, pmBody)
+	}
+	if prodDesc != "" && prodDesc != pmBody {
+		parts = append(parts, prodDesc)
+	}
+	if prod != nil {
+		if u := strings.TrimSpace(prod.GetURL()); u != "" {
+			parts = append(parts, u)
+		}
+		if im := prod.GetProductImage(); im != nil {
+			mimeType = defaultMediaMime(im.GetMimetype(), "image/jpeg")
+			mm = mediaMeta{im.GetDirectPath(), im.GetMediaKey(), im.GetFileEncSHA256(), im.GetFileSHA256(), im.GetFileLength()}
+		}
+	}
+	if ft := strings.TrimSpace(pm.GetFooter()); ft != "" {
+		parts = append(parts, ft)
+	}
+	return parts, mimeType, mm
+}
+
 // extractRichContent extracts human-readable content, button/list metadata, and optional
 // header media pointers from WhatsApp Business templates, interactive cards/carousels,
-// buttons, lists, interactive replies, products, orders, live locations, and events.
+// buttons, lists, interactive replies, products, orders, albums, live locations, and events.
 func extractRichContent(msg *waE2E.Message) (msgType, body, caption, mime, filename, replyTo string, media mediaMeta, ok bool) {
 	switch {
 	case msg.GetTemplateMessage() != nil:
@@ -74,29 +115,24 @@ func extractRichContent(msg *waE2E.Message) (msgType, body, caption, mime, filen
 			parts = append(parts, link)
 		}
 		return "event", "[Event: " + strings.Join(parts, " | ") + "]", "", "", "", ev.GetContextInfo().GetStanzaID(), mediaMeta{}, true
+	case msg.GetAlbumMessage() != nil:
+		am := msg.GetAlbumMessage()
+		imgs, vids := am.GetExpectedImageCount(), am.GetExpectedVideoCount()
+		var counts []string
+		if imgs > 0 {
+			counts = append(counts, fmt.Sprintf("%d photo(s)", imgs))
+		}
+		if vids > 0 {
+			counts = append(counts, fmt.Sprintf("%d video(s)", vids))
+		}
+		label := "[Album]"
+		if len(counts) > 0 {
+			label = "[Album: " + strings.Join(counts, ", ") + "]"
+		}
+		return "album", label, "", "", "", am.GetContextInfo().GetStanzaID(), mediaMeta{}, true
 	case msg.GetProductMessage() != nil:
 		pm := msg.GetProductMessage()
-		prod := pm.GetProduct()
-		var parts []string
-		if title := strings.TrimSpace(prod.GetTitle()); title != "" {
-			parts = append(parts, title)
-		}
-		if prod.GetPriceAmount1000() > 0 {
-			price := fmt.Sprintf("%s %.2f", firstNonEmpty(prod.GetCurrencyCode(), ""), float64(prod.GetPriceAmount1000())/1000.0)
-			parts = append(parts, strings.TrimSpace(price))
-		}
-		if desc := firstNonEmpty(pm.GetBody(), prod.GetDescription()); desc != "" {
-			parts = append(parts, desc)
-		}
-		if ft := strings.TrimSpace(pm.GetFooter()); ft != "" {
-			parts = append(parts, ft)
-		}
-		var mm mediaMeta
-		var mimeType string
-		if im := prod.GetProductImage(); im != nil {
-			mimeType = im.GetMimetype()
-			mm = mediaMeta{im.GetDirectPath(), im.GetMediaKey(), im.GetFileEncSHA256(), im.GetFileSHA256(), im.GetFileLength()}
-		}
+		parts, mimeType, mm := formatProductParts(pm)
 		return "template", "[Product: " + firstNonEmpty(strings.Join(parts, " | "), "item") + "]", "", mimeType, "", pm.GetContextInfo().GetStanzaID(), mm, true
 	case msg.GetOrderMessage() != nil:
 		om := msg.GetOrderMessage()
@@ -227,7 +263,6 @@ var ignoredNonContentProtoFields = map[string]bool{
 	"messageHistoryBundle":                       true,
 	"messageHistoryNotice":                       true,
 	"secretEncryptedMessage":                     true,
-	"albumMessage":                               true,
 	"statusLinkPreviewMetadata":                  true,
 	"statusNotificationMessage":                  true,
 	"acp2SettingMessage":                         true,
@@ -298,23 +333,26 @@ func extractTemplateContent(tm *waE2E.TemplateMessage) (msgType, body, caption, 
 			parts = append(parts, title)
 		}
 		if im := ht.GetImageMessage(); im != nil {
-			mime = im.GetMimetype()
+			mime = defaultMediaMime(im.GetMimetype(), "image/jpeg")
 			media = mediaMeta{im.GetDirectPath(), im.GetMediaKey(), im.GetFileEncSHA256(), im.GetFileSHA256(), im.GetFileLength()}
 			if c := strings.TrimSpace(im.GetCaption()); c != "" {
 				caption = c
 			}
 		} else if vm := ht.GetVideoMessage(); vm != nil {
-			mime = vm.GetMimetype()
+			mime = defaultMediaMime(vm.GetMimetype(), "video/mp4")
 			media = mediaMeta{vm.GetDirectPath(), vm.GetMediaKey(), vm.GetFileEncSHA256(), vm.GetFileSHA256(), vm.GetFileLength()}
 			if c := strings.TrimSpace(vm.GetCaption()); c != "" {
 				caption = c
 			}
 		} else if dm := ht.GetDocumentMessage(); dm != nil {
-			mime = dm.GetMimetype()
+			mime = defaultMediaMime(dm.GetMimetype(), "application/octet-stream")
 			filename = firstNonEmpty(dm.GetFileName(), dm.GetTitle())
 			media = mediaMeta{dm.GetDirectPath(), dm.GetMediaKey(), dm.GetFileEncSHA256(), dm.GetFileSHA256(), dm.GetFileLength()}
 			if filename != "" {
 				parts = append(parts, "[document: "+filename+"]")
+			}
+			if c := strings.TrimSpace(dm.GetCaption()); c != "" {
+				caption = c
 			}
 		} else if lm := ht.GetLocationMessage(); lm != nil {
 			parts = append(parts, fmt.Sprintf("[Location: %s (%.5f, %.5f)]", firstNonEmpty(lm.GetName(), lm.GetAddress(), "pin"), lm.GetDegreesLatitude(), lm.GetDegreesLongitude()))
@@ -350,15 +388,27 @@ func extractTemplateContent(tm *waE2E.TemplateMessage) (msgType, body, caption, 
 			parts = append(parts, strings.Join(f.GetParams(), " "))
 		}
 		if im := fr.GetImageMessage(); im != nil {
-			mime = im.GetMimetype()
+			mime = defaultMediaMime(im.GetMimetype(), "image/jpeg")
 			media = mediaMeta{im.GetDirectPath(), im.GetMediaKey(), im.GetFileEncSHA256(), im.GetFileSHA256(), im.GetFileLength()}
+			if c := strings.TrimSpace(im.GetCaption()); c != "" {
+				caption = c
+			}
 		} else if vm := fr.GetVideoMessage(); vm != nil {
-			mime = vm.GetMimetype()
+			mime = defaultMediaMime(vm.GetMimetype(), "video/mp4")
 			media = mediaMeta{vm.GetDirectPath(), vm.GetMediaKey(), vm.GetFileEncSHA256(), vm.GetFileSHA256(), vm.GetFileLength()}
+			if c := strings.TrimSpace(vm.GetCaption()); c != "" {
+				caption = c
+			}
 		} else if dm := fr.GetDocumentMessage(); dm != nil {
-			mime = dm.GetMimetype()
+			mime = defaultMediaMime(dm.GetMimetype(), "application/octet-stream")
 			filename = firstNonEmpty(dm.GetFileName(), dm.GetTitle())
 			media = mediaMeta{dm.GetDirectPath(), dm.GetMediaKey(), dm.GetFileEncSHA256(), dm.GetFileSHA256(), dm.GetFileLength()}
+			if filename != "" {
+				parts = append(parts, "[document: "+filename+"]")
+			}
+			if c := strings.TrimSpace(dm.GetCaption()); c != "" {
+				caption = c
+			}
 		}
 		body = firstNonEmpty(strings.Join(parts, " | "), "[Template message]")
 		return "template", body, caption, mime, filename, replyTo, media, true
@@ -423,29 +473,37 @@ func extractInteractiveContentDepth(im *waE2E.InteractiveMessage, depth int) (ms
 			parts = append(parts, sub)
 		}
 		if img := hdr.GetImageMessage(); img != nil {
-			mime = img.GetMimetype()
+			mime = defaultMediaMime(img.GetMimetype(), "image/jpeg")
 			media = mediaMeta{img.GetDirectPath(), img.GetMediaKey(), img.GetFileEncSHA256(), img.GetFileSHA256(), img.GetFileLength()}
 			if c := strings.TrimSpace(img.GetCaption()); c != "" {
 				caption = c
 			}
 		} else if vid := hdr.GetVideoMessage(); vid != nil {
-			mime = vid.GetMimetype()
+			mime = defaultMediaMime(vid.GetMimetype(), "video/mp4")
 			media = mediaMeta{vid.GetDirectPath(), vid.GetMediaKey(), vid.GetFileEncSHA256(), vid.GetFileSHA256(), vid.GetFileLength()}
 			if c := strings.TrimSpace(vid.GetCaption()); c != "" {
 				caption = c
 			}
 		} else if doc := hdr.GetDocumentMessage(); doc != nil {
-			mime = doc.GetMimetype()
+			mime = defaultMediaMime(doc.GetMimetype(), "application/octet-stream")
 			filename = firstNonEmpty(doc.GetFileName(), doc.GetTitle())
 			media = mediaMeta{doc.GetDirectPath(), doc.GetMediaKey(), doc.GetFileEncSHA256(), doc.GetFileSHA256(), doc.GetFileLength()}
 			if filename != "" {
 				parts = append(parts, "[document: "+filename+"]")
 			}
+			if c := strings.TrimSpace(doc.GetCaption()); c != "" {
+				caption = c
+			}
 		} else if loc := hdr.GetLocationMessage(); loc != nil {
 			parts = append(parts, fmt.Sprintf("[Location: %s (%.5f, %.5f)]", firstNonEmpty(loc.GetName(), loc.GetAddress(), "pin"), loc.GetDegreesLatitude(), loc.GetDegreesLongitude()))
-		} else if prod := hdr.GetProductMessage(); prod != nil && prod.GetProduct() != nil {
-			if pt := strings.TrimSpace(prod.GetProduct().GetTitle()); pt != "" {
-				parts = append(parts, pt)
+		} else if prod := hdr.GetProductMessage(); prod != nil {
+			pParts, pMime, pMedia := formatProductParts(prod)
+			if len(pParts) > 0 {
+				parts = append(parts, pParts...)
+			}
+			if pMedia.directPath != "" {
+				mime = pMime
+				media = pMedia
 			}
 		}
 	}
@@ -534,17 +592,21 @@ func extractButtonsContent(bm *waE2E.ButtonsMessage) (msgType, body, caption, mi
 		parts = append(parts, t)
 	}
 	if im := bm.GetImageMessage(); im != nil {
-		mime = im.GetMimetype()
+		mime = defaultMediaMime(im.GetMimetype(), "image/jpeg")
 		media = mediaMeta{im.GetDirectPath(), im.GetMediaKey(), im.GetFileEncSHA256(), im.GetFileSHA256(), im.GetFileLength()}
 		caption = strings.TrimSpace(im.GetCaption())
 	} else if vm := bm.GetVideoMessage(); vm != nil {
-		mime = vm.GetMimetype()
+		mime = defaultMediaMime(vm.GetMimetype(), "video/mp4")
 		media = mediaMeta{vm.GetDirectPath(), vm.GetMediaKey(), vm.GetFileEncSHA256(), vm.GetFileSHA256(), vm.GetFileLength()}
 		caption = strings.TrimSpace(vm.GetCaption())
 	} else if dm := bm.GetDocumentMessage(); dm != nil {
-		mime = dm.GetMimetype()
+		mime = defaultMediaMime(dm.GetMimetype(), "application/octet-stream")
 		filename = firstNonEmpty(dm.GetFileName(), dm.GetTitle())
 		media = mediaMeta{dm.GetDirectPath(), dm.GetMediaKey(), dm.GetFileEncSHA256(), dm.GetFileSHA256(), dm.GetFileLength()}
+		if filename != "" {
+			parts = append(parts, "[document: "+filename+"]")
+		}
+		caption = strings.TrimSpace(dm.GetCaption())
 	} else if lm := bm.GetLocationMessage(); lm != nil {
 		parts = append(parts, fmt.Sprintf("[Location: %s (%.5f, %.5f)]", firstNonEmpty(lm.GetName(), lm.GetAddress(), "pin"), lm.GetDegreesLatitude(), lm.GetDegreesLongitude()))
 	}

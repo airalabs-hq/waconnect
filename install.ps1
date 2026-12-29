@@ -121,6 +121,7 @@ try {
     if (($SessionEntries | Where-Object { $_.Equals($NormInstallDir, [System.StringComparison]::OrdinalIgnoreCase) }).Count -eq 0) {
         $env:Path = "$env:Path;$InstallDir"
     }
+    Write-Host "Upgrading? Run 'waconnect restart --all' for direct-HTTP clients (preserves your WhatsApp session)."
 } finally {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }

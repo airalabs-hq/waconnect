@@ -143,6 +143,22 @@ func (m *Manager) chatName(jid string) string {
 	return m.db.ChatName(jid)
 }
 
+func (m *Manager) checkCallSendAllowed(st *voipCallState) error {
+	if st == nil {
+		return nil
+	}
+	var jids []string
+	if st.chatJID != "" {
+		jids = append(jids, st.chatJID)
+	}
+	if st.call != nil {
+		if peer := st.call.Peer().ToNonAD().String(); peer != "" {
+			jids = append(jids, peer)
+		}
+	}
+	return m.checkSendAllowed(jids...)
+}
+
 func (m *Manager) isCallBlocked(st *voipCallState) bool {
 	if st == nil {
 		return false
@@ -821,7 +837,7 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 			return "", err
 		}
 		canonical := target.ToNonAD().String()
-		if err := m.checkNotBlocked(req.ChatJID, canonical); err != nil {
+		if err := m.checkSendAllowed(req.ChatJID, canonical); err != nil {
 			return "", err
 		}
 		if target.Server == types.GroupServer || target.Server == types.NewsletterServer {
@@ -842,7 +858,7 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 		}
 		// Re-check resolved peer JID after dialing in case WhatsApp resolved an alias/LID.
 		if peerCanon := call.Peer().ToNonAD().String(); peerCanon != "" {
-			if err := m.checkNotBlocked(canonical, peerCanon); err != nil {
+			if err := m.checkSendAllowed(canonical, peerCanon); err != nil {
 				_ = call.Hangup()
 				return "", err
 			}
@@ -899,6 +915,9 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 		if m.isCallBlocked(st) {
 			return "", fmt.Errorf("no active call found")
 		}
+		if err := m.checkCallSendAllowed(st); err != nil {
+			return "", err
+		}
 		if fp := strings.TrimSpace(req.FilePath); fp != "" {
 			realFP, sErr := m.safeValidateUploadPath(fp, maxUploadBytes)
 			if sErr != nil {
@@ -950,6 +969,9 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 	case "reject":
 		st, err := m.findVoIPCall(req.CallID, m.resolveLID(req.ChatJID), true)
 		if err == nil && st != nil && st.call != nil {
+			if err := m.checkCallSendAllowed(st); err != nil {
+				return "", err
+			}
 			if err := st.call.Reject(); err != nil {
 				return "", fmt.Errorf("reject call %s failed: %w", st.callID, err)
 			}
@@ -1043,6 +1065,9 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if err := m.checkCallSendAllowed(st); err != nil {
+			return "", err
+		}
 		fp := strings.TrimSpace(req.FilePath)
 		sp := strings.TrimSpace(req.Speak)
 		if fp == "" && sp == "" {
@@ -1066,6 +1091,9 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 	case "video":
 		st, err := m.findVoIPCall(req.CallID, m.resolveLID(req.ChatJID), false)
 		if err != nil {
+			return "", err
+		}
+		if err := m.checkCallSendAllowed(st); err != nil {
 			return "", err
 		}
 		va := strings.ToLower(strings.TrimSpace(req.VideoAction))
@@ -1124,6 +1152,9 @@ func (m *Manager) ManageCall(ctx context.Context, req CallReq) (string, error) {
 	case "react":
 		st, err := m.findVoIPCall(req.CallID, m.resolveLID(req.ChatJID), false)
 		if err != nil {
+			return "", err
+		}
+		if err := m.checkCallSendAllowed(st); err != nil {
 			return "", err
 		}
 		emoji := strings.TrimSpace(req.Emoji)

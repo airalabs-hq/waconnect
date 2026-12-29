@@ -257,6 +257,8 @@ waconnect connect --mode read_only   # Wire with read-only tools only
 waconnect doctor                     # Verify binary, daemon, WhatsApp, firewall, ffmpeg, whisper & clients
 waconnect status                     # Check link and sync state
 waconnect service install            # Optional: auto-start daemon on OS login (launchd/systemd/Startup)
+waconnect backup                     # Online snapshot of waconnect.db, session & tokens (0600, live-safe)
+waconnect prune --older-than 90d     # Prune aged messages & cached media (--media-only, --dry-run)
 waconnect restart --all              # Cleanly restart all profiles after upgrading (no re-pairing)
 waconnect stop                       # Stop the background daemon (--all for every profile)
 ```
@@ -295,10 +297,13 @@ waconnect autoreply add --match "urgent" --reply "In a meeting, back soon"
 waconnect calls                              # List recorded WhatsApp voice/video calls
 waconnect events                             # Stream live WhatsApp events over local SSE
 waconnect serve --auto-transcribe            # Auto-transcribe incoming voice notes in background
-waconnect serve --webhook-url http://127.0.0.1:9000/hook  # HMAC-signed webhook push
+waconnect serve --webhook-url http://127.0.0.1:9000/hook --webhook-secret "$SECRET"  # HMAC-signed webhook push
+waconnect serve --proxy socks5://127.0.0.1:1080          # Route WhatsApp traffic via HTTP/SOCKS5 proxy
 waconnect connect --profile work --agent auto             # Add a second WhatsApp account
 waconnect profiles                           # List configured profiles and status
 ```
+
+Useful daemon environment variables: `WACONNECT_DOWNLOAD_DIR` (custom media download folder), `WACONNECT_PROXY_URL` (`--proxy`), `WACONNECT_WEBHOOK_SECRET` (`--webhook-secret`), `WACONNECT_WA_LOG_LEVEL` (`--wa-log-level`), and `WACONNECT_MAX_INLINE_MEDIA_KB` (inline base64 image budget for MCP responses).
 
 > **Docker, Claude Desktop `.mcpb`, Open WebUI & ChatGPT Connectors:** See [docs/REMOTE_CLIENTS.md](docs/REMOTE_CLIENTS.md) and [packaging/mcpb/README.md](packaging/mcpb/README.md).
 

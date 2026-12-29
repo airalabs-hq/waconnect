@@ -13,7 +13,11 @@ import (
 // file within maxBytes, and returns the canonical real path without loading the file
 // into memory.
 func SafeValidateUploadPath(filePath, dataDir string, maxBytes int64) (string, error) {
-	realPath, err := resolveUploadPath(filePath, dataDir)
+	return safeValidateUploadPathWithDownloads(filePath, dataDir, "", maxBytes)
+}
+
+func safeValidateUploadPathWithDownloads(filePath, dataDir, downloadsDir string, maxBytes int64) (string, error) {
+	realPath, err := resolveUploadPath(filePath, dataDir, downloadsDir)
 	if err != nil {
 		return "", err
 	}
@@ -36,7 +40,7 @@ func SafeValidateUploadPath(filePath, dataDir string, maxBytes int64) (string, e
 	return realPath, nil
 }
 
-func resolveUploadPath(filePath, dataDir string) (string, error) {
+func resolveUploadPath(filePath, dataDir, downloadsDir string) (string, error) {
 	fp := strings.TrimSpace(filePath)
 	if fp == "" {
 		return "", fmt.Errorf("file_path is required")
@@ -58,7 +62,7 @@ func resolveUploadPath(filePath, dataDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("stat %q: %w", fp, err)
 	}
-	if err := checkUploadPathAllowed(realPath, dataDir); err != nil {
+	if err := checkUploadPathAllowed(realPath, dataDir, downloadsDir); err != nil {
 		return "", err
 	}
 	return realPath, nil
@@ -69,8 +73,12 @@ func resolveUploadPath(filePath, dataDir string) (string, error) {
 // blocks exfiltration of sensitive credential paths or waconnect internal state files
 // (waconnect.db, whatsapp_session.db, tokens.json, daemon.json, etc.).
 func SafeReadUploadFile(filePath, dataDir string, maxBytes int64) ([]byte, string, error) {
+	return safeReadUploadFileWithDownloads(filePath, dataDir, "", maxBytes)
+}
+
+func safeReadUploadFileWithDownloads(filePath, dataDir, downloadsDir string, maxBytes int64) ([]byte, string, error) {
 	fp := strings.TrimSpace(filePath)
-	realPath, err := resolveUploadPath(fp, dataDir)
+	realPath, err := resolveUploadPath(fp, dataDir, downloadsDir)
 	if err != nil {
 		return nil, "", err
 	}
@@ -106,7 +114,7 @@ func SafeReadUploadFile(filePath, dataDir string, maxBytes int64) ([]byte, strin
 	return data, realPath, nil
 }
 
-func isAllowedDataSubpath(rel string) bool {
+func isAllowedDataSubpath(rel string, extraAllowedPrefixes ...string) bool {
 	if strings.HasPrefix(rel, "downloads/") || strings.HasPrefix(rel, "exports/") || strings.HasPrefix(rel, "recordings/") {
 		return true
 	}
@@ -114,16 +122,49 @@ func isAllowedDataSubpath(rel string) bool {
 		rest := strings.TrimPrefix(rel, "profiles/")
 		if idx := strings.IndexByte(rest, '/'); idx > 0 {
 			sub := rest[idx+1:]
-			return strings.HasPrefix(sub, "downloads/") || strings.HasPrefix(sub, "exports/") || strings.HasPrefix(sub, "recordings/")
+			if strings.HasPrefix(sub, "downloads/") || strings.HasPrefix(sub, "exports/") || strings.HasPrefix(sub, "recordings/") {
+				return true
+			}
+		}
+	}
+	for _, p := range extraAllowedPrefixes {
+		if p != "" && strings.HasPrefix(rel, p) {
+			return true
 		}
 	}
 	return false
 }
 
-func checkUploadPathAllowed(realPath, dataDir string) error {
+func resolveCleanSlashDir(dir string) string {
+	d := strings.TrimSpace(dir)
+	if d == "" {
+		return ""
+	}
+	if strings.HasPrefix(d, "~/") || d == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if d == "~" {
+				d = home
+			} else {
+				d = filepath.Join(home, d[2:])
+			}
+		}
+	}
+	abs, err := filepath.Abs(d)
+	if err != nil {
+		return ""
+	}
+	if realDir, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = realDir
+	}
+	return strings.ToLower(filepath.ToSlash(filepath.Clean(abs)))
+}
+
+func checkUploadPathAllowed(realPath, dataDir, downloadsDir string) error {
 	clean := filepath.Clean(realPath)
 	slash := strings.ToLower(filepath.ToSlash(clean))
 	base := strings.ToLower(filepath.Base(clean))
+
+	dlSlash := resolveCleanSlashDir(downloadsDir)
 
 	// Block waconnect internal databases, tokens, and daemon metadata in dataDir,
 	// its parent root (when running under profiles/<name>), or any ~/.waconnect profile.
@@ -144,7 +185,15 @@ func checkUploadPathAllowed(realPath, dataDir string) error {
 				rootSlash := strings.ToLower(filepath.ToSlash(root))
 				if slash == rootSlash || strings.HasPrefix(slash, rootSlash+"/") {
 					rel := strings.TrimPrefix(slash, rootSlash+"/")
-					if !isAllowedDataSubpath(rel) {
+					var extra []string
+					// Allow a custom downloadsDir strictly nested beneath root (never root itself or an ancestor).
+					if dlSlash != "" && dlSlash != rootSlash && strings.HasPrefix(dlSlash, rootSlash+"/") {
+						dlRel := strings.TrimPrefix(dlSlash, rootSlash+"/")
+						if dlRel != "" && dlRel != "." && !strings.HasPrefix(dlRel, "..") {
+							extra = append(extra, strings.TrimSuffix(dlRel, "/")+"/")
+						}
+					}
+					if !isAllowedDataSubpath(rel, extra...) {
 						return fmt.Errorf("upload blocked: cannot read waconnect internal state file %q", filepath.Base(clean))
 					}
 				}
@@ -153,8 +202,20 @@ func checkUploadPathAllowed(realPath, dataDir string) error {
 	}
 	if strings.Contains(slash, "/.waconnect/") {
 		idx := strings.Index(slash, "/.waconnect/")
+		wacRoot := slash[:idx+len("/.waconnect")]
 		rest := slash[idx+len("/.waconnect/"):]
-		if !isAllowedDataSubpath(rest) {
+		var extra []string
+		if dlSlash != "" && dlSlash != wacRoot && strings.HasPrefix(dlSlash, wacRoot+"/") {
+			dlRel := strings.TrimPrefix(dlSlash, wacRoot+"/")
+			if dlRel != "" && dlRel != "." && !strings.HasPrefix(dlRel, "..") {
+				// Prevent granting access directly to profiles/<name>/ root.
+				parts := strings.Split(strings.TrimSuffix(dlRel, "/"), "/")
+				if !(len(parts) <= 2 && parts[0] == "profiles") {
+					extra = append(extra, strings.TrimSuffix(dlRel, "/")+"/")
+				}
+			}
+		}
+		if !isAllowedDataSubpath(rest, extra...) {
 			return fmt.Errorf("upload blocked: cannot read waconnect internal state file %q", filepath.Base(clean))
 		}
 	}
@@ -190,6 +251,25 @@ func checkUploadPathAllowed(realPath, dataDir string) error {
 	return nil
 }
 
+// SetDownloadsDir configures a custom media downloads directory so files stored inside it
+// may be re-uploaded without weakening protection on waconnect internal state files.
+func (m *Manager) SetDownloadsDir(dir string) {
+	cleaned := strings.TrimSpace(dir)
+	if cleaned != "" {
+		cleaned = filepath.Clean(cleaned)
+	}
+	m.mu.Lock()
+	m.downloadsDir = cleaned
+	m.mu.Unlock()
+}
+
+func (m *Manager) downloadsDirPath() string {
+	m.mu.RLock()
+	d := m.downloadsDir
+	m.mu.RUnlock()
+	return d
+}
+
 func (m *Manager) dataDirPath() string {
 	if strings.TrimSpace(m.sessionDBPath) == "" {
 		return ""
@@ -198,11 +278,11 @@ func (m *Manager) dataDirPath() string {
 }
 
 func (m *Manager) safeReadUploadFile(filePath string, maxBytes int64) ([]byte, string, error) {
-	return SafeReadUploadFile(filePath, m.dataDirPath(), maxBytes)
+	return safeReadUploadFileWithDownloads(filePath, m.dataDirPath(), m.downloadsDirPath(), maxBytes)
 }
 
 func (m *Manager) safeValidateUploadPath(filePath string, maxBytes int64) (string, error) {
-	return SafeValidateUploadPath(filePath, m.dataDirPath(), maxBytes)
+	return safeValidateUploadPathWithDownloads(filePath, m.dataDirPath(), m.downloadsDirPath(), maxBytes)
 }
 
 func (m *Manager) checkNotBlocked(jids ...string) error {
@@ -213,6 +293,19 @@ func (m *Manager) checkNotBlocked(jids ...string) error {
 		j = strings.TrimSpace(j)
 		if j != "" && m.db.IsBlocked(j) {
 			return fmt.Errorf("chat %q is blocked by the privacy firewall", j)
+		}
+	}
+	return nil
+}
+
+func (m *Manager) checkSendAllowed(jids ...string) error {
+	if m.db == nil {
+		return nil
+	}
+	for _, j := range jids {
+		j = strings.TrimSpace(j)
+		if j != "" && m.db.IsSendBlocked(j) {
+			return fmt.Errorf("chat %q is blocked from outbound actions by the privacy firewall (%s mode)", j, m.db.FirewallMode())
 		}
 	}
 	return nil

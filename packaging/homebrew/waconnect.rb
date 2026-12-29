@@ -37,6 +37,9 @@ class Waconnect < Formula
 
       Then pair WhatsApp inside chat with `wa_pair` or run:
         waconnect pair
+
+      Upgrading? Restart direct-HTTP clients cleanly (preserves your WhatsApp session):
+        waconnect restart --all
     EOS
   end
 

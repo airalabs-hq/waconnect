@@ -165,6 +165,31 @@ func TestConfigureExtendedAgentTargets(t *testing.T) {
 	if !strings.Contains(s, "GOOSE_PROVIDER: anthropic") || !strings.Contains(s, "  developer:") || strings.Count(s, "  whatsapp:") != 1 || !strings.Contains(s, "wac_goose_3") {
 		t.Fatalf("goose YAML not preserved/updated cleanly:\n%s", s)
 	}
+
+	// OpenClaw: writes ~/.openclaw/openclaw.json nested under mcp.servers.<name>, preserving sibling keys.
+	ocPath := filepath.Join(home, ".openclaw", "openclaw.json")
+	_ = os.MkdirAll(filepath.Dir(ocPath), 0o755)
+	_ = os.WriteFile(ocPath, []byte(`{"gateway":{"port":18789},"mcp":{"servers":{"existing":{"command":"foo"}}}}`), 0o600)
+	ocRes := setup.ConfigureTarget("openclaw", home, exe, url, "wac_openclaw", false)
+	if !ocRes.Applied || ocRes.Error != "" || ocRes.ConfigPath != ocPath {
+		t.Fatalf("openclaw configure failed: %+v", ocRes)
+	}
+	ocRaw, err := os.ReadFile(ocPath)
+	if err != nil {
+		t.Fatalf("read openclaw.json: %v", err)
+	}
+	var ocDoc map[string]any
+	if err := json.Unmarshal(ocRaw, &ocDoc); err != nil {
+		t.Fatalf("invalid openclaw.json: %v\n%s", err, string(ocRaw))
+	}
+	if ocDoc["gateway"] == nil {
+		t.Fatalf("openclaw existing top-level keys clobbered:\n%s", string(ocRaw))
+	}
+	mcpObj, _ := ocDoc["mcp"].(map[string]any)
+	serversObj, _ := mcpObj["servers"].(map[string]any)
+	if serversObj["existing"] == nil || serversObj["whatsapp"] == nil {
+		t.Fatalf("openclaw mcp.servers missing existing or whatsapp:\n%s", string(ocRaw))
+	}
 }
 
 func TestMultiAccountProfilesIsolationAndConfigKeys(t *testing.T) {

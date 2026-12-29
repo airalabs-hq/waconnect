@@ -13,7 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +31,28 @@ func newAutoReplyID() string {
 	var buf [5]byte
 	_, _ = rand.Read(buf[:])
 	return "ar_" + hex.EncodeToString(buf[:])
+}
+
+func newDeliveryID() string {
+	var buf [12]byte
+	_, _ = rand.Read(buf[:])
+	return hex.EncodeToString(buf[:])
+}
+
+type autoReplyEntry struct {
+	lastAt    time.Time
+	expiresAt time.Time
+}
+
+func (s *Service) webhookSigningKey() []byte {
+	s.mu.Lock()
+	sec := s.webhookSecret
+	s.mu.Unlock()
+	if sec != "" {
+		return []byte(sec)
+	}
+	sum := sha256.Sum256([]byte("waconnect-webhook-v1:" + s.tokens.Full))
+	return sum[:]
 }
 
 // SetAutoTranscribe toggles opt-in background transcription of incoming voice notes.
@@ -76,7 +98,7 @@ func (s *Service) ProcessAutoTranscribeEvent(ctx context.Context, ev wa.LiveEven
 	if ev.MsgType != "voice_note" && ev.MsgType != "audio" {
 		return false
 	}
-	if s.db.IsBlocked(ev.ChatJID) || (ev.SenderJID != "" && s.db.IsBlocked(ev.SenderJID)) {
+	if s.db.IsBlocked(ev.ChatJID) || (ev.SenderJID != "" && s.db.IsExplicitlyBlocked(ev.SenderJID)) {
 		return false
 	}
 	msg, err := s.db.GetMessage(ctx, ev.ChatJID, ev.MessageID)
@@ -88,11 +110,12 @@ func (s *Service) ProcessAutoTranscribeEvent(ctx context.Context, ev wa.LiveEven
 	}
 	tCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	savedPath, _, err := s.ctrl.DownloadMedia(tCtx, *msg, filepath.Join(s.dataDir, "downloads"))
+	savedPath, _, err := s.ctrl.DownloadMedia(tCtx, *msg, s.downloadsDir())
 	if err != nil || savedPath == "" {
 		return false
 	}
-	tx, err := transcribeAudioLocal(tCtx, savedPath)
+	txPrompt := buildTranscriptionPrompt(tCtx, s.db, msg.ChatJID)
+	tx, err := transcribeAudioLocalWithPrompt(tCtx, savedPath, txPrompt)
 	if err != nil || strings.TrimSpace(tx) == "" {
 		return false
 	}
@@ -146,7 +169,7 @@ func (s *Service) ProcessAutoReplyEvent(ctx context.Context, ev wa.LiveEvent, no
 	if ev.ChatJID == "status@broadcast" || strings.HasSuffix(ev.ChatJID, "@newsletter") {
 		return false
 	}
-	if s.db.IsSendBlocked(ev.ChatJID) || (ev.SenderJID != "" && s.db.IsBlocked(ev.SenderJID)) {
+	if s.db.IsSendBlocked(ev.ChatJID) || (ev.SenderJID != "" && s.db.IsExplicitlyBlocked(ev.SenderJID)) {
 		return false
 	}
 	rules, err := s.db.ListAutoReplyRules(ctx, true)
@@ -175,11 +198,11 @@ func (s *Service) ProcessAutoReplyEvent(ctx context.Context, ev wa.LiveEvent, no
 		key := rule.ID + "|" + ev.ChatJID
 		s.arMu.Lock()
 		if s.autoReplyLast == nil {
-			s.autoReplyLast = make(map[string]time.Time)
+			s.autoReplyLast = make(map[string]autoReplyEntry)
 		}
-		lastAt, seen := s.autoReplyLast[key]
+		entry, seen := s.autoReplyLast[key]
 		s.arMu.Unlock()
-		if seen && now.Sub(lastAt) < cd {
+		if seen && now.Sub(entry.lastAt) < cd {
 			continue
 		}
 		rollback, rErr := s.reserveSendSlot()
@@ -192,7 +215,14 @@ func (s *Service) ProcessAutoReplyEvent(ctx context.Context, ev wa.LiveEvent, no
 			return false
 		}
 		s.arMu.Lock()
-		s.autoReplyLast[key] = now
+		s.autoReplyLast[key] = autoReplyEntry{lastAt: now, expiresAt: now.Add(cd)}
+		if len(s.autoReplyLast) > 512 {
+			for k, v := range s.autoReplyLast {
+				if !now.Before(v.expiresAt) {
+					delete(s.autoReplyLast, k)
+				}
+			}
+		}
 		s.arMu.Unlock()
 		if es != nil {
 			es.EmitEvent(wa.LiveEvent{
@@ -300,7 +330,7 @@ func (s *Service) runWebhookLoop(ctx context.Context, webhookURL string) {
 		case <-ctx.Done():
 			return
 		case ev := <-ch:
-			if s.db != nil && ((ev.ChatJID != "" && s.db.IsBlocked(ev.ChatJID)) || (ev.SenderJID != "" && s.db.IsBlocked(ev.SenderJID))) {
+			if s.db != nil && ((ev.ChatJID != "" && s.db.IsBlocked(ev.ChatJID)) || (ev.SenderJID != "" && s.db.IsExplicitlyBlocked(ev.SenderJID))) {
 				continue
 			}
 			ev.Body = db.RedactOTP(ev.Body)
@@ -308,17 +338,26 @@ func (s *Service) runWebhookLoop(ctx context.Context, webhookURL string) {
 			if err != nil {
 				continue
 			}
-			mac := hmac.New(sha256.New, []byte(s.tokens.Full))
+			ts := strconv.FormatInt(time.Now().Unix(), 10)
+			delivery := newDeliveryID()
+			mac := hmac.New(sha256.New, s.webhookSigningKey())
+			_, _ = mac.Write([]byte(ts))
+			_, _ = mac.Write([]byte("."))
+			_, _ = mac.Write([]byte(delivery))
+			_, _ = mac.Write([]byte("."))
 			_, _ = mac.Write(payload)
 			sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 
-			for attempt := 0; attempt < 2; attempt++ {
+			backoffs := []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+			for attempt := 0; attempt < 3; attempt++ {
 				req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(payload))
 				if err != nil {
 					break
 				}
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set("X-WAConnect-Event", ev.Type)
+				req.Header.Set("X-WAConnect-Timestamp", ts)
+				req.Header.Set("X-WAConnect-Delivery", delivery)
 				req.Header.Set("X-WAConnect-Signature", sig)
 				resp, err := client.Do(req)
 				if err == nil {
@@ -328,7 +367,10 @@ func (s *Service) runWebhookLoop(ctx context.Context, webhookURL string) {
 						break
 					}
 				}
-				retryTimer := time.NewTimer(500 * time.Millisecond)
+				if attempt >= len(backoffs) {
+					break
+				}
+				retryTimer := time.NewTimer(backoffs[attempt])
 				select {
 				case <-ctx.Done():
 					retryTimer.Stop()
@@ -389,7 +431,7 @@ func (s *Service) handleEvents(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
 			flusher.Flush()
 		case ev := <-ch:
-			if s.db != nil && ((ev.ChatJID != "" && s.db.IsBlocked(ev.ChatJID)) || (ev.SenderJID != "" && s.db.IsBlocked(ev.SenderJID))) {
+			if s.db != nil && ((ev.ChatJID != "" && s.db.IsBlocked(ev.ChatJID)) || (ev.SenderJID != "" && s.db.IsExplicitlyBlocked(ev.SenderJID))) {
 				continue
 			}
 			ev.Body = db.RedactOTP(ev.Body)

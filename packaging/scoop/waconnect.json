@@ -29,6 +29,7 @@
     }
   },
   "notes": [
-    "Run `waconnect connect --agent auto` to start the local daemon and configure installed AI agents."
+    "Run `waconnect connect --agent auto` to start the local daemon and configure installed AI agents.",
+    "Upgrading? Run `waconnect restart --all` for direct-HTTP clients (preserves your WhatsApp session)."
   ]
 }

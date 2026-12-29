@@ -286,6 +286,7 @@ func decodePCM16ForWaveform(ctx context.Context, ffmpegPath, audioPath string) (
 	cmd := exec.CommandContext(tCtx, ffmpegPath,
 		"-v", "error",
 		"-i", audioPath,
+		"-t", "2000",
 		"-vn", "-ac", "1", "-ar", "8000",
 		"-f", "s16le", "pipe:1",
 	)
@@ -297,6 +298,8 @@ func decodePCM16ForWaveform(ctx context.Context, ffmpegPath, audioPath string) (
 		return nil, err
 	}
 	pcm, readErr := io.ReadAll(io.LimitReader(stdout, maxWaveformPCMBytes))
+	_ = stdout.Close()
+	cancel()
 	waitErr := cmd.Wait()
 	if readErr != nil {
 		return nil, readErr

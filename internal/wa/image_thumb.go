@@ -5,16 +5,65 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"os"
+	"strconv"
+	"strings"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
 )
 
 const (
-	imageThumbMaxDim   = 320
-	imageThumbQuality  = 65
-	imageThumbMaxBytes = 32 << 10 // 32 KiB WhatsApp thumbnail budget
+	imageThumbMaxDim          = 320
+	imageThumbQuality         = 65
+	imageThumbMaxBytes        = 32 << 10  // 32 KiB WhatsApp thumbnail budget
+	inlinePreviewMaxDim       = 1024      // HD photo inline preview max edge
+	inlinePreviewDefaultBytes = 250 << 10 // 250 KiB inline preview budget
 )
+
+func maxInlineDownloadBytesFromEnv() int64 {
+	if raw := strings.TrimSpace(os.Getenv("WACONNECT_MAX_INLINE_MEDIA_KB")); raw != "" {
+		if kb, err := strconv.Atoi(raw); err == nil && kb > 0 {
+			return int64(kb) * 1024
+		}
+	}
+	return maxInlineDownloadBytes
+}
+
+// generateInlineImagePreview decodes an on-disk HD photo and returns a downscaled JPEG
+// preview (max 1024px edge, <= maxBytes) while keeping the full-resolution original intact on disk.
+func generateInlineImagePreview(filePath string, maxBytes int) []byte {
+	raw, err := readFileLimited(filePath, maxUploadBytes)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	return encodeInlineImagePreview(raw, maxBytes)
+}
+
+func encodeInlineImagePreview(data []byte, maxBytes int) []byte {
+	if len(data) == 0 {
+		return nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = inlinePreviewDefaultBytes
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil
+	}
+	for _, maxDim := range []int{inlinePreviewMaxDim, 768, 512, 320} {
+		resized := resizeImageMaxDim(img, maxDim)
+		for _, q := range []int{82, 70, 58, 45, 32, 22} {
+			var buf bytes.Buffer
+			if encErr := jpeg.Encode(&buf, resized, &jpeg.Options{Quality: q}); encErr == nil {
+				if buf.Len() <= maxBytes {
+					return buf.Bytes()
+				}
+			}
+		}
+	}
+	return nil
+}
 
 // extractImageThumbnailAndDims decodes JPEG/PNG/GIF bytes via Go stdlib to extract
 // true pixel dimensions and a compact JPEG thumbnail so WhatsApp mobile/Web never

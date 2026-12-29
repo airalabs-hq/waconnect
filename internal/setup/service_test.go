@@ -34,7 +34,9 @@ func TestServiceRenderAndInstallLifecycle(t *testing.T) {
 	}
 	if !strings.Contains(string(rawMac), "in.airaai.waconnect.work") ||
 		!strings.Contains(string(rawMac), "--auto-transcribe") ||
-		!strings.Contains(string(rawMac), "<key>RunAtLoad</key>") {
+		!strings.Contains(string(rawMac), "<key>RunAtLoad</key>") ||
+		!strings.Contains(string(rawMac), "<key>EnvironmentVariables</key>") ||
+		!strings.Contains(string(rawMac), "/opt/homebrew/bin") {
 		t.Fatalf("unexpected macOS plist:\n%s", string(rawMac))
 	}
 	st, err := setup.GetServiceStatus("darwin", home, "work")
@@ -60,19 +62,30 @@ func TestServiceRenderAndInstallLifecycle(t *testing.T) {
 	}
 	_, _ = setup.UninstallServiceForOS("linux", spec)
 
-	// 3. Windows silent Startup VBScript.
+	// 3. Windows silent Startup .cmd/PowerShell launcher (replaces deprecated .vbs).
 	winSpec := spec
 	winSpec.ExePath = `C:\Users\alice\.local\bin\waconnect.exe`
 	winInfo, err := setup.InstallServiceForOS("windows", winSpec)
-	if err != nil || !winInfo.Installed || !strings.HasSuffix(winInfo.Path, ".vbs") {
+	if err != nil || !winInfo.Installed || !strings.HasSuffix(winInfo.Path, ".cmd") {
 		t.Fatalf("windows install failed: info=%+v err=%v", winInfo, err)
 	}
 	rawWin, err := os.ReadFile(winInfo.Path)
 	if err != nil {
-		t.Fatalf("read vbs: %v", err)
+		t.Fatalf("read cmd: %v", err)
 	}
-	if !strings.Contains(string(rawWin), `WScript.Shell`) || !strings.Contains(string(rawWin), `, 0, False`) {
-		t.Fatalf("unexpected Windows Startup VBS:\n%s", string(rawWin))
+	if !strings.Contains(string(rawWin), `powershell.exe`) || !strings.Contains(string(rawWin), `-WindowStyle Hidden`) {
+		t.Fatalf("unexpected Windows Startup launcher:\n%s", string(rawWin))
 	}
-	_, _ = setup.UninstallServiceForOS("windows", winSpec)
+	// Verify UninstallServiceForOS removes both .cmd and any legacy .vbs file.
+	legacyVBS := strings.TrimSuffix(winInfo.Path, ".cmd") + ".vbs"
+	if err := os.WriteFile(legacyVBS, []byte("' legacy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unWin, err := setup.UninstallServiceForOS("windows", winSpec)
+	if err != nil || unWin.Installed {
+		t.Fatalf("windows uninstall failed: info=%+v err=%v", unWin, err)
+	}
+	if _, err := os.Stat(legacyVBS); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy .vbs to be removed on uninstall, err=%v", err)
+	}
 }

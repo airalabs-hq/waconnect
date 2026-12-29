@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -62,6 +63,10 @@ func main() {
 		err = cmdDoctor(args)
 	case "service":
 		err = cmdService(args)
+	case "backup":
+		err = cmdBackup(args)
+	case "prune":
+		err = cmdPrune(args)
 	case "stdio":
 		err = cmdStdio(args)
 	case "serve":
@@ -101,6 +106,8 @@ Usage:
   waconnect profiles [flags]  List configured WhatsApp account profiles (--profile <name>)
   waconnect doctor [flags]    Check binary, daemon, WhatsApp, firewall, ffmpeg, whisper & AI clients
   waconnect service <cmd>     Manage OS login autostart (install, uninstall, status)
+  waconnect backup [flags]    Create a safe online backup of session & message DBs (0600, live-safe)
+  waconnect prune [flags]     Prune old synced messages & cached media (--older-than 90d, --media-only, --dry-run)
   waconnect stdio [flags]     Self-healing stdio-to-HTTP MCP proxy shim
   waconnect serve [flags]     Run the background MCP + WhatsApp daemon in foreground
   waconnect restart [flags]   Cleanly restart running daemon(s) in place (--profile <name>, --all)
@@ -115,6 +122,9 @@ func cmdServe(args []string) error {
 	profile := fs.String("profile", "", "Account profile name (default ~/.waconnect, named ~/.waconnect/profiles/<name>)")
 	addr := fs.String("addr", "", "Loopback bind address (default 127.0.0.1:18742)")
 	webhook := fs.String("webhook-url", "", "Optional webhook URL for HMAC-signed live WhatsApp event push (or WACONNECT_WEBHOOK_URL)")
+	webhookSecret := fs.String("webhook-secret", "", "Optional HMAC-SHA256 signing secret for webhook events (or WACONNECT_WEBHOOK_SECRET)")
+	proxyURL := fs.String("proxy", "", "Optional HTTP/HTTPS/SOCKS5 proxy URL for WhatsApp traffic (or WACONNECT_PROXY_URL)")
+	waLogLevel := fs.String("wa-log-level", "", "WhatsApp protocol log level: ERROR, WARN, INFO, DEBUG (or WACONNECT_WA_LOG_LEVEL)")
 	sendDelay := fs.Duration("send-delay", -1, "Minimum delay between sends (default 2s, or WACONNECT_SEND_DELAY_MS)")
 	maxPerHr := fs.Int("max-sends-per-hour", 0, "Hourly send cap (default 15, or WACONNECT_MAX_SENDS_PER_HOUR)")
 	deviceName := fs.String("device-name", "", "WhatsApp Linked Devices name on fresh pairing (default waconnect, or WACONNECT_DEVICE_NAME)")
@@ -167,10 +177,32 @@ func cmdServe(args []string) error {
 		return err
 	}
 	defer func() { _ = database.Close() }()
+	if err := database.ApplyEnvFirewallOverrides(context.Background()); err != nil {
+		return fmt.Errorf("apply env firewall overrides: %w", err)
+	}
 
 	logger := log.New(os.Stderr, "[waconnect] ", log.LstdFlags)
 	waMgr := wa.NewManager(cfg.SessionDBPath(), database, logger)
 	waMgr.SetDeviceIdentity(*deviceName, *devicePlatform)
+	pURL := strings.TrimSpace(*proxyURL)
+	if pURL == "" {
+		pURL = strings.TrimSpace(os.Getenv("WACONNECT_PROXY_URL"))
+	}
+	if pURL != "" {
+		if err := waMgr.SetProxyURL(pURL); err != nil {
+			return fmt.Errorf("invalid proxy URL: %w", err)
+		}
+	}
+	logLvl := strings.TrimSpace(*waLogLevel)
+	if logLvl == "" {
+		logLvl = strings.TrimSpace(os.Getenv("WACONNECT_WA_LOG_LEVEL"))
+	}
+	if logLvl != "" {
+		waMgr.SetWALogLevel(logLvl)
+	}
+	if dlDir := strings.TrimSpace(os.Getenv("WACONNECT_DOWNLOAD_DIR")); dlDir != "" {
+		waMgr.SetDownloadsDir(filepath.Clean(dlDir))
+	}
 	if err := waMgr.Start(context.Background()); err != nil {
 		logger.Printf("warning: initial WhatsApp start error (recoverable via wa_pair): %v", err)
 	}
@@ -186,10 +218,17 @@ func cmdServe(args []string) error {
 	if *sendDelay >= 0 || *maxPerHr > 0 {
 		svc.SetRateLimit(*sendDelay, *maxPerHr)
 	}
+	whSecret := strings.TrimSpace(*webhookSecret)
+	if whSecret == "" {
+		whSecret = strings.TrimSpace(os.Getenv("WACONNECT_WEBHOOK_SECRET"))
+	}
+	if whSecret != "" {
+		svc.SetWebhookSecret(whSecret)
+	}
 	srv := &http.Server{
 		Handler:           svc.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      65 * time.Second,
+		WriteTimeout:      180 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 
@@ -212,7 +251,7 @@ func cmdServe(args []string) error {
 		_ = srv.Shutdown(sCtx)
 	}()
 
-	logger.Printf("listening on %s (MCP: %s, SSE: http://%s/events)", cfg.BindAddr, cfg.MCPURL(), cfg.BindAddr)
+	logger.Printf("listening on %s (MCP: %s, SSE: %s/events)", cfg.BindAddr, cfg.MCPURL(), cfg.BaseURL())
 	err = srv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -261,6 +300,7 @@ func cmdConnect(args []string) error {
 		tok = tokens.ReadOnly
 	}
 	exePath, _ := os.Executable()
+	stableExe := setup.StableExecutablePath(exePath)
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -298,7 +338,7 @@ func cmdConnect(args []string) error {
 		wg.Add(1)
 		go func(idx int, target string) {
 			defer wg.Done()
-			results[idx] = setup.ConfigureTargetForProfile(target, home, exePath, cfg.MCPURL(), tok, normProfile, *noWrite)
+			results[idx] = setup.ConfigureTargetForProfile(target, home, stableExe, cfg.MCPURL(), tok, normProfile, *noWrite)
 		}(i, t)
 	}
 	wg.Wait()
@@ -353,43 +393,58 @@ func cmdConnect(args []string) error {
 func cmdStdio(args []string) error {
 	fs := flag.NewFlagSet("stdio", flag.ExitOnError)
 	endpoint := fs.String("endpoint", "", "Optional explicit daemon MCP URL")
-	token := fs.String("token", "", "Bearer token (or WACONNECT_TOKEN env)")
+	token := fs.String("token", "", "Bearer token (or WACONNECT_TOKEN env; auto-loaded from profile tokens.json when omitted)")
+	readOnly := fs.Bool("read-only", false, "Use the profile's read-only Bearer token when no explicit token is passed")
 	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
 	profile := fs.String("profile", "", "Account profile name (or WACONNECT_PROFILE env)")
 	addr := fs.String("addr", "", "Loopback bind address")
 	_ = fs.Parse(args)
-
-	tok := strings.TrimSpace(*token)
-	if tok == "" {
-		tok = strings.TrimSpace(os.Getenv("WACONNECT_TOKEN"))
-	}
-	if tok == "" {
-		return fmt.Errorf("--token (or WACONNECT_TOKEN) is required")
-	}
 
 	resolvedDir, _, err := setup.ProfileDataDir(*dir, *profile)
 	if err != nil {
 		return err
 	}
 
+	tok := strings.TrimSpace(*token)
+	if tok == "" {
+		tok = strings.TrimSpace(os.Getenv("WACONNECT_TOKEN"))
+	}
+	if tok == "" {
+		if err := os.MkdirAll(resolvedDir, 0o700); err != nil {
+			return err
+		}
+		tokens, err := setup.LoadOrCreateTokens(resolvedDir)
+		if err != nil {
+			return err
+		}
+		if *readOnly {
+			tok = tokens.ReadOnly
+		} else {
+			tok = tokens.Full
+		}
+	}
+
 	resolveEp := func() string {
 		if ep := strings.TrimSpace(*endpoint); ep != "" {
-			return ep
+			return setup.NormalizeClientURL(ep)
 		}
 		if a := strings.TrimSpace(*addr); a != "" {
-			return "http://" + a + "/mcp"
+			return setup.ClientBaseURL(a) + "/mcp"
 		}
 		if a := strings.TrimSpace(os.Getenv("WACONNECT_ADDR")); a != "" {
-			return "http://" + a + "/mcp"
+			return setup.ClientBaseURL(a) + "/mcp"
 		}
-		if m, err := setup.ReadDaemonMeta(resolvedDir); err == nil && strings.TrimSpace(m.BindAddr) != "" {
-			return "http://" + strings.TrimSpace(m.BindAddr) + "/mcp"
+		if m, err := setup.ReadDaemonMeta(resolvedDir); err == nil && m.MCPURL() != "" {
+			return m.MCPURL()
 		}
 		return ""
 	}
 	ensureDaemon := func() (string, error) {
-		if ep := strings.TrimSpace(*endpoint); ep != "" && !strings.HasPrefix(ep, "http://127.0.0.1") && !strings.HasPrefix(ep, "http://localhost") {
-			return ep, nil
+		if ep := strings.TrimSpace(*endpoint); ep != "" {
+			normEP := setup.NormalizeClientURL(ep)
+			if !setup.IsLoopbackURL(normEP) {
+				return normEP, nil
+			}
 		}
 		cfg, err := setup.LoadConfig(resolvedDir, *addr)
 		if err != nil {
@@ -407,7 +462,7 @@ func cmdStdio(args []string) error {
 		if err != nil {
 			return ""
 		}
-		if strings.HasPrefix(tok, "wac_ro_") {
+		if *readOnly || strings.HasPrefix(tok, "wac_ro_") {
 			return t.ReadOnly
 		}
 		return t.Full
@@ -553,17 +608,18 @@ func stopProfileDir(dataDir, label string, ignoreNotRunning bool) error {
 		}
 		return fmt.Errorf("no running daemon metadata at %s", cfg.MetaPath())
 	}
-	if strings.TrimSpace(m.BindAddr) != "" {
-		if h, hErr := setup.CheckHealth(context.Background(), "http://"+strings.TrimSpace(m.BindAddr)); hErr == nil && !setup.HealthMatchesDataDir(h, cfg.DataDir, true) {
+	metaBaseURL := m.BaseURL()
+	if metaBaseURL != "" {
+		if h, hErr := setup.CheckHealth(context.Background(), metaBaseURL); hErr == nil && !setup.HealthMatchesDataDir(h, cfg.DataDir, true) {
 			setup.RemoveDaemonMetaIfSelf(cfg.DataDir, m.PID)
 			fmt.Printf("Cleaned up stale daemon metadata for %s (%s is now owned by another profile)\n", label, m.BindAddr)
 			return nil
 		}
 	}
 	stopped := false
-	if strings.TrimSpace(m.BindAddr) != "" {
+	if metaBaseURL != "" {
 		if toks, tErr := setup.LoadOrCreateTokens(cfg.DataDir); tErr == nil && toks.Full != "" {
-			if setup.RequestShutdown(context.Background(), "http://"+strings.TrimSpace(m.BindAddr), toks.Full) == nil {
+			if setup.RequestShutdown(context.Background(), metaBaseURL, toks.Full) == nil {
 				stopped = true
 			}
 		}
@@ -589,8 +645,8 @@ func stopProfileDir(dataDir, label string, ignoreNotRunning bool) error {
 		}
 	}
 	stopURL := cfg.BaseURL()
-	if strings.TrimSpace(m.BindAddr) != "" {
-		stopURL = "http://" + strings.TrimSpace(m.BindAddr)
+	if metaBaseURL != "" {
+		stopURL = metaBaseURL
 	}
 	waitCleanExit := func(budget time.Duration) bool {
 		deadline := time.Now().Add(budget)
@@ -604,7 +660,7 @@ func stopProfileDir(dataDir, label string, ignoreNotRunning bool) error {
 		}
 		return false
 	}
-	if !waitCleanExit(5 * time.Second) {
+	if !waitCleanExit(12 * time.Second) {
 		// Escalate to signal if HTTP /shutdown did not finish releasing SQLite/WhatsApp lock.
 		if proc, pErr := os.FindProcess(m.PID); pErr == nil {
 			if runtime.GOOS == "windows" {
@@ -614,7 +670,7 @@ func stopProfileDir(dataDir, label string, ignoreNotRunning bool) error {
 			}
 		}
 		if !waitCleanExit(5 * time.Second) {
-			return fmt.Errorf("daemon %s pid %d did not release %s within 10s", label, m.PID, cfg.DataDir)
+			return fmt.Errorf("daemon %s pid %d did not release %s within 17s", label, m.PID, cfg.DataDir)
 		}
 	}
 	fmt.Printf("Stopped waconnect daemon [%s] (pid %d)\n", label, m.PID)
@@ -770,7 +826,7 @@ func cmdExport(args []string) error {
 	}
 	fmtLow := strings.ToLower(strings.TrimSpace(*format))
 	if fmtLow == "zip" || fmtLow == "whatsapp_zip" || fmtLow == "wa_zip" {
-		dlDir := filepath.Join(cfg.DataDir, "downloads")
+		dlDir := resolveDownloadsDir(cfg.DataDir)
 		expOpt.MediaResolver = func(_ context.Context, m db.Message) (string, error) {
 			cached := wa.CachedMediaPath(dlDir, m)
 			if info, sErr := os.Lstat(cached); sErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
@@ -1041,9 +1097,9 @@ func cmdSchedule(args []string) error {
 			if sm.ChatName != "" && sm.ChatName != sm.ChatJID {
 				lbl = sm.ChatName + " (" + sm.ChatJID + ")"
 			}
-			preview := sm.Body
+			preview := db.RedactOTP(sm.Body)
 			if preview == "" {
-				preview = sm.Caption
+				preview = db.RedactOTP(sm.Caption)
 			}
 			if preview == "" {
 				preview = sm.FilePath
@@ -1170,7 +1226,7 @@ func cmdAutoReply(args []string) error {
 			if r.MatchText != "" {
 				mt = fmt.Sprintf("%q", r.MatchText)
 			}
-			fmt.Printf("  - %s [%s] %s | scope=%s | match=%s | cooldown=%ds -> %s\n", r.ID, state, r.Name, scope, mt, r.CooldownSec, r.ReplyBody)
+			fmt.Printf("  - %s [%s] %s | scope=%s | match=%s | cooldown=%ds -> %s\n", r.ID, state, r.Name, scope, mt, r.CooldownSec, db.RedactOTP(r.ReplyBody))
 		}
 		return nil
 	case "add":
@@ -1365,7 +1421,7 @@ func cmdEvents(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	url := "http://" + cfg.BindAddr + "/events"
+	url := cfg.BaseURL() + "/events"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -1505,14 +1561,12 @@ func cmdDoctor(args []string) error {
 	if err != nil {
 		return err
 	}
-	home, _ := os.UserHomeDir()
 	exe, _ := os.Executable()
 
 	rep := setup.RunDoctor(context.Background(), setup.DoctorOptions{
-		HomeDir: home,
 		DataDir: dataDir,
 		Profile: normProfile,
-		ExePath: exe,
+		ExePath: setup.StableExecutablePath(exe),
 	})
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
@@ -1557,22 +1611,17 @@ func cmdService(args []string) error {
 	if err != nil {
 		return err
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
 	exe, _ := os.Executable()
 	spec := setup.ServiceSpec{
-		HomeDir:        home,
 		DataDir:        dataDir,
 		Profile:        normProfile,
-		ExePath:        exe,
+		ExePath:        setup.StableExecutablePath(exe),
 		AutoTranscribe: *autoTranscribe,
 	}
 
 	switch action {
 	case "status":
-		info, err := setup.GetServiceStatus(runtime.GOOS, home, normProfile)
+		info, err := setup.GetServiceStatus(runtime.GOOS, "", normProfile)
 		if err != nil {
 			return err
 		}
@@ -1599,4 +1648,168 @@ func cmdService(args []string) error {
 	default:
 		return fmt.Errorf("unknown service action %q (expected status, install, or uninstall)", action)
 	}
+}
+
+func cmdBackup(args []string) error {
+	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
+	profile := fs.String("profile", "", "Account profile name")
+	outDir := fs.String("out", "", "Destination folder (default <data-dir>/backups)")
+	asJSON := fs.Bool("json", false, "Emit strict JSON output")
+	_ = fs.Parse(args)
+
+	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	res, err := setup.BackupProfile(context.Background(), dataDir, *outDir)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	fmt.Printf("Backup created: %s\n", res.BackupDir)
+	fmt.Printf("Files (%d, %d bytes): %s\n", len(res.Files), res.TotalSize, strings.Join(res.Files, ", "))
+	return nil
+}
+
+func resolveDownloadsDir(dataDir string) string {
+	if dlDir := strings.TrimSpace(os.Getenv("WACONNECT_DOWNLOAD_DIR")); dlDir != "" {
+		return filepath.Clean(dlDir)
+	}
+	return filepath.Join(dataDir, "downloads")
+}
+
+func cmdPrune(args []string) error {
+	fs := flag.NewFlagSet("prune", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory (default ~/.waconnect)")
+	dataDirFlag := fs.String("data-dir", "", "Data directory (alias for --dir)")
+	profile := fs.String("profile", "", "Account profile name")
+	olderThan := fs.String("older-than", "90d", "Prune messages & media older than this duration or date (e.g. 90d, 30d, 2w, 2026-01-01)")
+	mediaOnly := fs.Bool("media-only", false, "Only remove aged files in downloads directory; keep SQLite messages")
+	dryRun := fs.Bool("dry-run", false, "Preview what would be pruned without deleting anything")
+	asJSON := fs.Bool("json", false, "Emit strict JSON output")
+	_ = fs.Parse(args)
+
+	explicitDir := strings.TrimSpace(*dataDirFlag)
+	if explicitDir == "" {
+		explicitDir = strings.TrimSpace(*dir)
+	}
+	dataDir, normProfile, err := setup.ProfileDataDir(explicitDir, *profile)
+	if err != nil {
+		return err
+	}
+	cfg, err := setup.LoadConfig(dataDir, "")
+	if err != nil {
+		return err
+	}
+
+	spec := strings.TrimSpace(*olderThan)
+	if spec == "" {
+		return fmt.Errorf("--older-than is required (e.g. 90d)")
+	}
+	cutoffUnix, err := db.ParseTimeSpec(spec, time.Now())
+	if err != nil {
+		return fmt.Errorf("invalid --older-than %q: %w", spec, err)
+	}
+	if cutoffUnix <= 0 {
+		return fmt.Errorf("invalid --older-than %q", spec)
+	}
+
+	ctx := context.Background()
+	var messagesPruned int64
+	if !*mediaOnly {
+		if fi, statErr := os.Stat(cfg.AppDBPath()); statErr == nil && !fi.IsDir() {
+			var database *db.DB
+			if *dryRun {
+				database, err = db.OpenReadOnly(cfg.AppDBPath())
+			} else {
+				database, err = db.Open(cfg.AppDBPath())
+			}
+			if err != nil {
+				return err
+			}
+			messagesPruned, err = database.PruneOldMessages(ctx, cutoffUnix, *dryRun)
+			_ = database.Close()
+			if err != nil {
+				return fmt.Errorf("prune messages: %w", err)
+			}
+		}
+	}
+
+	dlDir := resolveDownloadsDir(cfg.DataDir)
+	var mediaPruned int64
+	var mediaBytes int64
+	var subDirs []string
+	if fi, statErr := os.Stat(dlDir); statErr == nil && fi.IsDir() {
+		err = filepath.WalkDir(dlDir, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				if path != dlDir {
+					subDirs = append(subDirs, path)
+				}
+				return nil
+			}
+			// Never follow symlinks when pruning cached media.
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			info, iErr := d.Info()
+			if iErr != nil {
+				return nil
+			}
+			if info.ModTime().Unix() < cutoffUnix {
+				mediaPruned++
+				mediaBytes += info.Size()
+				if !*dryRun {
+					if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+						return rmErr
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("prune downloads in %s: %w", dlDir, err)
+		}
+		if !*dryRun && len(subDirs) > 0 {
+			sort.Slice(subDirs, func(i, j int) bool { return len(subDirs[i]) > len(subDirs[j]) })
+			for _, sub := range subDirs {
+				_ = os.Remove(sub) // Only removes if empty.
+			}
+		}
+	}
+
+	summary := map[string]any{
+		"profile":            profileLabel(normProfile),
+		"data_dir":           cfg.DataDir,
+		"downloads_dir":      dlDir,
+		"older_than":         spec,
+		"cutoff":             time.Unix(cutoffUnix, 0).Format(time.RFC3339),
+		"dry_run":            *dryRun,
+		"media_only":         *mediaOnly,
+		"messages_pruned":    messagesPruned,
+		"media_files_pruned": mediaPruned,
+		"media_bytes_freed":  mediaBytes,
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(summary)
+	}
+	cutoffStr := time.Unix(cutoffUnix, 0).Local().Format(time.RFC3339)
+	if *dryRun {
+		fmt.Printf("Dry run (cutoff %s): would prune %d message(s) and %d cached media file(s) (%d bytes) in %s\n",
+			cutoffStr, messagesPruned, mediaPruned, mediaBytes, cfg.DataDir)
+	} else {
+		fmt.Printf("Pruned %d message(s) and %d cached media file(s) (%d bytes freed) older than %s\n",
+			messagesPruned, mediaPruned, mediaBytes, cutoffStr)
+	}
+	fmt.Println("Preserved: chats, contacts, lid_map, and privacy firewall rules.")
+	return nil
 }

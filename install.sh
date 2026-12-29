@@ -23,6 +23,7 @@ print_path_hint() {
     *":${INSTALL_DIR}:"*) ;;
     *) echo "Note: add $INSTALL_DIR to your PATH (or invoke $INSTALL_DIR/$BIN_NAME directly)." ;;
   esac
+  echo "Upgrading? Run 'waconnect restart --all' for direct-HTTP clients (preserves your WhatsApp session)."
 }
 
 WORK_DIR="$(mktemp -d)"

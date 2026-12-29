@@ -88,3 +88,30 @@ waconnect firewall mode send_allowlist
 # Inspect active mode, allowed chats, and blocked chats
 waconnect firewall list
 ```
+
+---
+
+## 5. Maintenance & Daemon Configuration
+
+Create live-safe online backups (without stopping the daemon) and prune old synced history or cached downloads while keeping chats, contacts, LID mappings, and firewall rules intact:
+
+```bash
+# Live-safe SQLite VACUUM INTO snapshot (0600 permissions)
+waconnect backup
+waconnect backup --profile work --out /path/to/backups
+
+# Preview or prune messages & cached downloads older than 90 days
+waconnect prune --older-than 90d --dry-run
+waconnect prune --older-than 90d
+waconnect prune --older-than 30d --media-only
+```
+
+Key daemon flags and environment variables:
+
+| Flag | Environment Variable | Purpose |
+| :--- | :--- | :--- |
+| `--proxy` | `WACONNECT_PROXY_URL` | Route WhatsApp connections through an HTTP/HTTPS/SOCKS5 proxy |
+| `--webhook-secret` | `WACONNECT_WEBHOOK_SECRET` | HMAC-SHA256 signing secret for `--webhook-url` / `WACONNECT_WEBHOOK_URL` |
+| `--wa-log-level` | `WACONNECT_WA_LOG_LEVEL` | WhatsApp protocol log level (`ERROR`, `WARN`, `INFO`, `DEBUG`) |
+| — | `WACONNECT_DOWNLOAD_DIR` | Override media download directory (honored by `serve`, `export --format zip`, and `prune`) |
+| — | `WACONNECT_MAX_INLINE_MEDIA_KB` | Max inline base64 media payload size in KB for MCP responses |

@@ -57,6 +57,28 @@ func (d *DB) maybeSyncFirewall() {
 	}
 }
 
+// IsExplicitlyBlocked returns true in O(1) if jid (or its resolved @lid, AD-stripped JID,
+// or raw phone) is explicitly listed in blocked_chats, ignoring allowlist mode.
+func (d *DB) IsExplicitlyBlocked(jid string) bool {
+	d.maybeSyncFirewall()
+	trimmed := strings.TrimSpace(jid)
+	if trimmed == "" {
+		return false
+	}
+	canon := canonicalJIDKey(trimmed)
+	resolved := d.ResolveLID(canon)
+	var phoneJID string
+	if !strings.ContainsRune(canon, '@') {
+		if digs := stripNonDigits(canon); len(digs) >= 7 {
+			phoneJID = digs + "@s.whatsapp.net"
+		}
+	}
+	d.mu.RLock()
+	blk := d.blocked[resolved] || d.blocked[canon] || d.blocked[trimmed] || (phoneJID != "" && d.blocked[phoneJID])
+	d.mu.RUnlock()
+	return blk
+}
+
 // IsSendBlocked reports whether outbound sends/calls/auto-replies to chatJID are blocked
 // by either the privacy blocklist, strict allowlist mode, or send_allowlist mode.
 func (d *DB) IsSendBlocked(chatJID string) bool {
@@ -127,7 +149,10 @@ func (d *DB) SetChatAllowed(ctx context.Context, chatJID string, allowed bool) e
 			return err
 		}
 	} else {
-		if _, err := d.w.ExecContext(ctx, `DELETE FROM allowed_chats WHERE jid = ?`, resolved); err != nil {
+		if _, err := d.w.ExecContext(ctx, `
+			DELETE FROM allowed_chats
+			WHERE jid = ? OR jid IN (SELECT lid FROM lid_map WHERE phone_jid = ?)
+		`, resolved, resolved); err != nil {
 			return err
 		}
 	}
@@ -136,6 +161,12 @@ func (d *DB) SetChatAllowed(ctx context.Context, chatJID string, allowed bool) e
 		d.allowed[resolved] = true
 	} else {
 		delete(d.allowed, resolved)
+		for lid, pn := range d.lids {
+			if pn == resolved {
+				delete(d.allowed, lid)
+				delete(d.allowed, canonicalJIDKey(lid))
+			}
+		}
 	}
 	d.rebuildDirIndexLocked()
 	stampPath, stampVal := d.nextFWStampLocked()
@@ -183,7 +214,7 @@ func (d *DB) ResolveChatAny(input string) (*Chat, []Chat) {
 		return nil, nil
 	}
 	resolved := d.ResolveLID(q)
-	qLower := strings.ToLower(q)
+	qLower := foldAccents(q)
 	qDigits := stripNonDigits(q)
 
 	d.mu.RLock()
@@ -209,9 +240,10 @@ func (d *DB) ResolveChatAny(input string) (*Chat, []Chat) {
 			if n == "" {
 				continue
 			}
-			if strings.EqualFold(n, q) {
+			nf := foldAccents(n)
+			if nf == qLower {
 				isExact = true
-			} else if strings.Contains(strings.ToLower(n), qLower) {
+			} else if strings.Contains(nf, qLower) {
 				isFuzzy = true
 			}
 		}
@@ -278,7 +310,16 @@ func (d *DB) writeFWStampFile(stampPath, stampVal string) {
 	cErr := f.Close()
 	if wErr == nil && cErr == nil {
 		_ = os.Chmod(tmpName, 0o600)
-		if os.Rename(tmpName, stampPath) == nil {
+		var renErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			if renErr = os.Rename(tmpName, stampPath); renErr == nil {
+				break
+			}
+			if attempt < 4 {
+				time.Sleep(time.Duration(15*(attempt+1)) * time.Millisecond)
+			}
+		}
+		if renErr == nil {
 			if fi, sErr := os.Stat(stampPath); sErr == nil {
 				d.mu.Lock()
 				d.lastFWStamp = stampVal
@@ -293,17 +334,22 @@ func (d *DB) writeFWStampFile(stampPath, stampVal string) {
 	_ = os.Remove(tmpName)
 }
 
-// applyEnvFirewallOverrides optionally applies WACONNECT_FIREWALL_MODE and
+// ApplyEnvFirewallOverrides optionally applies WACONNECT_FIREWALL_MODE and
 // WACONNECT_ALLOWED_CHATS (comma-separated JIDs/phones) on startup for headless/Docker setups.
-func (d *DB) applyEnvFirewallOverrides(ctx context.Context) {
+func (d *DB) ApplyEnvFirewallOverrides(ctx context.Context) error {
 	if raw := strings.TrimSpace(os.Getenv("WACONNECT_ALLOWED_CHATS")); raw != "" {
 		for _, tok := range strings.Split(raw, ",") {
 			if t := strings.TrimSpace(tok); t != "" {
-				_ = d.SetChatAllowed(ctx, t, true)
+				if err := d.SetChatAllowed(ctx, t, true); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	if rawMode := strings.TrimSpace(os.Getenv("WACONNECT_FIREWALL_MODE")); rawMode != "" {
-		_, _ = d.SetFirewallMode(ctx, rawMode)
+		if _, err := d.SetFirewallMode(ctx, rawMode); err != nil {
+			return err
+		}
 	}
+	return nil
 }

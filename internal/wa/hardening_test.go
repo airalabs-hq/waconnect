@@ -470,16 +470,29 @@ func TestPtvVideoNoteRichFallbacksAndUnknownPlaceholder(t *testing.T) {
 		t.Fatalf("expected unsupported placeholder for MusicMessage, got mt=%q body=%q skip=%v", mt, body, skip)
 	}
 
-	// 5. Pure protocol/crypto/album noise stays skipped.
+	// 5. Pure protocol/crypto noise stays skipped.
 	for _, noise := range []*waE2E.Message{
 		{SenderKeyDistributionMessage: &waE2E.SenderKeyDistributionMessage{GroupID: proto.String("123@g.us")}},
 		{MessageContextInfo: &waE2E.MessageContextInfo{}},
-		{AlbumMessage: &waE2E.AlbumMessage{ExpectedImageCount: proto.Uint32(3)}},
 		{ProtocolMessage: &waE2E.ProtocolMessage{}},
 	} {
 		if _, _, _, _, _, _, _, s := extractContent(noise); !s {
 			t.Fatalf("expected non-content message %v to remain skipped", noise)
 		}
+	}
+
+	// 6. AlbumMessage is parsed as a visible album placeholder preserving counts & reply context.
+	album := &waE2E.Message{
+		AlbumMessage: &waE2E.AlbumMessage{
+			ExpectedImageCount: proto.Uint32(3),
+			ExpectedVideoCount: proto.Uint32(1),
+			ContextInfo:        &waE2E.ContextInfo{StanzaID: proto.String("orig_album_reply")},
+		},
+	}
+	var r2 string
+	mt, body, _, _, _, r2, _, skip = extractContent(album)
+	if skip || mt != "album" || body != "[Album: 3 photo(s), 1 video(s)]" || r2 != "orig_album_reply" {
+		t.Fatalf("unexpected AlbumMessage parse: mt=%q body=%q r2=%q skip=%v", mt, body, r2, skip)
 	}
 }
 
@@ -582,7 +595,7 @@ func TestRound2LIDRepliesForwardedTagsInlineMentionsAndCaptionEdits(t *testing.T
 	fwdEvt := &events.Message{
 		Info: types.MessageInfo{
 			MessageSource: types.MessageSource{Chat: types.NewJID("919876543210", types.DefaultUserServer), Sender: types.NewJID("919876543210", types.DefaultUserServer)},
-			ID: "fwd_1", Timestamp: time.Now(), PushName: "Rahul",
+			ID:            "fwd_1", Timestamp: time.Now(), PushName: "Rahul",
 		},
 		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 			Text:        proto.String("Free iPhone click here"),
@@ -597,7 +610,7 @@ func TestRound2LIDRepliesForwardedTagsInlineMentionsAndCaptionEdits(t *testing.T
 	fwdImgEvt := &events.Message{
 		Info: types.MessageInfo{
 			MessageSource: types.MessageSource{Chat: types.NewJID("919876543210", types.DefaultUserServer), Sender: types.NewJID("919876543210", types.DefaultUserServer)},
-			ID: "fwd_2", Timestamp: time.Now(), PushName: "Rahul",
+			ID:            "fwd_2", Timestamp: time.Now(), PushName: "Rahul",
 		},
 		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
 			Caption:     proto.String("Meme"),

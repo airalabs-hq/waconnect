@@ -22,9 +22,20 @@ import (
 	"github.com/airalabs-hq/waconnect/internal/db"
 )
 
+const mediaRetryCooldown = 10 * time.Minute
+
+type mediaRetryResult struct {
+	directPath string
+	err        error
+}
+
 type mediaRetryWaiter struct {
 	mediaKey []byte
-	ch       chan string
+	ch       chan mediaRetryResult
+}
+
+func mediaRetryKey(chatJID, msgID string) string {
+	return chatJID + "\x00" + msgID
 }
 
 // parsePinDuration normalizes in-chat pin durations ("24h", "7d", "30d") to seconds.
@@ -256,15 +267,39 @@ func (m *Manager) applyEventResponseEvent(ctx context.Context, evt *events.Messa
 
 // handleMediaRetry decrypts a phone re-upload notification, updates SQLite, and wakes any waiting DownloadMedia call.
 func (m *Manager) handleMediaRetry(ctx context.Context, evt *events.MediaRetry) {
-	if evt == nil || evt.MessageID == "" || evt.Error != nil {
+	if evt == nil || evt.MessageID == "" {
 		return
 	}
+	chatJID := m.normalizeJID(ctx, evt.ChatID, nil)
+	rawChatJID := evt.ChatID.ToNonAD().String()
+
 	m.mu.RLock()
-	waiter := m.mediaRetryWaiters[evt.MessageID]
+	var waiter *mediaRetryWaiter
+	if m.mediaRetryWaiters != nil {
+		if chatJID != "" {
+			waiter = m.mediaRetryWaiters[mediaRetryKey(chatJID, evt.MessageID)]
+		}
+		if waiter == nil && rawChatJID != "" && rawChatJID != chatJID {
+			waiter = m.mediaRetryWaiters[mediaRetryKey(rawChatJID, evt.MessageID)]
+		}
+	}
 	m.mu.RUnlock()
 
+	wakeErr := func(err error) {
+		if waiter != nil {
+			select {
+			case waiter.ch <- mediaRetryResult{err: err}:
+			default:
+			}
+		}
+	}
+
+	if evt.Error != nil {
+		wakeErr(fmt.Errorf("phone media retry failed (code=%d)", evt.Error.Code))
+		return
+	}
+
 	var mediaKey []byte
-	chatJID := m.normalizeJID(ctx, evt.ChatID, nil)
 	if waiter != nil && len(waiter.mediaKey) > 0 {
 		mediaKey = waiter.mediaKey
 	} else if m.db != nil && chatJID != "" {
@@ -277,14 +312,24 @@ func (m *Manager) handleMediaRetry(ctx context.Context, evt *events.MediaRetry) 
 		}
 	}
 	if len(mediaKey) == 0 {
+		wakeErr(fmt.Errorf("missing media key for retry notification"))
 		return
 	}
 	notif, err := whatsmeow.DecryptMediaRetryNotification(evt, mediaKey)
-	if err != nil || notif == nil || notif.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS {
+	if err != nil || notif == nil {
+		if err == nil {
+			err = fmt.Errorf("empty media retry notification")
+		}
+		wakeErr(fmt.Errorf("decrypt media retry notification: %w", err))
+		return
+	}
+	if notif.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS {
+		wakeErr(fmt.Errorf("phone media retry rejected (%s)", notif.GetResult().String()))
 		return
 	}
 	newPath := strings.TrimSpace(notif.GetDirectPath())
 	if newPath == "" {
+		wakeErr(fmt.Errorf("media retry notification returned empty direct_path"))
 		return
 	}
 	if m.db != nil && chatJID != "" {
@@ -292,7 +337,27 @@ func (m *Manager) handleMediaRetry(ctx context.Context, evt *events.MediaRetry) 
 	}
 	if waiter != nil {
 		select {
-		case waiter.ch <- newPath:
+		case waiter.ch <- mediaRetryResult{directPath: newPath}:
+		default:
+		}
+	}
+}
+
+// handleMediaRetryError wakes any waiting media retry callers immediately if whatsmeow emits a standalone MediaRetryError.
+func (m *Manager) handleMediaRetryError(evt *events.MediaRetryError) {
+	if evt == nil {
+		return
+	}
+	err := fmt.Errorf("phone media retry failed (code=%d)", evt.Code)
+	m.mu.RLock()
+	waiters := make([]*mediaRetryWaiter, 0, len(m.mediaRetryWaiters))
+	for _, w := range m.mediaRetryWaiters {
+		waiters = append(waiters, w)
+	}
+	m.mu.RUnlock()
+	for _, w := range waiters {
+		select {
+		case w.ch <- mediaRetryResult{err: err}:
 		default:
 		}
 	}
@@ -303,30 +368,56 @@ func (m *Manager) requestMediaRetry(ctx context.Context, cli *whatsmeow.Client, 
 	if cli == nil || msg.ID == "" || len(msg.MediaKey) == 0 {
 		return "", fmt.Errorf("missing media key for retry")
 	}
-	chatJID, err := parseTargetJID(msg.ChatJID)
+	chatJID, err := parseTargetJID(m.resolveLID(msg.ChatJID))
 	if err != nil {
 		return "", err
 	}
+	canonicalChatJID := chatJID.ToNonAD().String()
+	key := mediaRetryKey(canonicalChatJID, msg.ID)
+
+	now := time.Now()
+	m.mu.Lock()
+	if m.mediaRetryAt == nil {
+		m.mediaRetryAt = make(map[string]time.Time)
+	}
+	if last, ok := m.mediaRetryAt[key]; ok && now.Sub(last) < mediaRetryCooldown {
+		m.mu.Unlock()
+		return "", fmt.Errorf("media retry for %s is on cooldown (recently requested)", msg.ID)
+	}
+	if len(m.mediaRetryAt) > 512 {
+		for k, ts := range m.mediaRetryAt {
+			if now.Sub(ts) >= mediaRetryCooldown {
+				delete(m.mediaRetryAt, k)
+			}
+		}
+		if len(m.mediaRetryAt) > 512 {
+			m.mediaRetryAt = make(map[string]time.Time)
+		}
+	}
+	m.mediaRetryAt[key] = now
+	m.mu.Unlock()
+
 	senderJID := chatJID
 	if msg.FromMe && cli.Store != nil && cli.Store.ID != nil {
 		senderJID = cli.Store.ID.ToNonAD()
 	} else if msg.SenderJID != "" {
-		if parsed, pErr := parseTargetJID(msg.SenderJID); pErr == nil {
+		if parsed, pErr := parseTargetJID(m.resolveLID(msg.SenderJID)); pErr == nil {
 			senderJID = parsed
 		}
 	}
+	senderJID = m.resolveGroupParticipantForTarget(ctx, cli, chatJID, senderJID)
 
-	w := &mediaRetryWaiter{mediaKey: msg.MediaKey, ch: make(chan string, 1)}
+	w := &mediaRetryWaiter{mediaKey: msg.MediaKey, ch: make(chan mediaRetryResult, 1)}
 	m.mu.Lock()
 	if m.mediaRetryWaiters == nil {
 		m.mediaRetryWaiters = make(map[string]*mediaRetryWaiter)
 	}
-	m.mediaRetryWaiters[msg.ID] = w
+	m.mediaRetryWaiters[key] = w
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
-		if m.mediaRetryWaiters[msg.ID] == w {
-			delete(m.mediaRetryWaiters, msg.ID)
+		if m.mediaRetryWaiters[key] == w {
+			delete(m.mediaRetryWaiters, key)
 		}
 		m.mu.Unlock()
 	}()
@@ -347,8 +438,11 @@ func (m *Manager) requestMediaRetry(ctx context.Context, cli *whatsmeow.Client, 
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	select {
-	case newPath := <-w.ch:
-		return newPath, nil
+	case res := <-w.ch:
+		if res.err != nil {
+			return "", res.err
+		}
+		return res.directPath, nil
 	case <-timer.C:
 		return "", fmt.Errorf("media retry timed out waiting for phone re-upload")
 	case <-ctx.Done():
@@ -462,21 +556,21 @@ func formatOrderDetails(od *types.OrderDetails) string {
 		return "Order details unavailable."
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Order #%s", od.ID)
+	fmt.Fprintf(&b, "Order #%s", db.RedactOTP(od.ID))
 	if !od.CreatedAt.IsZero() {
 		fmt.Fprintf(&b, " | created: %s", od.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"))
 	}
 	if od.Price.Total > 0 {
-		fmt.Fprintf(&b, " | total: %s %.2f", strings.TrimSpace(od.Price.Currency), float64(od.Price.Total)/1000.0)
+		fmt.Fprintf(&b, " | total: %s %.2f", db.RedactOTP(strings.TrimSpace(od.Price.Currency)), float64(od.Price.Total)/1000.0)
 	}
 	if od.Price.PriceStatus != "" {
-		fmt.Fprintf(&b, " (%s)", od.Price.PriceStatus)
+		fmt.Fprintf(&b, " (%s)", db.RedactOTP(od.Price.PriceStatus))
 	}
 	if len(od.Products) > 0 {
 		fmt.Fprintf(&b, "\nItems (%d):", len(od.Products))
 		for _, p := range od.Products {
-			fmt.Fprintf(&b, "\n- %dx %s (%s %.2f)", p.Quantity, p.Name, strings.TrimSpace(p.Currency), float64(p.Price)/1000.0)
+			fmt.Fprintf(&b, "\n- %dx %s (%s %.2f)", p.Quantity, db.RedactOTP(p.Name), db.RedactOTP(strings.TrimSpace(p.Currency)), float64(p.Price)/1000.0)
 		}
 	}
-	return b.String()
+	return db.RedactOTP(b.String())
 }

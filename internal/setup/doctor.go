@@ -2,6 +2,7 @@ package setup
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -110,22 +111,22 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 
 	cfg, cfgErr := LoadConfig(opts.DataDir, "")
 	if cfgErr == nil {
-		// Check SQLite file permissions (Unix) and privacy firewall state.
-		permIssues := checkDBPermissions(cfg.AppDBPath(), cfg.SessionDBPath())
+		// Check SQLite (-wal/-shm) & tokens.json file permissions (Unix) and privacy firewall state.
+		permIssues := checkDBPermissions(cfg.AppDBPath(), cfg.SessionDBPath(), cfg.TokensPath())
 		if len(permIssues) > 0 {
 			add(DoctorCheck{
 				Name:   "db_permissions",
 				Status: "warn",
 				Detail: strings.Join(permIssues, "; "),
-				Fix:    "Restart waconnect (`waconnect restart`) to auto-tighten SQLite files to 0600.",
+				Fix:    "Restart waconnect (`waconnect restart`) or run `chmod 600` to tighten SQLite/token files to 0600.",
 			})
-		} else if fileExists(cfg.AppDBPath()) || fileExists(cfg.SessionDBPath()) {
-			add(DoctorCheck{Name: "db_permissions", Status: "ok", Detail: "SQLite databases present with private permissions"})
+		} else if fileExists(cfg.AppDBPath()) || fileExists(cfg.SessionDBPath()) || fileExists(cfg.TokensPath()) {
+			add(DoctorCheck{Name: "db_permissions", Status: "ok", Detail: "SQLite databases and token files present with private permissions"})
 		}
 
 		// Read-only SQLite summary (firewall mode & synced counts) if DB exists.
 		if fileExists(cfg.AppDBPath()) {
-			if database, err := db.Open(cfg.AppDBPath()); err == nil {
+			if database, err := db.OpenReadOnly(cfg.AppDBPath()); err == nil {
 				st := database.Stats(ctx)
 				fwMode := database.FirewallMode()
 				allowed, _ := database.AllowedChats(ctx)
@@ -149,8 +150,8 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 		hCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		meta, _ := ReadDaemonMeta(cfg.DataDir)
 		baseURL := cfg.BaseURL()
-		if meta != nil && strings.TrimSpace(meta.BindAddr) != "" {
-			baseURL = "http://" + meta.BindAddr
+		if meta != nil && meta.BaseURL() != "" {
+			baseURL = meta.BaseURL()
 		}
 		h, hErr := CheckHealth(hCtx, baseURL)
 		cancel()
@@ -287,7 +288,7 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) DoctorReport {
 	}
 
 	// 6. OS autostart service.
-	if svcInfo, err := GetServiceStatus(runtime.GOOS, home, opts.Profile); err == nil {
+	if svcInfo, err := GetServiceStatus(runtime.GOOS, opts.HomeDir, opts.Profile); err == nil {
 		if svcInfo.Installed {
 			add(DoctorCheck{Name: "autostart", Status: "ok", Detail: "installed at " + svcInfo.Path})
 		} else {
@@ -306,8 +307,24 @@ func checkDBPermissions(paths ...string) []string {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	var issues []string
+	seen := make(map[string]bool, len(paths)*3)
+	expanded := make([]string, 0, len(paths)*3)
+	addPath := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		expanded = append(expanded, p)
+	}
 	for _, p := range paths {
+		addPath(p)
+		if strings.HasSuffix(strings.ToLower(p), ".db") {
+			addPath(p + "-wal")
+			addPath(p + "-shm")
+		}
+	}
+	var issues []string
+	for _, p := range expanded {
 		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
 			if perm := fi.Mode().Perm(); perm&0o077 != 0 {
 				issues = append(issues, fmt.Sprintf("%s has mode %04o (should be 0600)", filepath.Base(p), perm))
@@ -342,10 +359,59 @@ func detectLocalTTS(lookPath func(string) (string, error)) string {
 }
 
 func configMentionsServer(path, serverName string) bool {
+	serverName = strings.TrimSpace(serverName)
+	if serverName == "" {
+		return false
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return false
 	}
-	s := string(raw)
-	return strings.Contains(s, serverName) || strings.Contains(s, "waconnect")
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".json", ".jsonc":
+		var doc map[string]any
+		if json.Unmarshal(stripJSONC(raw), &doc) == nil {
+			return jsonHasServerKey(doc, serverName)
+		}
+		return false
+	case ".toml":
+		tomlKey := strings.ReplaceAll(serverName, "-", "_")
+		for _, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == fmt.Sprintf("[mcp_servers.%s]", tomlKey) ||
+				trimmed == fmt.Sprintf(`[mcp_servers.%q]`, serverName) ||
+				trimmed == fmt.Sprintf("[mcp_servers.%s]", serverName) {
+				return true
+			}
+		}
+		return false
+	case ".yaml", ".yml":
+		prefix := serverName + ":"
+		for _, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == prefix || strings.HasPrefix(trimmed, prefix+" ") {
+				return true
+			}
+		}
+		return false
+	default:
+		return strings.Contains(string(raw), `"`+serverName+`"`)
+	}
+}
+
+func jsonHasServerKey(obj map[string]any, serverName string) bool {
+	for k, v := range obj {
+		sub, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		if k == serverName {
+			return true
+		}
+		if jsonHasServerKey(sub, serverName) {
+			return true
+		}
+	}
+	return false
 }

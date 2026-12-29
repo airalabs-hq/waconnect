@@ -36,6 +36,9 @@ func (d *DB) MergeMappedLIDs(ctx context.Context) error {
 			OR EXISTS(SELECT 1 FROM poll_votes pv WHERE pv.chat_jid = lm.lid OR pv.voter_jid = lm.lid)
 			OR EXISTS(SELECT 1 FROM label_associations la WHERE la.chat_jid = lm.lid)
 			OR EXISTS(SELECT 1 FROM event_responses er WHERE er.chat_jid = lm.lid OR er.sender_jid = lm.lid)
+			OR EXISTS(SELECT 1 FROM message_receipts mr WHERE mr.chat_jid = lm.lid OR mr.reader_jid = lm.lid)
+			OR EXISTS(SELECT 1 FROM blocked_chats bc WHERE bc.jid = lm.lid)
+			OR EXISTS(SELECT 1 FROM allowed_chats ac WHERE ac.jid = lm.lid)
 			OR EXISTS(SELECT 1 FROM scheduled_messages sm WHERE sm.chat_jid = lm.lid)
 			OR EXISTS(SELECT 1 FROM auto_reply_rules ar WHERE ar.chat_jid = lm.lid)
 			OR EXISTS(SELECT 1 FROM call_recordings cr WHERE cr.chat_jid = lm.lid)
@@ -83,20 +86,22 @@ func mergeLIDIntoPNTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, now
 	var exists int
 	err := tx.QueryRowContext(ctx, `
 		SELECT 1 WHERE
-			EXISTS(SELECT 1 FROM chats WHERE jid = ?)
-			OR EXISTS(SELECT 1 FROM messages WHERE chat_jid = ? OR sender_jid = ?)
-			OR EXISTS(SELECT 1 FROM contacts WHERE jid = ?)
-			OR EXISTS(SELECT 1 FROM reactions WHERE chat_jid = ? OR sender_jid = ?)
-			OR EXISTS(SELECT 1 FROM polls WHERE chat_jid = ?)
-			OR EXISTS(SELECT 1 FROM poll_votes WHERE chat_jid = ? OR voter_jid = ?)
-			OR EXISTS(SELECT 1 FROM label_associations WHERE chat_jid = ?)
-			OR EXISTS(SELECT 1 FROM event_responses WHERE chat_jid = ? OR sender_jid = ?)
-			OR EXISTS(SELECT 1 FROM blocked_chats WHERE jid = ?)
-			OR EXISTS(SELECT 1 FROM scheduled_messages WHERE chat_jid = ?)
-			OR EXISTS(SELECT 1 FROM auto_reply_rules WHERE chat_jid = ?)
-			OR EXISTS(SELECT 1 FROM call_recordings WHERE chat_jid = ?)
-			OR EXISTS(SELECT 1 FROM statuses WHERE sender_jid = ?)
-	`, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID, lidJID).Scan(&exists)
+			EXISTS(SELECT 1 FROM chats WHERE jid = ?1)
+			OR EXISTS(SELECT 1 FROM messages WHERE chat_jid = ?1 OR sender_jid = ?1)
+			OR EXISTS(SELECT 1 FROM contacts WHERE jid = ?1)
+			OR EXISTS(SELECT 1 FROM reactions WHERE chat_jid = ?1 OR sender_jid = ?1)
+			OR EXISTS(SELECT 1 FROM polls WHERE chat_jid = ?1)
+			OR EXISTS(SELECT 1 FROM poll_votes WHERE chat_jid = ?1 OR voter_jid = ?1)
+			OR EXISTS(SELECT 1 FROM label_associations WHERE chat_jid = ?1)
+			OR EXISTS(SELECT 1 FROM event_responses WHERE chat_jid = ?1 OR sender_jid = ?1)
+			OR EXISTS(SELECT 1 FROM message_receipts WHERE chat_jid = ?1 OR reader_jid = ?1)
+			OR EXISTS(SELECT 1 FROM blocked_chats WHERE jid = ?1)
+			OR EXISTS(SELECT 1 FROM allowed_chats WHERE jid = ?1)
+			OR EXISTS(SELECT 1 FROM scheduled_messages WHERE chat_jid = ?1)
+			OR EXISTS(SELECT 1 FROM auto_reply_rules WHERE chat_jid = ?1)
+			OR EXISTS(SELECT 1 FROM call_recordings WHERE chat_jid = ?1)
+			OR EXISTS(SELECT 1 FROM statuses WHERE sender_jid = ?1)
+	`, lidJID).Scan(&exists)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -104,7 +109,8 @@ func mergeLIDIntoPNTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, now
 		return false, err
 	}
 
-	// 1. Privacy firewall propagation: if the @lid chat was blocked or allowlisted, propagate to pnJID.
+	// 1. Privacy firewall propagation: if the @lid chat was blocked or allowlisted, propagate to pnJID
+	// and delete the superseded @lid row so subsequent unblock/disallow never leaves zombie entries.
 	var lidBlocked int
 	_ = tx.QueryRowContext(ctx, `
 		SELECT 1 WHERE EXISTS(SELECT 1 FROM blocked_chats WHERE jid = ?)
@@ -115,12 +121,18 @@ func mergeLIDIntoPNTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, now
 			return false, err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM blocked_chats WHERE jid = ?`, lidJID); err != nil {
+		return false, err
+	}
 	var lidAllowed int
 	_ = tx.QueryRowContext(ctx, `SELECT 1 FROM allowed_chats WHERE jid = ? LIMIT 1`, lidJID).Scan(&lidAllowed)
 	if lidAllowed == 1 {
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO allowed_chats(jid, allowed_at) VALUES(?, ?)`, pnJID, now); err != nil {
 			return false, err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM allowed_chats WHERE jid = ?`, lidJID); err != nil {
+		return false, err
 	}
 
 	// 2. Merge chats row.
@@ -134,13 +146,13 @@ func mergeLIDIntoPNTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, now
 			chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body,
 			media_caption, media_mime, media_filename, media_direct_path, media_key,
 			media_enc_sha256, media_sha256, media_file_length, transcript, reply_to_id,
-			reply_sender, reply_preview, starred, receipt_status, pinned_until, kept
+			reply_sender, reply_preview, edited, original_body, starred, receipt_status, pinned_until, kept
 		)
 		SELECT
 			?, id, CASE WHEN sender_jid = ? THEN ? ELSE sender_jid END, sender_name, from_me, timestamp, msg_type, body,
 			media_caption, media_mime, media_filename, media_direct_path, media_key,
 			media_enc_sha256, media_sha256, media_file_length, transcript, reply_to_id,
-			reply_sender, reply_preview, starred, receipt_status, pinned_until, kept
+			reply_sender, reply_preview, edited, original_body, starred, receipt_status, pinned_until, kept
 		FROM messages WHERE chat_jid = ?
 	`, pnJID, lidJID, pnJID, lidJID); err != nil {
 		return false, err
@@ -254,6 +266,50 @@ func mergeLIDIntoPNTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, now
 		return false, err
 	}
 
+	// 8b. Merge message_receipts monotonically (preserving highest status rank & max timestamp).
+	const receiptConflictSQL = `
+		ON CONFLICT(chat_jid, msg_id, reader_jid) DO UPDATE SET
+			reader_name = CASE WHEN excluded.reader_name != '' AND excluded.reader_name NOT LIKE '%@%' AND (message_receipts.reader_name = '' OR message_receipts.reader_name LIKE '%@%') THEN excluded.reader_name ELSE message_receipts.reader_name END,
+			status = CASE WHEN (
+				CASE excluded.status
+					WHEN 'played' THEN 4
+					WHEN 'read' THEN 3
+					WHEN 'delivered' THEN 2
+					WHEN 'sent' THEN 1
+					ELSE 0
+				END
+			) > (
+				CASE message_receipts.status
+					WHEN 'played' THEN 4
+					WHEN 'read' THEN 3
+					WHEN 'delivered' THEN 2
+					WHEN 'sent' THEN 1
+					ELSE 0
+				END
+			) THEN excluded.status ELSE message_receipts.status END,
+			timestamp = CASE WHEN excluded.timestamp > message_receipts.timestamp THEN excluded.timestamp ELSE message_receipts.timestamp END
+	`
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO message_receipts(chat_jid, msg_id, reader_jid, reader_name, status, timestamp)
+		SELECT ?, msg_id, CASE WHEN reader_jid = ? THEN ? ELSE reader_jid END, reader_name, status, timestamp
+		FROM message_receipts WHERE chat_jid = ?
+	`+receiptConflictSQL, pnJID, lidJID, pnJID, lidJID); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM message_receipts WHERE chat_jid = ?`, lidJID); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO message_receipts(chat_jid, msg_id, reader_jid, reader_name, status, timestamp)
+		SELECT chat_jid, msg_id, ?, reader_name, status, timestamp
+		FROM message_receipts WHERE reader_jid = ?
+	`+receiptConflictSQL, pnJID, lidJID); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM message_receipts WHERE reader_jid = ?`, lidJID); err != nil {
+		return false, err
+	}
+
 	// 9. Re-point auxiliary tables.
 	for _, q := range []string{
 		`UPDATE scheduled_messages SET chat_jid = ? WHERE chat_jid = ?`,
@@ -272,13 +328,14 @@ func mergeLIDIntoPNTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, now
 func mergeChatRowTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, forceBlocked bool, now int64) error {
 	var lidChat Chat
 	var lGroup, lBiz, lArch, lPin, lBlk, lFromMe int
+	var lEph int64
 	err := tx.QueryRowContext(ctx, `
-		SELECT jid, name, phone, lid, is_group, is_business, unread_count, archived, pinned, muted_until, blocked, last_message_at, last_message_preview, last_message_from_me
+		SELECT jid, name, phone, lid, is_group, is_business, unread_count, archived, pinned, muted_until, blocked, last_message_at, last_message_preview, last_message_from_me, ephemeral_expiration
 		FROM chats WHERE jid = ?
 	`, lidJID).Scan(
 		&lidChat.JID, &lidChat.Name, &lidChat.Phone, &lidChat.LID,
 		&lGroup, &lBiz, &lidChat.UnreadCount, &lArch, &lPin,
-		&lidChat.MutedUntil, &lBlk, &lidChat.LastMessageAt, &lidChat.LastMessageText, &lFromMe,
+		&lidChat.MutedUntil, &lBlk, &lidChat.LastMessageAt, &lidChat.LastMessageText, &lFromMe, &lEph,
 	)
 	if err == sql.ErrNoRows {
 		// Still ensure pnJID chat records lid and blocked status if it already exists.
@@ -294,16 +351,20 @@ func mergeChatRowTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, force
 	}
 	lidChat.IsGroup, lidChat.IsBusiness, lidChat.Archived, lidChat.Pinned, lidChat.Blocked, lidChat.LastMessageFromMe =
 		lGroup != 0, lBiz != 0, lArch != 0, lPin != 0, lBlk != 0 || forceBlocked, lFromMe != 0
+	if lEph > 0 {
+		lidChat.EphemeralExpiration = uint32(lEph)
+	}
 
 	var pnChat Chat
 	var pGroup, pBiz, pArch, pPin, pBlk, pFromMe int
+	var pEph int64
 	pErr := tx.QueryRowContext(ctx, `
-		SELECT jid, name, phone, lid, is_group, is_business, unread_count, archived, pinned, muted_until, blocked, last_message_at, last_message_preview, last_message_from_me
+		SELECT jid, name, phone, lid, is_group, is_business, unread_count, archived, pinned, muted_until, blocked, last_message_at, last_message_preview, last_message_from_me, ephemeral_expiration
 		FROM chats WHERE jid = ?
 	`, pnJID).Scan(
 		&pnChat.JID, &pnChat.Name, &pnChat.Phone, &pnChat.LID,
 		&pGroup, &pBiz, &pnChat.UnreadCount, &pArch, &pPin,
-		&pnChat.MutedUntil, &pBlk, &pnChat.LastMessageAt, &pnChat.LastMessageText, &pFromMe,
+		&pnChat.MutedUntil, &pBlk, &pnChat.LastMessageAt, &pnChat.LastMessageText, &pFromMe, &pEph,
 	)
 	if pErr != nil && pErr != sql.ErrNoRows {
 		return pErr
@@ -322,6 +383,9 @@ func mergeChatRowTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, force
 	if pErr == nil {
 		pnChat.IsGroup, pnChat.IsBusiness, pnChat.Archived, pnChat.Pinned, pnChat.Blocked, pnChat.LastMessageFromMe =
 			pGroup != 0, pBiz != 0, pArch != 0, pPin != 0, pBlk != 0 || forceBlocked, pFromMe != 0
+		if pEph > 0 {
+			pnChat.EphemeralExpiration = uint32(pEph)
+		}
 
 		merged = pnChat
 		if merged.Phone == "" {
@@ -338,8 +402,13 @@ func mergeChatRowTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, force
 		merged.IsBusiness = merged.IsBusiness || lidChat.IsBusiness
 		merged.Pinned = merged.Pinned || lidChat.Pinned
 		merged.Blocked = merged.Blocked || lidChat.Blocked
-		if merged.MutedUntil == 0 {
+		if merged.MutedUntil == -1 || lidChat.MutedUntil == -1 {
+			merged.MutedUntil = -1
+		} else if lidChat.MutedUntil > merged.MutedUntil {
 			merged.MutedUntil = lidChat.MutedUntil
+		}
+		if merged.EphemeralExpiration == 0 {
+			merged.EphemeralExpiration = lidChat.EphemeralExpiration
 		}
 		if lidChat.UnreadCount > 0 {
 			merged.UnreadCount += lidChat.UnreadCount
@@ -352,8 +421,8 @@ func mergeChatRowTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, force
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO chats(jid, name, phone, lid, is_group, is_business, unread_count, archived, pinned, muted_until, blocked, last_message_at, last_message_preview, last_message_from_me, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO chats(jid, name, phone, lid, is_group, is_business, unread_count, archived, pinned, muted_until, blocked, last_message_at, last_message_preview, last_message_from_me, ephemeral_expiration, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(jid) DO UPDATE SET
 			name = excluded.name,
 			phone = excluded.phone,
@@ -368,10 +437,11 @@ func mergeChatRowTx(ctx context.Context, tx *sql.Tx, lidJID, pnJID string, force
 			last_message_at = excluded.last_message_at,
 			last_message_preview = excluded.last_message_preview,
 			last_message_from_me = excluded.last_message_from_me,
+			ephemeral_expiration = excluded.ephemeral_expiration,
 			updated_at = excluded.updated_at
 	`, merged.JID, merged.Name, merged.Phone, merged.LID, boolInt(merged.IsGroup), boolInt(merged.IsBusiness),
 		merged.UnreadCount, boolInt(merged.Archived), boolInt(merged.Pinned), merged.MutedUntil,
-		boolInt(merged.Blocked), merged.LastMessageAt, merged.LastMessageText, boolInt(merged.LastMessageFromMe), now); err != nil {
+		boolInt(merged.Blocked), merged.LastMessageAt, merged.LastMessageText, boolInt(merged.LastMessageFromMe), int64(merged.EphemeralExpiration), now); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM chats WHERE jid = ?`, lidJID)
@@ -433,12 +503,16 @@ func (d *DB) syncMergedLIDsCache(ctx context.Context, pairs []lidMergePair) {
 		u := refreshed{lid: p.lid, pn: p.pn}
 		var ch Chat
 		var isGroup, isBiz, arch, pin, blk, fromMe int
+		var eph int64
 		if d.r.QueryRowContext(ctx, `
-			SELECT jid, name, phone, lid, is_group, is_business, unread_count, archived, pinned, muted_until, blocked, last_message_at, last_message_preview, last_message_from_me
+			SELECT jid, name, phone, lid, is_group, is_business, unread_count, archived, pinned, muted_until, blocked, last_message_at, last_message_preview, last_message_from_me, ephemeral_expiration
 			FROM chats WHERE jid = ?
-		`, p.pn).Scan(&ch.JID, &ch.Name, &ch.Phone, &ch.LID, &isGroup, &isBiz, &ch.UnreadCount, &arch, &pin, &ch.MutedUntil, &blk, &ch.LastMessageAt, &ch.LastMessageText, &fromMe) == nil {
+		`, p.pn).Scan(&ch.JID, &ch.Name, &ch.Phone, &ch.LID, &isGroup, &isBiz, &ch.UnreadCount, &arch, &pin, &ch.MutedUntil, &blk, &ch.LastMessageAt, &ch.LastMessageText, &fromMe, &eph) == nil {
 			ch.IsGroup, ch.IsBusiness, ch.Archived, ch.Pinned, ch.Blocked, ch.LastMessageFromMe =
 				isGroup != 0, isBiz != 0, arch != 0, pin != 0, blk != 0, fromMe != 0
+			if eph > 0 {
+				ch.EphemeralExpiration = uint32(eph)
+			}
 			u.chat = &ch
 		}
 		var ct Contact
@@ -469,6 +543,10 @@ func (d *DB) syncMergedLIDsCache(ctx context.Context, pairs []lidMergePair) {
 		delete(d.chatsByJID, u.lid)
 		delete(d.contactsByJID, u.lid)
 		delete(d.chatsWithReactions, u.lid)
+		delete(d.blocked, u.lid)
+		delete(d.blocked, canonicalJIDKey(u.lid))
+		delete(d.allowed, u.lid)
+		delete(d.allowed, canonicalJIDKey(u.lid))
 
 		prevLID := d.msgCounts[u.lid]
 		delete(d.msgCounts, u.lid)
