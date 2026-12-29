@@ -1209,8 +1209,10 @@ func TestExportWhatsAppNativeTxtAndZip(t *testing.T) {
 	if !strings.HasPrefix(base, "WhatsApp_Chat_with_alice_") || !strings.HasSuffix(base, ".txt") {
 		t.Fatalf("unexpected whatsapp filename: %q", base)
 	}
-	if fi, err := os.Stat(waRes.Path); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 permissions on whatsapp export, got %v err=%v", fi.Mode().Perm(), err)
+	if fi, err := os.Stat(waRes.Path); err != nil {
+		t.Fatalf("stat whatsapp export: %v", err)
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on whatsapp export, got %v", fi.Mode().Perm())
 	}
 	rawTxt, err := os.ReadFile(waRes.Path)
 	if err != nil {
@@ -1271,8 +1273,10 @@ func TestExportWhatsAppNativeTxtAndZip(t *testing.T) {
 	if !strings.HasSuffix(zipRes.Path, ".zip") {
 		t.Fatalf("expected .zip extension, got %q", zipRes.Path)
 	}
-	if fi, err := os.Stat(zipRes.Path); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 permissions on zip export, got %v err=%v", fi.Mode().Perm(), err)
+	if fi, err := os.Stat(zipRes.Path); err != nil {
+		t.Fatalf("stat zip export: %v", err)
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on zip export, got %v", fi.Mode().Perm())
 	}
 
 	zr, err := zip.OpenReader(zipRes.Path)

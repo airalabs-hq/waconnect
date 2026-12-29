@@ -346,13 +346,15 @@ func TestMultiProfileMarkerNonCollisionGooseAndCodex(t *testing.T) {
 		t.Fatalf("Codex multi-profile config corrupted:\n%s", cs)
 	}
 
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
 	if r := setup.ConfigureTargetForProfile("goose", home, "/usr/local/bin/waconnect", "http://127.0.0.1:18750/mcp", "tok_work", "work", false); r.Error != "" {
 		t.Fatal(r.Error)
 	}
-	if r := setup.ConfigureTargetForProfile("goose", home, "/usr/local/bin/waconnect", "http://127.0.0.1:18742/mcp", "tok_def", "", false); r.Error != "" {
-		t.Fatal(r.Error)
+	gooseRes := setup.ConfigureTargetForProfile("goose", home, "/usr/local/bin/waconnect", "http://127.0.0.1:18742/mcp", "tok_def", "", false)
+	if gooseRes.Error != "" {
+		t.Fatal(gooseRes.Error)
 	}
-	gooseRaw, err := os.ReadFile(filepath.Join(home, ".config", "goose", "config.yaml"))
+	gooseRaw, err := os.ReadFile(gooseRes.ConfigPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +367,8 @@ func TestMultiProfileMarkerNonCollisionGooseAndCodex(t *testing.T) {
 
 func TestUpsertJSONCSupport(t *testing.T) {
 	home := t.TempDir()
-	zedPath := filepath.Join(home, ".config", "zed", "settings.json")
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	zedPath := setup.ConfigureTarget("zed", home, "/usr/local/bin/waconnect", "http://127.0.0.1:18742/mcp", "tok_jsonc", true).ConfigPath
 	if err := os.MkdirAll(filepath.Dir(zedPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
