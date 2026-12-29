@@ -128,26 +128,26 @@ Re-run the installer to overwrite the binary, then restart the local daemon. You
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
-waconnect stop && waconnect connect --agent auto
+waconnect restart --all
 ```
 
 **Windows**
 
 ```powershell
 irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
-waconnect stop; waconnect connect --agent auto
+waconnect restart --all
 ```
 
 **Homebrew / Scoop**
 
 ```bash
 brew upgrade waconnect
-waconnect stop && waconnect connect --agent auto
+waconnect restart --all
 ```
 
 ```powershell
 scoop update waconnect
-waconnect stop; waconnect connect --agent auto
+waconnect restart --all
 ```
 
 After restarting the daemon, reload MCP in your AI client so updated tool definitions load (in Antigravity reload MCP servers or start a new session, in Claude Code run `/mcp`, in Cursor toggle `whatsapp` off and on in MCP settings, and in Claude Desktop, Zed, or Codex restart the app). Verify with `waconnect version` and `waconnect status`.
@@ -255,7 +255,8 @@ One background `waconnect serve` process holds the WhatsApp connection via `what
 waconnect connect --agent auto       # Start daemon and wire installed agents
 waconnect connect --mode read_only   # Wire with read-only tools only
 waconnect status                     # Check link and sync state
-waconnect stop                       # Stop the background daemon
+waconnect restart --all              # Cleanly restart all profiles after upgrading (no re-pairing)
+waconnect stop                       # Stop the background daemon (--all for every profile)
 ```
 
 **Pairing & export**

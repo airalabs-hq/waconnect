@@ -62,6 +62,8 @@ func main() {
 		err = cmdStdio(args)
 	case "serve":
 		err = cmdServe(args)
+	case "restart":
+		err = cmdRestart(args)
 	case "stop":
 		err = cmdStop(args)
 	case "version", "-v", "--version":
@@ -95,7 +97,8 @@ Usage:
   waconnect profiles [flags]  List configured WhatsApp account profiles (--profile <name>)
   waconnect stdio [flags]     Self-healing stdio-to-HTTP MCP proxy shim
   waconnect serve [flags]     Run the background MCP + WhatsApp daemon in foreground
-  waconnect stop              Stop the background daemon
+  waconnect restart [flags]   Cleanly restart running daemon(s) in place (--profile <name>, --all)
+  waconnect stop [flags]      Stop the background daemon (--profile <name>, --all)
   waconnect version           Print version
 `, mcp.Version)
 }
@@ -519,27 +522,22 @@ func cmdPair(args []string) error {
 	return nil
 }
 
-func cmdStop(args []string) error {
-	fs := flag.NewFlagSet("stop", flag.ExitOnError)
-	dir := fs.String("dir", "", "Data directory")
-	profile := fs.String("profile", "", "Account profile name")
-	_ = fs.Parse(args)
-	dataDir, _, err := setup.ProfileDataDir(*dir, *profile)
-	if err != nil {
-		return err
-	}
+func stopProfileDir(dataDir, label string, ignoreNotRunning bool) error {
 	cfg, err := setup.LoadConfig(dataDir, "")
 	if err != nil {
 		return err
 	}
 	m, err := setup.ReadDaemonMeta(cfg.DataDir)
 	if err != nil {
+		if ignoreNotRunning {
+			return nil
+		}
 		return fmt.Errorf("no running daemon metadata at %s", cfg.MetaPath())
 	}
 	if strings.TrimSpace(m.BindAddr) != "" {
 		if h, hErr := setup.CheckHealth(context.Background(), "http://"+strings.TrimSpace(m.BindAddr)); hErr == nil && !setup.HealthMatchesDataDir(h, cfg.DataDir, true) {
 			setup.RemoveDaemonMetaIfSelf(cfg.DataDir, m.PID)
-			fmt.Printf("Cleaned up stale daemon metadata (%s is now owned by another profile)\n", m.BindAddr)
+			fmt.Printf("Cleaned up stale daemon metadata for %s (%s is now owned by another profile)\n", label, m.BindAddr)
 			return nil
 		}
 	}
@@ -565,10 +563,10 @@ func cmdStop(args []string) error {
 		if sigErr != nil {
 			if errors.Is(sigErr, os.ErrProcessDone) || errors.Is(sigErr, syscall.ESRCH) {
 				setup.RemoveDaemonMetaIfSelf(cfg.DataDir, m.PID)
-				fmt.Printf("Cleaned up stale daemon metadata (pid %d was not running)\n", m.PID)
+				fmt.Printf("Cleaned up stale daemon metadata for %s (pid %d was not running)\n", label, m.PID)
 				return nil
 			}
-			return fmt.Errorf("stop pid %d: %w", m.PID, sigErr)
+			return fmt.Errorf("stop %s pid %d: %w", label, m.PID, sigErr)
 		}
 	}
 	stopURL := cfg.BaseURL()
@@ -597,11 +595,97 @@ func cmdStop(args []string) error {
 			}
 		}
 		if !waitCleanExit(5 * time.Second) {
-			return fmt.Errorf("daemon pid %d did not release %s within 10s", m.PID, cfg.DataDir)
+			return fmt.Errorf("daemon %s pid %d did not release %s within 10s", label, m.PID, cfg.DataDir)
 		}
 	}
-	fmt.Printf("Stopped waconnect daemon (pid %d)\n", m.PID)
+	fmt.Printf("Stopped waconnect daemon [%s] (pid %d)\n", label, m.PID)
 	return nil
+}
+
+func cmdStop(args []string) error {
+	fs := flag.NewFlagSet("stop", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory")
+	profile := fs.String("profile", "", "Account profile name")
+	all := fs.Bool("all", false, "Stop all configured profiles")
+	_ = fs.Parse(args)
+	if *all {
+		list, err := setup.ListProfiles(context.Background(), *dir)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			fmt.Println("No configured profiles found.")
+			return nil
+		}
+		var errs []string
+		for _, p := range list {
+			if err := stopProfileDir(p.DataDir, p.Name, true); err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", p.Name, err))
+			}
+		}
+		if len(errs) > 0 {
+			return errors.New(strings.Join(errs, "; "))
+		}
+		return nil
+	}
+	dataDir, normProf, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	return stopProfileDir(dataDir, profileLabel(normProf), false)
+}
+
+func cmdRestart(args []string) error {
+	fs := flag.NewFlagSet("restart", flag.ExitOnError)
+	dir := fs.String("dir", "", "Data directory")
+	profile := fs.String("profile", "", "Account profile name")
+	all := fs.Bool("all", false, "Restart all configured profiles cleanly in place")
+	_ = fs.Parse(args)
+
+	exePath, _ := os.Executable()
+	ctx := context.Background()
+
+	restartOne := func(dataDir, label string) error {
+		if err := stopProfileDir(dataDir, label, true); err != nil {
+			return err
+		}
+		cfg, err := setup.LoadConfig(dataDir, "")
+		if err != nil {
+			return err
+		}
+		h, _, err := setup.EnsureDaemonRunning(ctx, cfg, exePath)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Restarted waconnect [%s] -> http://%s (v%s, paired=%v, state=%s)\n", label, cfg.BindAddr, mcp.Version, h.Paired, h.State)
+		return nil
+	}
+
+	if *all {
+		list, err := setup.ListProfiles(ctx, *dir)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			return fmt.Errorf("no configured profiles found — run `waconnect connect` first")
+		}
+		var errs []string
+		for _, p := range list {
+			if err := restartOne(p.DataDir, p.Name); err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", p.Name, err))
+			}
+		}
+		if len(errs) > 0 {
+			return errors.New(strings.Join(errs, "; "))
+		}
+		return nil
+	}
+
+	dataDir, normProf, err := setup.ProfileDataDir(*dir, *profile)
+	if err != nil {
+		return err
+	}
+	return restartOne(dataDir, profileLabel(normProf))
 }
 
 func cmdExport(args []string) error {
