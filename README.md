@@ -98,8 +98,7 @@ Open your agent and say **"Pair my WhatsApp"**, then scan the QR code from **Wha
 **Homebrew (macOS & Linux)**
 
 ```bash
-curl -fsSLO https://github.com/airalabs-hq/waconnect/releases/latest/download/waconnect.rb
-brew install --formula ./waconnect.rb
+brew install airalabs-hq/tap/waconnect
 waconnect connect --agent auto
 ```
 
@@ -142,8 +141,7 @@ waconnect stop; waconnect connect --agent auto
 **Homebrew / Scoop**
 
 ```bash
-curl -fsSLO https://github.com/airalabs-hq/waconnect/releases/latest/download/waconnect.rb
-brew reinstall --formula ./waconnect.rb
+brew upgrade waconnect
 waconnect stop && waconnect connect --agent auto
 ```
 
