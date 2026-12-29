@@ -1,0 +1,27 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.airalabs-hq/waconnect",
+  "title": "waconnect",
+  "description": "Local-first WhatsApp MCP hub with inline QR pairing, 1:1 voice/video calls, and privacy firewall.",
+  "version": "2.0.1",
+  "websiteUrl": "https://github.com/airalabs-hq/waconnect",
+  "repository": {
+    "url": "https://github.com/airalabs-hq/waconnect",
+    "source": "github",
+    "id": "1478906388"
+  },
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/airalabs-hq/waconnect/main/.github/assets/logo-light.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"],
+      "theme": "light"
+    },
+    {
+      "src": "https://raw.githubusercontent.com/airalabs-hq/waconnect/main/.github/assets/logo-dark.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"],
+      "theme": "dark"
+    }
+  ]
+}
