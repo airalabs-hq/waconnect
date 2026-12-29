@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -167,8 +168,15 @@ func TestWhisperFallbackWithoutPromptFlagOnUnknownOption(t *testing.T) {
 
 	// Fake whisper-cli that fails with "unknown option: --prompt" when --prompt is passed,
 	// and succeeds when retried without --prompt.
-	fakeBin := filepath.Join(tmpDir, "whisper-cli")
-	script := `#!/bin/sh
+	if runtime.GOOS == "windows" {
+		fakeBin := filepath.Join(tmpDir, "whisper-cli.cmd")
+		script := "@echo off\r\necho %* | findstr /C:\"--prompt\" >nul\r\nif %errorlevel%==0 (\r\n  echo error: unknown option: --prompt 1>&2\r\n  exit /b 2\r\n)\r\necho Fallback transcript without prompt flag\r\n"
+		if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		fakeBin := filepath.Join(tmpDir, "whisper-cli")
+		script := `#!/bin/sh
 for arg in "$@"; do
   if [ "$arg" = "--prompt" ]; then
     echo "error: unknown option: --prompt" >&2
@@ -177,8 +185,9 @@ for arg in "$@"; do
 done
 echo "Fallback transcript without prompt flag"
 `
-	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
+		if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	t.Setenv("WACONNECT_TRANSCRIBE_CMD", "")
