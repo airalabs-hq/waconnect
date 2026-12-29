@@ -102,14 +102,25 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	}
 
 	var wmType whatsmeow.MediaType
+	var voiceSeconds uint32
+	var voiceWaveform []byte
+	voiceConverted := false
 	switch kind {
 	case "image", "sticker":
 		wmType = whatsmeow.MediaImage
 	case "video":
 		wmType = whatsmeow.MediaVideo
 	case "audio", "voice_note":
-		if kind == "voice_note" && (ext == ".ogg" || ext == ".opus" || mimeType == "audio/ogg" || mimeType == "application/ogg") {
-			mimeType = "audio/ogg; codecs=opus"
+		if kind == "voice_note" || viewOnce {
+			vData, vMime, conv, sec, wf, vErr := prepareVoiceNoteAudio(ctx, fp, data, mimeType, ext)
+			if vErr != nil {
+				return "", vErr
+			}
+			data = vData
+			mimeType = vMime
+			voiceConverted = conv
+			voiceSeconds = sec
+			voiceWaveform = wf
 		}
 		wmType = whatsmeow.MediaAudio
 	default:
@@ -141,7 +152,11 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 		ctxInfo.MentionedJID = mentionJIDs
 	}
 	fileName := filepath.Base(fp)
+	if voiceConverted {
+		fileName = replaceExtWithOgg(fileName)
+	}
 	waMsg := buildMediaE2EMessage(kind, mimeType, fileName, caption, up, ctxInfo, viewOnce)
+	applyAudioMetadata(waMsg, voiceSeconds, voiceWaveform)
 
 	resp, err := cli.SendMessage(ctx, target, waMsg)
 	if err != nil {
@@ -155,8 +170,12 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	switch {
 	case kind == "sticker":
 		body = "[Sticker]"
+	case viewOnce && voiceSeconds > 0:
+		body = fmt.Sprintf("[view-once %s, %ds]", kind, voiceSeconds)
 	case viewOnce:
 		body = fmt.Sprintf("[view-once %s]", kind)
+	case voiceSeconds > 0:
+		body = fmt.Sprintf("[%s, %ds]", kind, voiceSeconds)
 	}
 	_ = m.db.UpsertMessage(ctx, db.Message{
 		ChatJID: target.ToNonAD().String(), ID: resp.ID,

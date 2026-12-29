@@ -425,6 +425,28 @@ type stubAudioSource struct {
 func (s *stubAudioSource) ReadFrame() ([]float32, error) { return s.frame, nil }
 func (s *stubAudioSource) Close() error                   { return nil }
 
+func TestBuildWindowsTTSCommandEnvIsolation(t *testing.T) {
+	tricky := `Hello $(calc); "quoted" 'single' $env:PATH`
+	cmd := buildWindowsTTSCommand(context.Background(), "powershell.exe", `C:\temp\out.wav`, tricky)
+	for _, arg := range cmd.Args {
+		if strings.Contains(arg, "calc") || strings.Contains(arg, `C:\temp\out.wav`) {
+			t.Fatalf("user text or path must never be interpolated into PowerShell command arg: %q", arg)
+		}
+	}
+	foundOut, foundText := false, false
+	for _, env := range cmd.Env {
+		if env == `WACONNECT_TTS_OUT=C:\temp\out.wav` {
+			foundOut = true
+		}
+		if env == "WACONNECT_TTS_TEXT="+tricky {
+			foundText = true
+		}
+	}
+	if !foundOut || !foundText {
+		t.Fatalf("expected env vars WACONNECT_TTS_OUT and WACONNECT_TTS_TEXT set cleanly (out=%v text=%v)", foundOut, foundText)
+	}
+}
+
 func TestSynthesizeSpeechTo16kWAV(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("native macOS say TTS test only runs on darwin")

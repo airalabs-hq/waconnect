@@ -101,6 +101,8 @@ type Message struct {
 	MediaFileLength uint64 `json:"media_file_length,omitempty"`
 	Transcript      string `json:"transcript,omitempty"`
 	ReplyToID       string `json:"reply_to_id,omitempty"`
+	ReplySender     string `json:"reply_sender,omitempty"`
+	ReplyPreview    string `json:"reply_preview,omitempty"`
 	Starred         bool   `json:"starred,omitempty"`
 	ReceiptStatus   string `json:"receipt_status,omitempty"`
 	PinnedUntil     int64  `json:"pinned_until,omitempty"`
@@ -382,6 +384,10 @@ func Open(dbPath string) (*DB, error) {
 		return nil, err
 	}
 	ChmodSQLiteFiles(dbPath)
+	if err := d.MergeMappedLIDs(context.Background()); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
 	if err := d.BackfillChatNames(context.Background()); err != nil {
 		_ = d.Close()
 		return nil, err
@@ -399,7 +405,7 @@ func Open(dbPath string) (*DB, error) {
 
 func (d *DB) prepareHotStatements(ctx context.Context) error {
 	var err error
-	const msgCols = `chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id, starred, receipt_status, pinned_until, kept`
+	const msgCols = `chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id, reply_sender, reply_preview, starred, receipt_status, pinned_until, kept`
 	if d.stmtReadThread, err = d.r.PrepareContext(ctx, `SELECT `+msgCols+` FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC, id DESC LIMIT ?`); err != nil {
 		return err
 	}
@@ -449,7 +455,7 @@ func (d *DB) Close() error {
 func (d *DB) migrate(ctx context.Context) error {
 	var userVer int
 	_ = d.w.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVer)
-	if userVer >= 12 {
+	if userVer >= 13 {
 		return nil
 	}
 
@@ -622,10 +628,15 @@ func (d *DB) migrate(ctx context.Context) error {
 		`INSERT OR IGNORE INTO blocked_chats(jid, blocked_at)
 		 SELECT jid, updated_at FROM chats WHERE blocked = 1;`,
 		`CREATE INDEX IF NOT EXISTS idx_call_rec_chat_ts ON call_recordings(chat_jid, started_at DESC);`,
-		`PRAGMA user_version = 12;`,
 	}
 
-	if userVer >= 2 && userVer <= 11 {
+	v13QuotedReplyContext := []string{
+		`ALTER TABLE messages ADD COLUMN reply_sender TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE messages ADD COLUMN reply_preview TEXT NOT NULL DEFAULT '';`,
+		`PRAGMA user_version = 13;`,
+	}
+
+	if userVer >= 2 && userVer <= 12 {
 		var alters []string
 		if userVer == 2 {
 			alters = append(alters,
@@ -660,16 +671,19 @@ func (d *DB) migrate(ctx context.Context) error {
 		if userVer <= 10 {
 			alters = append(alters, v11ParityAndCalls...)
 		}
-		alters = append(alters, v12FirewallPersistence...)
+		if userVer <= 11 {
+			alters = append(alters, v12FirewallPersistence...)
+		}
+		alters = append(alters, v13QuotedReplyContext...)
 		for _, s := range alters {
 			if _, err := tx.ExecContext(ctx, s); err != nil {
 				if !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-					return fmt.Errorf("migrate v12: %w\nSQL: %s", err, s)
+					return fmt.Errorf("migrate v13: %w\nSQL: %s", err, s)
 				}
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("migrate v12 commit: %w", err)
+			return fmt.Errorf("migrate v13 commit: %w", err)
 		}
 		_, _ = d.w.ExecContext(ctx, `PRAGMA optimize;`)
 		return nil
@@ -716,6 +730,8 @@ func (d *DB) migrate(ctx context.Context) error {
 			media_file_length INTEGER NOT NULL DEFAULT 0,
 			transcript TEXT NOT NULL DEFAULT '',
 			reply_to_id TEXT NOT NULL DEFAULT '',
+			reply_sender TEXT NOT NULL DEFAULT '',
+			reply_preview TEXT NOT NULL DEFAULT '',
 			starred INTEGER NOT NULL DEFAULT 0,
 			receipt_status TEXT NOT NULL DEFAULT '',
 			pinned_until INTEGER NOT NULL DEFAULT 0,
@@ -902,7 +918,7 @@ func (d *DB) migrate(ctx context.Context) error {
 		);`,
 		`INSERT OR IGNORE INTO blocked_chats(jid, blocked_at)
 		 SELECT jid, updated_at FROM chats WHERE blocked = 1;`,
-		`PRAGMA user_version = 12;`,
+		`PRAGMA user_version = 13;`,
 	}
 	for _, s := range stmts {
 		if _, err := tx.ExecContext(ctx, s); err != nil {
@@ -1731,6 +1747,8 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 
 	now := time.Now().Unix()
 
+	var mergedLIDs []lidMergePair
+	var batchLIDMap map[string]string
 	if len(b.LIDs) > 0 {
 		stmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO lid_map(lid, phone_jid, updated_at) VALUES(?, ?, ?)
@@ -1739,6 +1757,26 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 		if err != nil {
 			return err
 		}
+		var candidateMerges []lidMergePair
+		seenMerge := make(map[string]bool)
+		batchLIDMap = make(map[string]string, len(b.LIDs))
+		d.mu.RLock()
+		for _, pair := range b.LIDs {
+			lid, pn := strings.TrimSpace(pair[0]), strings.TrimSpace(pair[1])
+			if lid != "" && pn != "" {
+				batchLIDMap[lid] = pn
+				if isMergeableLIDPair(lid, pn) && !seenMerge[lid] {
+					_, hasChat := d.chatsByJID[lid]
+					_, hasContact := d.contactsByJID[lid]
+					_, hasMsgs := d.msgCounts[lid]
+					if hasChat || hasContact || hasMsgs || d.lids[lid] != pn || d.blocked[canonicalJIDKey(lid)] {
+						seenMerge[lid] = true
+						candidateMerges = append(candidateMerges, lidMergePair{lid: lid, pn: pn})
+					}
+				}
+			}
+		}
+		d.mu.RUnlock()
 		for _, pair := range b.LIDs {
 			lid, pn := strings.TrimSpace(pair[0]), strings.TrimSpace(pair[1])
 			if lid != "" && pn != "" {
@@ -1749,6 +1787,67 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 			}
 		}
 		_ = stmt.Close()
+		for _, p := range candidateMerges {
+			merged, mErr := mergeLIDIntoPNTx(ctx, tx, p.lid, p.pn, now)
+			if mErr != nil {
+				return mErr
+			}
+			if merged {
+				mergedLIDs = append(mergedLIDs, p)
+			}
+		}
+	}
+	resolveBatchJID := func(j string) string {
+		j = strings.TrimSpace(j)
+		if j == "" {
+			return ""
+		}
+		if batchLIDMap != nil {
+			if pn := batchLIDMap[j]; pn != "" {
+				return pn
+			}
+		}
+		return j
+	}
+	if len(batchLIDMap) > 0 {
+		for i := range b.Chats {
+			if pn := resolveBatchJID(b.Chats[i].JID); pn != b.Chats[i].JID {
+				if b.Chats[i].LID == "" {
+					b.Chats[i].LID = b.Chats[i].JID
+				}
+				b.Chats[i].JID = pn
+				if b.Chats[i].Phone == "" {
+					b.Chats[i].Phone = phoneFromJID(pn)
+				}
+			}
+		}
+		for i := range b.Messages {
+			b.Messages[i].ChatJID = resolveBatchJID(b.Messages[i].ChatJID)
+			b.Messages[i].SenderJID = resolveBatchJID(b.Messages[i].SenderJID)
+		}
+		for i := range b.Contacts {
+			if pn := resolveBatchJID(b.Contacts[i].JID); pn != b.Contacts[i].JID {
+				if b.Contacts[i].LID == "" {
+					b.Contacts[i].LID = b.Contacts[i].JID
+				}
+				b.Contacts[i].JID = pn
+				if b.Contacts[i].Phone == "" {
+					b.Contacts[i].Phone = phoneFromJID(pn)
+				}
+			}
+		}
+		for i := range b.Polls {
+			b.Polls[i].ChatJID = resolveBatchJID(b.Polls[i].ChatJID)
+			b.Polls[i].CreatorJID = resolveBatchJID(b.Polls[i].CreatorJID)
+		}
+		for i := range b.PollVotes {
+			b.PollVotes[i].ChatJID = resolveBatchJID(b.PollVotes[i].ChatJID)
+			b.PollVotes[i].VoterJID = resolveBatchJID(b.PollVotes[i].VoterJID)
+		}
+		for i := range b.Reactions {
+			b.Reactions[i].ChatJID = resolveBatchJID(b.Reactions[i].ChatJID)
+			b.Reactions[i].SenderJID = resolveBatchJID(b.Reactions[i].SenderJID)
+		}
 	}
 
 	if len(b.Chats) > 0 {
@@ -1800,8 +1899,8 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 	unreadResetByChat := make(map[string]bool)
 	if len(b.Messages) > 0 {
 		mStmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO messages(chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, media_direct_path, media_key, media_enc_sha256, media_sha256, media_file_length, transcript, reply_to_id, starred, receipt_status)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO messages(chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime, media_filename, media_direct_path, media_key, media_enc_sha256, media_sha256, media_file_length, transcript, reply_to_id, reply_sender, reply_preview, starred, receipt_status)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(chat_jid, id) DO UPDATE SET
 				sender_name = CASE WHEN excluded.sender_name != '' AND excluded.sender_name NOT LIKE '%@%' THEN excluded.sender_name ELSE messages.sender_name END,
 				body = CASE WHEN excluded.body != '' THEN excluded.body ELSE messages.body END,
@@ -1812,6 +1911,8 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 				media_sha256 = CASE WHEN excluded.media_sha256 IS NOT NULL AND length(excluded.media_sha256) > 0 THEN excluded.media_sha256 ELSE messages.media_sha256 END,
 				media_file_length = CASE WHEN excluded.media_file_length > 0 THEN excluded.media_file_length ELSE messages.media_file_length END,
 				transcript = CASE WHEN excluded.transcript != '' THEN excluded.transcript ELSE messages.transcript END,
+				reply_sender = CASE WHEN excluded.reply_sender != '' THEN excluded.reply_sender ELSE messages.reply_sender END,
+				reply_preview = CASE WHEN excluded.reply_preview != '' THEN excluded.reply_preview ELSE messages.reply_preview END,
 				starred = CASE WHEN excluded.starred != 0 THEN 1 ELSE messages.starred END,
 				receipt_status = CASE WHEN excluded.receipt_status != '' AND messages.receipt_status = '' THEN excluded.receipt_status ELSE messages.receipt_status END
 		`)
@@ -1862,7 +1963,7 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 			if _, err := mStmt.ExecContext(ctx, m.ChatJID, m.ID, m.SenderJID, m.SenderName, boolInt(m.FromMe),
 				m.Timestamp, m.MsgType, m.Body, m.MediaCaption, m.MediaMime, m.MediaFilename,
 				m.MediaDirectPath, m.MediaKey, m.MediaEncSHA256, m.MediaSHA256, int64(m.MediaFileLength),
-				m.Transcript, m.ReplyToID, boolInt(m.Starred), receiptSt); err != nil {
+				m.Transcript, m.ReplyToID, m.ReplySender, m.ReplyPreview, boolInt(m.Starred), receiptSt); err != nil {
 				if existsStmt != nil {
 					_ = existsStmt.Close()
 				}
@@ -2250,6 +2351,9 @@ func (d *DB) UpsertBatch(ctx context.Context, b Batch) error {
 	}
 	d.rebuildDirIndexLocked()
 	d.mu.Unlock()
+	if len(mergedLIDs) > 0 {
+		d.syncMergedLIDsCache(ctx, mergedLIDs)
+	}
 	return nil
 }
 
@@ -2363,7 +2467,7 @@ func (d *DB) GetMessage(ctx context.Context, chatJID, msgID string) (*Message, e
 		SELECT chat_jid, id, sender_jid, sender_name, from_me, timestamp, msg_type, body,
 		       media_caption, media_mime, media_filename, media_direct_path, media_key,
 		       media_enc_sha256, media_sha256, media_file_length, transcript, reply_to_id,
-		       starred, receipt_status, pinned_until, kept
+		       reply_sender, reply_preview, starred, receipt_status, pinned_until, kept
 		FROM messages WHERE chat_jid = ? AND id = ? LIMIT 1
 	`, resolved, strings.TrimSpace(msgID))
 	var m Message
@@ -2372,7 +2476,7 @@ func (d *DB) GetMessage(ctx context.Context, chatJID, msgID string) (*Message, e
 	if err := row.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
 		&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename,
 		&m.MediaDirectPath, &m.MediaKey, &m.MediaEncSHA256, &m.MediaSHA256, &fileLen,
-		&m.Transcript, &m.ReplyToID, &starred, &m.ReceiptStatus, &m.PinnedUntil, &kept); err != nil {
+		&m.Transcript, &m.ReplyToID, &m.ReplySender, &m.ReplyPreview, &starred, &m.ReceiptStatus, &m.PinnedUntil, &kept); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
@@ -3203,7 +3307,7 @@ func (d *DB) ReadThread(ctx context.Context, chatJID string, limit int, afterTS,
 		args := []any{resolved}
 		query := `
 			SELECT chat_jid, id, sender_jid, sender_name, from_me, timestamp,
-			       msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id, starred, receipt_status, pinned_until, kept
+			       msg_type, body, media_caption, media_mime, media_filename, transcript, reply_to_id, reply_sender, reply_preview, starred, receipt_status, pinned_until, kept
 			FROM messages
 			WHERE chat_jid = ?
 		`
@@ -3228,8 +3332,14 @@ func (d *DB) ReadThread(ctx context.Context, chatJID string, limit int, afterTS,
 	return rev, nil
 }
 
-// ReplyPreviews batch-fetches short redacted previews for quoted reply IDs in 1 primary-key query.
-func (d *DB) ReplyPreviews(ctx context.Context, chatJID string, ids []string) map[string]string {
+// ReplyPreviewEntry holds the resolved author and short redacted preview of a quoted message.
+type ReplyPreviewEntry struct {
+	Sender string
+	Text   string
+}
+
+// ReplyContexts batch-fetches resolved sender names and short redacted previews for quoted reply IDs.
+func (d *DB) ReplyContexts(ctx context.Context, chatJID string, ids []string) map[string]ReplyPreviewEntry {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -3253,7 +3363,7 @@ func (d *DB) ReplyPreviews(ctx context.Context, chatJID string, ids []string) ma
 		return nil
 	}
 	rows, err := d.r.QueryContext(ctx, fmt.Sprintf(`
-		SELECT id, msg_type, body, media_caption, media_filename, transcript
+		SELECT id, sender_jid, sender_name, from_me, msg_type, body, media_caption, media_filename, transcript
 		FROM messages
 		WHERE chat_jid = ? AND id IN (%s)
 	`, strings.Join(placeholders, ",")), args...)
@@ -3261,18 +3371,39 @@ func (d *DB) ReplyPreviews(ctx context.Context, chatJID string, ids []string) ma
 		return nil
 	}
 	defer rows.Close()
-	out := make(map[string]string, len(ids))
+	out := make(map[string]ReplyPreviewEntry, len(ids))
 	for rows.Next() {
 		var m Message
-		if err := rows.Scan(&m.ID, &m.MsgType, &m.Body, &m.MediaCaption, &m.MediaFilename, &m.Transcript); err == nil {
+		var fromMe int
+		if err := rows.Scan(&m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.MsgType, &m.Body, &m.MediaCaption, &m.MediaFilename, &m.Transcript); err == nil {
+			m.ChatJID = resolved
+			m.FromMe = fromMe != 0
+			d.resolveMessageDisplay(&m)
 			redactMessage(&m)
 			prev := messagePreview(m)
 			r := []rune(prev)
 			if len(r) > 60 {
 				prev = string(r[:60]) + "..."
 			}
-			out[m.ID] = prev
+			sender := m.SenderName
+			if m.FromMe {
+				sender = "Me"
+			}
+			out[m.ID] = ReplyPreviewEntry{Sender: sender, Text: prev}
 		}
+	}
+	return out
+}
+
+// ReplyPreviews batch-fetches short redacted previews for quoted reply IDs in 1 primary-key query.
+func (d *DB) ReplyPreviews(ctx context.Context, chatJID string, ids []string) map[string]string {
+	ctxs := d.ReplyContexts(ctx, chatJID, ids)
+	if len(ctxs) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(ctxs))
+	for id, entry := range ctxs {
+		out[id] = entry.Text
 	}
 	return out
 }
@@ -3921,7 +4052,7 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 
 	sqlStr := fmt.Sprintf(`
 		SELECT m.chat_jid, m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
-		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id, m.starred, m.receipt_status, m.pinned_until, m.kept
+		       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id, m.reply_sender, m.reply_preview, m.starred, m.receipt_status, m.pinned_until, m.kept
 		FROM messages m
 		%s
 		%s
@@ -3948,7 +4079,7 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 		likeArgs = append(likeArgs, fetchLimit)
 		fallbackSQL := fmt.Sprintf(`
 			SELECT m.chat_jid, m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
-			       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id, m.starred, m.receipt_status, m.pinned_until, m.kept
+			       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id, m.reply_sender, m.reply_preview, m.starred, m.receipt_status, m.pinned_until, m.kept
 			FROM messages m
 			WHERE %s ORDER BY m.timestamp DESC LIMIT ?
 		`, strings.Join(conds, " AND "))
@@ -4178,7 +4309,7 @@ func (d *DB) scanNoJoinRows(rows *sql.Rows) ([]Message, error) {
 		var m Message
 		var fromMe, starred, kept int
 		if err := rows.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
-			&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID, &starred, &m.ReceiptStatus, &m.PinnedUntil, &kept); err != nil {
+			&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID, &m.ReplySender, &m.ReplyPreview, &starred, &m.ReceiptStatus, &m.PinnedUntil, &kept); err != nil {
 			return nil, err
 		}
 		m.FromMe = fromMe != 0
@@ -4203,6 +4334,9 @@ func redactMessage(m *Message) {
 	m.Body = RedactOTP(m.Body)
 	m.MediaCaption = RedactOTP(m.MediaCaption)
 	m.Transcript = RedactOTP(m.Transcript)
+	if m.ReplyPreview != "" {
+		m.ReplyPreview = RedactOTP(m.ReplyPreview)
+	}
 }
 
 func (c Contact) DisplayName() string {

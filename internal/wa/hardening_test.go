@@ -13,6 +13,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -300,5 +301,243 @@ func TestNonLogoutEventsPreserveSession(t *testing.T) {
 		if !cliStillAlive {
 			t.Fatalf("%s: must not wipe client or sessionDB on non-logout event", tc.name)
 		}
+	}
+}
+
+type fakeReconnectClient struct {
+	connected    bool
+	presenceErr  error
+	connectErr   error
+	connectCalls int
+	resetCalls   int
+	probeCalls   int
+}
+
+func (f *fakeReconnectClient) IsConnected() bool { return f.connected }
+func (f *fakeReconnectClient) Connect() error {
+	f.connectCalls++
+	if f.connectErr == nil {
+		f.connected = true
+	}
+	return f.connectErr
+}
+func (f *fakeReconnectClient) ResetConnection() { f.resetCalls++ }
+func (f *fakeReconnectClient) SendPresence(_ context.Context, _ types.Presence) error {
+	f.probeCalls++
+	return f.presenceErr
+}
+
+func TestReconnectWatchdogAndBackoffCap(t *testing.T) {
+	ctx := context.Background()
+	mgr := NewManager("", nil, nil)
+	defer mgr.Close()
+
+	// 1. Terminal state classification.
+	for _, st := range []string{"client_outdated", "stream_replaced", "temp_banned", "logged_out", "pairing"} {
+		if !isTerminalWAState(st, 0) {
+			t.Fatalf("expected %q to be terminal", st)
+		}
+	}
+	if !isTerminalWAState("connect_failed", events.ConnectFailureClientOutdated) {
+		t.Fatal("expected connect_failed(405) to be terminal")
+	}
+	if !isTerminalWAState("connect_failed", events.ConnectFailureLoggedOut) {
+		t.Fatal("expected connect_failed(401) to be terminal")
+	}
+	if isTerminalWAState("connect_failed", events.ConnectFailureServiceUnavailable) {
+		t.Fatal("expected connect_failed(503) to be retryable")
+	}
+	if isTerminalWAState("disconnected", 0) || isTerminalWAState("error", 0) {
+		t.Fatal("expected disconnected/error to be retryable")
+	}
+
+	now := time.Now()
+	staleSince := now.Add(-2 * time.Minute)
+	recentSince := now.Add(-10 * time.Second)
+
+	// 2. Sleep/wake wall-clock jump on healthy connected socket probes without resetting.
+	healthy := &fakeReconnectClient{connected: true}
+	if got := mgr.evaluateReconnectTick(ctx, healthy, true, "connected", 0, time.Time{}, now, true); got != reconnectActionProbeOK {
+		t.Fatalf("expected probe OK on healthy wake socket, got %v", got)
+	}
+	if healthy.probeCalls != 1 || healthy.resetCalls != 0 {
+		t.Fatalf("expected 1 probe and 0 resets, got probe=%d reset=%d", healthy.probeCalls, healthy.resetCalls)
+	}
+
+	// 3. Sleep/wake jump on half-open dead socket resets connection immediately.
+	halfOpen := &fakeReconnectClient{connected: true, presenceErr: errors.New("i/o timeout")}
+	if got := mgr.evaluateReconnectTick(ctx, halfOpen, true, "connected", 0, time.Time{}, now, true); got != reconnectActionReset {
+		t.Fatalf("expected reset on dead wake socket, got %v", got)
+	}
+	if halfOpen.probeCalls != 1 || halfOpen.resetCalls != 1 {
+		t.Fatalf("expected 1 probe and 1 reset, got probe=%d reset=%d", halfOpen.probeCalls, halfOpen.resetCalls)
+	}
+
+	// 4. Recent disconnect respects grace period so whatsmeow native loop runs first.
+	recent := &fakeReconnectClient{connected: false}
+	if got := mgr.evaluateReconnectTick(ctx, recent, true, "disconnected", 0, recentSince, now, false); got != reconnectActionNone {
+		t.Fatalf("expected grace-period noop, got %v", got)
+	}
+
+	// 5. Prolonged disconnect or boot-while-offline error triggers reconnect.
+	stuck := &fakeReconnectClient{connected: false}
+	if got := mgr.evaluateReconnectTick(ctx, stuck, true, "error", 0, staleSince, now, false); got != reconnectActionConnect {
+		t.Fatalf("expected reconnect on stuck error state, got %v", got)
+	}
+	if stuck.connectCalls != 1 {
+		t.Fatalf("expected 1 Connect call, got %d", stuck.connectCalls)
+	}
+
+	// 6. Terminal states NEVER get reconnected by watchdog.
+	blocked := &fakeReconnectClient{connected: false}
+	if got := mgr.evaluateReconnectTick(ctx, blocked, true, "client_outdated", 0, staleSince, now, false); got != reconnectActionNone {
+		t.Fatalf("expected noop for client_outdated, got %v", got)
+	}
+	if blocked.connectCalls != 0 {
+		t.Fatalf("must not reconnect client_outdated")
+	}
+
+	// 7. AutoReconnectHook caps AutoReconnectErrors at maxAutoReconnectErrors and halts on terminal state.
+	cli := &whatsmeow.Client{AutoReconnectErrors: 99}
+	mgr.mu.Lock()
+	mgr.client = cli
+	mgr.state = "disconnected"
+	mgr.mu.Unlock()
+	hook := mgr.makeAutoReconnectHook(cli)
+	if !hook(errors.New("dial tcp: no route to host")) {
+		t.Fatal("expected AutoReconnectHook to continue on transient error")
+	}
+	if cli.AutoReconnectErrors != maxAutoReconnectErrors {
+		t.Fatalf("expected AutoReconnectErrors capped at %d, got %d", maxAutoReconnectErrors, cli.AutoReconnectErrors)
+	}
+	mgr.mu.Lock()
+	mgr.state = "stream_replaced"
+	mgr.mu.Unlock()
+	if hook(errors.New("replaced")) {
+		t.Fatal("expected AutoReconnectHook to halt on stream_replaced")
+	}
+	mgr.mu.Lock()
+	mgr.client = nil
+	mgr.mu.Unlock()
+}
+
+func TestPtvVideoNoteRichFallbacksAndUnknownPlaceholder(t *testing.T) {
+	// 1. Circular video note (PtvMessage) preserves video type, duration, caption, and media pointer.
+	ptv := &waE2E.Message{
+		PtvMessage: &waE2E.VideoMessage{
+			Seconds:    proto.Uint32(14),
+			Caption:    proto.String("quick update"),
+			Mimetype:   proto.String("video/mp4"),
+			DirectPath: proto.String("/v/ptv123"),
+			FileLength: proto.Uint64(42000),
+		},
+	}
+	mt, body, capTxt, mime, _, _, mm, skip := extractContent(ptv)
+	if skip || mt != "video" || body != "[video note, 14s]" || capTxt != "quick update" || mime != "video/mp4" || mm.directPath != "/v/ptv123" {
+		t.Fatalf("unexpected PtvMessage parse: mt=%q body=%q cap=%q mime=%q mm=%+v skip=%v", mt, body, capTxt, mime, mm, skip)
+	}
+
+	// 2. Newer FutureProofMessage wrappers (SpoilerMessage / BotForwardedMessage) unwrap cleanly.
+	spoiler := &waE2E.Message{
+		SpoilerMessage: &waE2E.FutureProofMessage{
+			Message: &waE2E.Message{Conversation: proto.String("hidden surprise")},
+		},
+	}
+	mt, body, _, _, _, _, _, skip = extractContent(spoiler)
+	if skip || mt != "text" || body != "hidden surprise" {
+		t.Fatalf("unexpected SpoilerMessage unwrap: mt=%q body=%q skip=%v", mt, body, skip)
+	}
+
+	// 3. Payment request & sticker pack produce clean readable bodies.
+	pay := &waE2E.Message{
+		RequestPaymentMessage: &waE2E.RequestPaymentMessage{
+			CurrencyCodeIso4217: proto.String("INR"),
+			Amount1000:          proto.Uint64(250000),
+			NoteMessage:         &waE2E.Message{Conversation: proto.String("Dinner split")},
+		},
+	}
+	mt, body, _, _, _, _, _, skip = extractContent(pay)
+	if skip || mt != "template" || body != "[Payment request: INR 250.00 | Dinner split]" {
+		t.Fatalf("unexpected RequestPaymentMessage parse: mt=%q body=%q skip=%v", mt, body, skip)
+	}
+
+	// 4. Unrecognized user-visible message type becomes a placeholder instead of silently vanishing.
+	unknown := &waE2E.Message{
+		MusicMessage: &waE2E.MusicMessage{},
+	}
+	mt, body, _, _, _, _, _, skip = extractContent(unknown)
+	if skip || mt != "unsupported" || body != "[Unsupported message: music]" {
+		t.Fatalf("expected unsupported placeholder for MusicMessage, got mt=%q body=%q skip=%v", mt, body, skip)
+	}
+
+	// 5. Pure protocol/crypto/album noise stays skipped.
+	for _, noise := range []*waE2E.Message{
+		{SenderKeyDistributionMessage: &waE2E.SenderKeyDistributionMessage{GroupID: proto.String("123@g.us")}},
+		{MessageContextInfo: &waE2E.MessageContextInfo{}},
+		{AlbumMessage: &waE2E.AlbumMessage{ExpectedImageCount: proto.Uint32(3)}},
+		{ProtocolMessage: &waE2E.ProtocolMessage{}},
+	} {
+		if _, _, _, _, _, _, _, s := extractContent(noise); !s {
+			t.Fatalf("expected non-content message %v to remain skipped", noise)
+		}
+	}
+}
+
+func TestExtractQuotedFallbackAttributionAndPreview(t *testing.T) {
+	ctx := context.Background()
+	appDB, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = appDB.Close() }()
+
+	if err := appDB.UpsertContact(ctx, db.Contact{
+		JID:      "919876543210@s.whatsapp.net",
+		FullName: "Priya",
+	}); err != nil {
+		t.Fatalf("upsert contact: %v", err)
+	}
+	mgr := NewManager("", appDB, nil)
+	defer mgr.Close()
+
+	replyMsg := &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String("Sounds great!"),
+			ContextInfo: &waE2E.ContextInfo{
+				StanzaID:    proto.String("old-msg-42"),
+				Participant: proto.String("919876543210@s.whatsapp.net"),
+				QuotedMessage: &waE2E.Message{
+					DocumentMessage: &waE2E.DocumentMessage{
+						FileName: proto.String("budget_2027.pdf"),
+						Caption:  proto.String("Updated numbers"),
+					},
+				},
+			},
+		},
+	}
+
+	part, prev := extractQuotedFallback(replyMsg)
+	if part != "919876543210@s.whatsapp.net" || prev != "[document: budget_2027.pdf] Updated numbers" {
+		t.Fatalf("unexpected quoted fallback: part=%q prev=%q", part, prev)
+	}
+
+	evt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:   types.NewJID("120363000000000011", types.GroupServer),
+				Sender: types.NewJID("919111222333", types.DefaultUserServer),
+			},
+			ID:        "reply-99",
+			Timestamp: time.Now(),
+			PushName:  "Arjun",
+		},
+		Message: replyMsg,
+	}
+	parsed, _ := mgr.parseEventMsg(ctx, evt)
+	if parsed == nil {
+		t.Fatal("expected parsed reply message")
+	}
+	if parsed.ReplyToID != "old-msg-42" || parsed.ReplySender != "Priya" || parsed.ReplyPreview != "[document: budget_2027.pdf] Updated numbers" {
+		t.Fatalf("unexpected parsed reply metadata: id=%q sender=%q preview=%q", parsed.ReplyToID, parsed.ReplySender, parsed.ReplyPreview)
 	}
 }

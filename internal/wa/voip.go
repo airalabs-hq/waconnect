@@ -1718,7 +1718,8 @@ func transcodeAudioTo16kWAV(ctx context.Context, inPath, outDir string) (string,
 }
 
 // synthesizeSpeechTo16kWAV renders text to a 16 kHz mono WAV via WACONNECT_TTS_CMD,
-// macOS `say`, or Linux `espeak-ng`/`espeak` (strictly via exec.Command argv, zero shell).
+// macOS `say`, Windows built-in `System.Speech`, or Linux `espeak-ng`/`espeak`
+// (strictly via exec.Command argv + env vars, zero shell interpolation).
 func synthesizeSpeechTo16kWAV(ctx context.Context, text, outDir string) (string, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -1774,6 +1775,19 @@ func synthesizeSpeechTo16kWAV(ctx context.Context, text, outDir string) (string,
 		}
 	}
 
+	if runtime.GOOS == "windows" {
+		for _, psBin := range []string{"powershell.exe", "powershell"} {
+			if psPath, err := exec.LookPath(psBin); err == nil {
+				cmd := buildWindowsTTSCommand(tCtx, psPath, outPath, text)
+				if err := cmd.Run(); err != nil {
+					_ = os.Remove(outPath)
+					return "", fmt.Errorf("Windows System.Speech TTS failed: %w", err)
+				}
+				return outPath, nil
+			}
+		}
+	}
+
 	for _, bin := range []string{"espeak-ng", "espeak"} {
 		if p, err := exec.LookPath(bin); err == nil {
 			cmd := exec.CommandContext(tCtx, p, "-w", outPath, "--", text)
@@ -1786,7 +1800,26 @@ func synthesizeSpeechTo16kWAV(ctx context.Context, text, outDir string) (string,
 	}
 
 	_ = os.Remove(outPath)
-	return "", fmt.Errorf("no local TTS engine found (install espeak-ng on Linux, use macOS built-in say, or set WACONNECT_TTS_CMD)")
+	return "", fmt.Errorf("no local TTS engine found (use macOS say, Windows built-in PowerShell System.Speech, Linux espeak-ng, or set WACONNECT_TTS_CMD)")
+}
+
+const windowsSystemSpeechScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+try {
+  $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+  $synth.SetOutputToWaveFile($env:WACONNECT_TTS_OUT, $fmt)
+  $synth.Speak($env:WACONNECT_TTS_TEXT)
+} finally {
+  $synth.Dispose()
+}
+`
+
+func buildWindowsTTSCommand(ctx context.Context, psPath, outPath, text string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, psPath, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", windowsSystemSpeechScript)
+	cmd.Env = append(os.Environ(), "WACONNECT_TTS_OUT="+outPath, "WACONNECT_TTS_TEXT="+text)
+	return cmd
 }
 
 func splitTTSArgs(s string) []string {

@@ -816,19 +816,25 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 			}
 		}
 	}
-	var quoteMap map[string]string
+	var quoteMap map[string]db.ReplyPreviewEntry
 	if hasReply {
-		quoteMap = make(map[string]string, len(msgs))
+		quoteMap = make(map[string]db.ReplyPreviewEntry, len(msgs))
 		for _, m := range msgs {
 			if m.ID != "" {
 				prev := db.RedactOTP(singleLine(firstNonEmpty(m.Body, m.MediaCaption, m.MediaFilename, "["+m.MsgType+"]")))
-				quoteMap[m.ID] = truncateRunes(prev, 60)
+				sender := m.SenderName
+				if m.FromMe {
+					sender = "Me"
+				} else if sender == "" {
+					sender = m.SenderJID
+				}
+				quoteMap[m.ID] = db.ReplyPreviewEntry{Sender: sender, Text: truncateRunes(prev, 60)}
 			}
 		}
 		var missingIDs []string
 		var seenMiss map[string]bool
 		for _, m := range msgs {
-			if m.ReplyToID != "" && quoteMap[m.ReplyToID] == "" {
+			if m.ReplyToID != "" && quoteMap[m.ReplyToID].Text == "" {
 				if seenMiss == nil {
 					seenMiss = make(map[string]bool)
 				}
@@ -839,8 +845,8 @@ func (s *Service) readSingleChatText(ctx context.Context, target string, limit i
 			}
 		}
 		if len(missingIDs) > 0 {
-			for id, prev := range s.db.ReplyPreviews(ctx, best.JID, missingIDs) {
-				quoteMap[id] = prev
+			for id, entry := range s.db.ReplyContexts(ctx, best.JID, missingIDs) {
+				quoteMap[id] = entry
 			}
 		}
 	}
@@ -2780,7 +2786,7 @@ func appendReactions(b *strings.Builder, tallies []db.ReactionTally) {
 	b.WriteByte('}')
 }
 
-func appendCompactMsg(b *strings.Builder, m db.Message, now time.Time, includeChat bool, maxRunes int, quotes map[string]string, reactions []db.ReactionTally, alreadyRedacted bool) {
+func appendCompactMsg(b *strings.Builder, m db.Message, now time.Time, includeChat bool, maxRunes int, quotes map[string]db.ReplyPreviewEntry, reactions []db.ReactionTally, alreadyRedacted bool) {
 	sender := m.SenderName
 	if m.FromMe {
 		sender = "Me"
@@ -2846,9 +2852,25 @@ func appendCompactMsg(b *strings.Builder, m db.Message, now time.Time, includeCh
 	}
 	appendTruncatedRunes(b, content, maxRunes)
 	if m.ReplyToID != "" {
-		if q := quotes[m.ReplyToID]; q != "" {
-			b.WriteString(` (re "`)
-			b.WriteString(q)
+		q := quotes[m.ReplyToID]
+		if q.Text == "" && m.ReplyPreview != "" {
+			prev := singleLine(m.ReplyPreview)
+			if !alreadyRedacted {
+				prev = db.RedactOTP(prev)
+			}
+			q.Text = truncateRunes(prev, 60)
+		}
+		if q.Sender == "" && m.ReplySender != "" {
+			q.Sender = singleLine(m.ReplySender)
+		}
+		if q.Text != "" {
+			b.WriteString(" (re ")
+			if q.Sender != "" {
+				b.WriteString(q.Sender)
+				b.WriteString(": ")
+			}
+			b.WriteByte('"')
+			b.WriteString(q.Text)
 			b.WriteString(`")`)
 		} else {
 			b.WriteString(" (reply:")

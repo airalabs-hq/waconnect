@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // extractRichContent extracts human-readable content, button/list metadata, and optional
@@ -155,9 +157,123 @@ func extractRichContent(msg *waE2E.Message) (msgType, body, caption, mime, filen
 			return "", "", "", "", "", "", mediaMeta{}, false
 		}
 		return "template", "[Template: " + strings.Join(parts, " | ") + "]", "", "", "", "", mediaMeta{}, true
+	case msg.GetStickerPackMessage() != nil:
+		sp := msg.GetStickerPackMessage()
+		name := firstNonEmpty(sp.GetName(), sp.GetPublisher(), "pack")
+		return "sticker", "[Sticker pack: " + name + "]", sp.GetCaption(), "", "", sp.GetContextInfo().GetStanzaID(), mediaMeta{}, true
+	case msg.GetScheduledCallCreationMessage() != nil:
+		sc := msg.GetScheduledCallCreationMessage()
+		var parts []string
+		parts = append(parts, firstNonEmpty(sc.GetTitle(), "Call"))
+		if ts := sc.GetScheduledTimestampMS() / 1000; ts > 0 {
+			parts = append(parts, time.Unix(ts, 0).UTC().Format("2006-01-02 15:04 UTC"))
+		}
+		return "call", "[Scheduled call: " + strings.Join(parts, " | ") + "]", "", "", "", "", mediaMeta{}, true
+	case msg.GetNewsletterAdminInviteMessage() != nil:
+		ni := msg.GetNewsletterAdminInviteMessage()
+		label := firstNonEmpty(ni.GetNewsletterName(), ni.GetNewsletterJID(), "Channel")
+		return "text", "[Channel invite: " + label + "]", ni.GetCaption(), "", "", ni.GetContextInfo().GetStanzaID(), mediaMeta{}, true
+	case msg.GetRequestPaymentMessage() != nil:
+		rp := msg.GetRequestPaymentMessage()
+		var parts []string
+		if rp.GetAmount1000() > 0 {
+			parts = append(parts, strings.TrimSpace(fmt.Sprintf("%s %.2f", rp.GetCurrencyCodeIso4217(), float64(rp.GetAmount1000())/1000.0)))
+		}
+		if note := rp.GetNoteMessage(); note != nil {
+			if _, b, c, _, _, _, _, skip := extractContent(note); !skip {
+				if txt := firstNonEmpty(b, c); txt != "" {
+					parts = append(parts, txt)
+				}
+			}
+		}
+		return "template", "[Payment request: " + firstNonEmpty(strings.Join(parts, " | "), "payment") + "]", "", "", "", "", mediaMeta{}, true
+	case msg.GetSendPaymentMessage() != nil:
+		sp := msg.GetSendPaymentMessage()
+		noteTxt := ""
+		if note := sp.GetNoteMessage(); note != nil {
+			if _, b, c, _, _, _, _, skip := extractContent(note); !skip {
+				noteTxt = firstNonEmpty(b, c)
+			}
+		}
+		if noteTxt != "" {
+			return "template", "[Payment sent: " + noteTxt + "]", "", "", "", "", mediaMeta{}, true
+		}
+		return "template", "[Payment sent]", "", "", "", "", mediaMeta{}, true
 	default:
 		return "", "", "", "", "", "", mediaMeta{}, false
 	}
+}
+
+// ignoredNonContentProtoFields lists pure protocol, crypto, sync, and envelope fields
+// that are NOT user-visible standalone chat messages and must remain skipped.
+var ignoredNonContentProtoFields = map[string]bool{
+	"messageContextInfo":                         true,
+	"senderKeyDistributionMessage":               true,
+	"fastRatchetKeySenderKeyDistributionMessage": true,
+	"protocolMessage":                            true,
+	"chat":                                       true,
+	"call":                                       true,
+	"reactionMessage":                            true,
+	"encReactionMessage":                         true,
+	"pollUpdateMessage":                          true,
+	"keepInChatMessage":                          true,
+	"pinInChatMessage":                           true,
+	"encEventResponseMessage":                    true,
+	"encCommentMessage":                          true,
+	"placeholderMessage":                         true,
+	"stickerSyncRmrMessage":                      true,
+	"groupRootKeyShare":                          true,
+	"rootSecretDistributeMessage":                true,
+	"messageHistoryBundle":                       true,
+	"messageHistoryNotice":                       true,
+	"secretEncryptedMessage":                     true,
+	"albumMessage":                               true,
+	"statusLinkPreviewMetadata":                  true,
+	"statusNotificationMessage":                  true,
+	"acp2SettingMessage":                         true,
+	"botPlatformRegistrationSuccessMessage":      true,
+	"botGroupParticipantMessage":                 true,
+	"scheduledCallEditMessage":                   true,
+	"vpcRequestMessage":                          true,
+}
+
+// extractUnknownMessageFallback detects any populated, unrecognized user-visible protobuf
+// field on waE2E.Message so future WhatsApp message types produce a visible placeholder
+// instead of silently disappearing from chat history.
+func extractUnknownMessageFallback(msg *waE2E.Message) (msgType, body string, ok bool) {
+	if msg == nil {
+		return "", "", false
+	}
+	var foundName string
+	msg.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		name := string(fd.Name())
+		if ignoredNonContentProtoFields[name] {
+			return true
+		}
+		foundName = name
+		return false
+	})
+	if foundName == "" {
+		return "", "", false
+	}
+	return "unsupported", "[Unsupported message: " + humanizeProtoField(foundName) + "]", true
+}
+
+func humanizeProtoField(name string) string {
+	s := strings.TrimSuffix(strings.TrimSuffix(name, "Message"), "Messsage")
+	if s == "" {
+		s = name
+	}
+	var b strings.Builder
+	for i, r := range s {
+		if i > 0 && unicode.IsUpper(r) {
+			b.WriteByte(' ')
+			b.WriteRune(unicode.ToLower(r))
+		} else {
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func extractTemplateContent(tm *waE2E.TemplateMessage) (msgType, body, caption, mime, filename, replyTo string, media mediaMeta, ok bool) {

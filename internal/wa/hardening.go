@@ -11,6 +11,7 @@ import (
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 
 	"github.com/airalabs-hq/waconnect/internal/db"
 )
@@ -19,7 +20,172 @@ const (
 	presenceKeepaliveInterval = 12 * time.Hour
 	presencePulseHold         = 2 * time.Second
 	appStateRepairTimeout     = 30 * time.Second
+
+	maxAutoReconnectErrors    = 15 // caps whatsmeow's linear AutoReconnectErrors*2s delay at 30s
+	reconnectWatchdogInterval = 30 * time.Second
+	reconnectGracePeriod      = 45 * time.Second
+	sleepWakeJumpThreshold    = 90 * time.Second
+	sleepProbeTimeout         = 5 * time.Second
 )
+
+// reconnectClient abstracts whatsmeow.Client connection health methods for unit testing.
+type reconnectClient interface {
+	IsConnected() bool
+	Connect() error
+	ResetConnection()
+	SendPresence(ctx context.Context, state types.Presence) error
+}
+
+type reconnectAction int
+
+const (
+	reconnectActionNone reconnectAction = iota
+	reconnectActionProbeOK
+	reconnectActionReset
+	reconnectActionConnect
+)
+
+// isTerminalWAState reports whether the manager is in a state that must NOT be
+// auto-reconnected (either waiting for user action or blocked by WhatsApp server policy).
+func isTerminalWAState(state string, failReason events.ConnectFailureReason) bool {
+	switch state {
+	case "client_outdated", "stream_replaced", "temp_banned", "logged_out", "pairing":
+		return true
+	case "connect_failed":
+		if failReason == 0 {
+			return false
+		}
+		if failReason.IsLoggedOut() {
+			return true
+		}
+		switch failReason {
+		case events.ConnectFailureClientOutdated,
+			events.ConnectFailureTempBanned,
+			events.ConnectFailureBadUserAgent,
+			events.ConnectFailureCATExpired,
+			events.ConnectFailureCATInvalid:
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// makeAutoReconnectHook caps whatsmeow's unbounded linear retry delay at 30s and
+// immediately stops auto-reconnect loops when closed or in a terminal non-retryable state.
+func (m *Manager) makeAutoReconnectHook(cli *whatsmeow.Client) func(error) bool {
+	return func(err error) bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.closed || m.client != cli || isTerminalWAState(m.state, m.connectFailReason) {
+			return false
+		}
+		if cli.AutoReconnectErrors > maxAutoReconnectErrors {
+			cli.AutoReconnectErrors = maxAutoReconnectErrors
+		}
+		if m.state == "connected" || m.state == "connecting" || m.state == "error" {
+			m.state = "disconnected"
+		}
+		if m.disconnectedSince.IsZero() {
+			m.disconnectedSince = time.Now()
+		}
+		if err != nil {
+			m.lastError = fmt.Sprintf("reconnecting to WhatsApp (%v)", err)
+		}
+		m.updatedAt = time.Now().Unix()
+		return true
+	}
+}
+
+func (m *Manager) evaluateReconnectTick(
+	ctx context.Context,
+	cli reconnectClient,
+	paired bool,
+	state string,
+	failReason events.ConnectFailureReason,
+	disconnectedSince time.Time,
+	now time.Time,
+	wallJump bool,
+) reconnectAction {
+	if !paired || cli == nil || isTerminalWAState(state, failReason) {
+		return reconnectActionNone
+	}
+	if cli.IsConnected() {
+		if !wallJump {
+			return reconnectActionNone
+		}
+		pCtx, cancel := context.WithTimeout(ctx, sleepProbeTimeout)
+		err := cli.SendPresence(pCtx, types.PresenceUnavailable)
+		cancel()
+		if err == nil {
+			return reconnectActionProbeOK
+		}
+		if m.logger != nil {
+			m.logger.Printf("WhatsApp socket stale after system wake (%v); resetting connection", err)
+		}
+		cli.ResetConnection()
+		return reconnectActionReset
+	}
+	if disconnectedSince.IsZero() || now.Sub(disconnectedSince) < reconnectGracePeriod {
+		return reconnectActionNone
+	}
+	if !m.reconnectRunning.CompareAndSwap(false, true) {
+		return reconnectActionNone
+	}
+	defer m.reconnectRunning.Store(false)
+	if cli.IsConnected() {
+		return reconnectActionNone
+	}
+	if err := cli.Connect(); err != nil && !errors.Is(err, whatsmeow.ErrAlreadyConnected) {
+		m.mu.Lock()
+		if !m.closed && !isTerminalWAState(m.state, m.connectFailReason) {
+			m.lastError = fmt.Sprintf("reconnecting to WhatsApp (%v)", err)
+			m.updatedAt = time.Now().Unix()
+		}
+		m.mu.Unlock()
+	}
+	return reconnectActionConnect
+}
+
+// startReconnectWatchdog recovers paired sessions stuck disconnected after boot-while-offline
+// or laptop sleep/wake half-open TCP sockets, without fighting terminal server states.
+func (m *Manager) startReconnectWatchdog() {
+	m.reconnectLoopOnce.Do(func() {
+		base := m.lifecycleCtx()
+		go func() {
+			ticker := time.NewTicker(reconnectWatchdogInterval)
+			defer ticker.Stop()
+			lastWallUnix := time.Now().Unix()
+			for {
+				select {
+				case <-base.Done():
+					return
+				case <-ticker.C:
+					now := time.Now()
+					nowUnix := now.Unix()
+					wallJump := nowUnix-lastWallUnix > int64(sleepWakeJumpThreshold.Seconds())
+					lastWallUnix = nowUnix
+
+					m.mu.RLock()
+					closed := m.closed
+					cli := m.client
+					state := m.state
+					reason := m.connectFailReason
+					discSince := m.disconnectedSince
+					m.mu.RUnlock()
+					if closed {
+						return
+					}
+					if cli == nil || cli.Store == nil || cli.Store.ID == nil {
+						continue
+					}
+					m.evaluateReconnectTick(base, cli, true, state, reason, discSince, now, wallJump)
+				}
+			}
+		}()
+	})
+}
 
 // appStateRunner abstracts whatsmeow's app-state send/fetch methods for unit tests.
 type appStateRunner interface {

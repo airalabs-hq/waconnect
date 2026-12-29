@@ -152,13 +152,29 @@ func TestAgentErgonomicsEvalSuite(t *testing.T) {
 		t.Fatalf("batch chats[] read failed: err=%v body=%s", err, batchTxt)
 	}
 
-	// 7. Inline quoted reply preview resolves g1 text inside g2 even when limit=1 excludes g1 from window!
+	// 7. Inline quoted reply preview resolves g1 author + text inside g2 even when limit=1 excludes g1 from window!
 	quoteRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_chat", map[string]any{
 		"chat": "Product Team", "limit": 1,
 	})
 	quoteTxt := extractText(quoteRes)
-	if err != nil || !strings.Contains(quoteTxt, `(re "Are we deploying v0.5.0 at 9pm?")`) {
-		t.Fatalf("expected inline quoted reply preview from batch DB lookup, got:\n%s", quoteTxt)
+	if err != nil || !strings.Contains(quoteTxt, `(re Rahul Sharma: "Are we deploying v0.5.0 at 9pm?")`) {
+		t.Fatalf("expected inline quoted reply author+preview from batch DB lookup, got:\n%s", quoteTxt)
+	}
+
+	// 7b. Fallback to embedded ReplySender/ReplyPreview when quoted message isn't stored locally.
+	if err := d.UpsertMessage(ctx, db.Message{
+		ChatJID: "120363000001@g.us", ID: "g3", SenderJID: "919876543210@s.whatsapp.net", SenderName: "Rahul Sharma",
+		Timestamp: now - 5, MsgType: "text", Body: "Done!",
+		ReplyToID: "old-unsynced-msg", ReplySender: "Priya", ReplyPreview: "Please share the link with OTP 654321",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fbRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_chat", map[string]any{
+		"chat": "Product Team", "limit": 1,
+	})
+	fbTxt := extractText(fbRes)
+	if err != nil || !strings.Contains(fbTxt, `(re Priya: "Please share the link with OTP [REDACTED_OTP]")`) {
+		t.Fatalf("expected embedded quoted reply fallback with OTP redaction, got:\n%s", fbTxt)
 	}
 
 	// 8. Default browse hides 0-message stub chats ('Empty Stub').
