@@ -63,7 +63,7 @@ Install and connect https://github.com/airalabs-hq/waconnect
 </p>
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/master/install.sh | sh
 ~/.local/bin/waconnect connect --agent auto
 ```
 
@@ -76,7 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.
 </p>
 
 ```powershell
-irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/airalabs-hq/waconnect/master/install.ps1 | iex
 waconnect connect --agent auto
 ```
 
@@ -127,14 +127,14 @@ Re-run the installer to overwrite the binary, then restart the local daemon. You
 **macOS & Linux**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/master/install.sh | sh
 waconnect restart --all
 ```
 
 **Windows**
 
 ```powershell
-irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/airalabs-hq/waconnect/master/install.ps1 | iex
 waconnect restart --all
 ```
 

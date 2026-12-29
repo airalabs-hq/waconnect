@@ -12,13 +12,13 @@
   },
   "icons": [
     {
-      "src": "https://raw.githubusercontent.com/airalabs-hq/waconnect/main/.github/assets/logo-light.svg",
+      "src": "https://raw.githubusercontent.com/airalabs-hq/waconnect/master/.github/assets/logo-light.svg",
       "mimeType": "image/svg+xml",
       "sizes": ["any"],
       "theme": "light"
     },
     {
-      "src": "https://raw.githubusercontent.com/airalabs-hq/waconnect/main/.github/assets/logo-dark.svg",
+      "src": "https://raw.githubusercontent.com/airalabs-hq/waconnect/master/.github/assets/logo-dark.svg",
       "mimeType": "image/svg+xml",
       "sizes": ["any"],
       "theme": "dark"

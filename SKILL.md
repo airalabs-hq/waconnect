@@ -13,11 +13,11 @@ Use this skill when the user wants to connect their WhatsApp account or interact
 2. If missing, run `./install.sh` (from repo checkout) or download the zero-dependency prebuilt binary:
    ```bash
    # macOS / Linux
-   curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.sh | sh
+   curl -fsSL https://raw.githubusercontent.com/airalabs-hq/waconnect/master/install.sh | sh
    ```
    ```powershell
    # Windows (amd64 / arm64)
-   irm https://raw.githubusercontent.com/airalabs-hq/waconnect/main/install.ps1 | iex
+   irm https://raw.githubusercontent.com/airalabs-hq/waconnect/master/install.ps1 | iex
    ```
 3. Run the non-blocking auto-connector:
    ```bash
