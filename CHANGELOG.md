@@ -4,6 +4,20 @@ All notable changes to `waconnect` are documented in this file.
 
 The release workflow automatically publishes the matching version section below as the GitHub Release notes (and falls back to categorized commit notes if a tag has no entry here yet).
 
+## [v2.0.2] — Protocol Hardening, Presence Keepalive, App-State Recovery & Device Overrides
+
+### WhatsApp Reliability & Protocol Hardening
+- **Updated `whatsmeow` (`v1060380832`):** Upgraded `go.mau.fi/whatsmeow` to `2026-12-22` (`64f7de6`), preventing `Client outdated (405)` connect errors and adding pair-code `refresh_code` notifications, bot-forwarded message unwrapping, and `sqlstore` buffered event-hash cleanup fixes.
+- **Linked-device presence keepalive:** Pulses a brief `PresenceAvailable` → `PresenceUnavailable` heartbeat on connect and every 12 hours while connected, preventing WhatsApp's 14-day `"Logging out in N days"` companion-device warning without keeping your account permanently shown as Online or suppressing mobile push notifications.
+- **App-state divergence auto-recovery:** Added serialized full-collection resync recovery (`FetchAppState(name, true, false)` + retry) across all 15 `SendAppState` operations (`star`, `archive`, `mute`, `pin`, `mark_read`, `delete_for_me`, `clear_chat`, `delete_chat`, labels, contacts, lock chat, status mute, push name) so `ErrMismatchingLTHash` / MAC conflicts self-heal without re-pairing.
+- **LID-addressed group mentions:** `SendText` and `SendMedia` now cache group `AddressingMode`, harvest participant `LID ↔ PN` mappings during group sync, preserve explicit `@lid` mentions, and resolve phone mentions to `@lid` inside LID-addressed groups while enforcing the privacy firewall on both aliases.
+- **History-sync embedded reactions & official WhatsApp system account:** Persisted reactions embedded directly on `WebMessageInfo.GetReactions()` during history sync (ordered beneath standalone reaction updates/removals), and prevented WhatsApp's system JID (`0@s.whatsapp.net`) from displaying phone `0` / `+0`.
+
+### Security, Packaging & CLI
+- **Owner-only (`0600`) SQLite databases:** Locked down `waconnect.db`, `whatsmeow.db`, and their `-wal`/`-shm` sidecars to `0600` on open.
+- **Flexible Linked Devices overrides:** Extended `--device-name` and `--device-platform` overrides to `waconnect connect`, `waconnect pair`, and `wa_pair(device_name=..., device_platform=...)` while keeping `"waconnect"` as the default.
+- **Distribution & repository standards:** Added `MIT` `LICENSE`, Official MCP Registry manifest (`server.json`) + OIDC publish workflow, Glama maintainer manifest (`glama.json`), official Homebrew tap (`brew install airalabs-hq/tap/waconnect`), PR/push Go CI workflow (`vet`, `CGO_ENABLED=0` tests, `-race`, 6-target cross-builds), `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, and issue/PR templates.
+
 ## [v2.0.1] — Linked Devices Identity (`waconnect`)
 
 - **WhatsApp Linked Devices name (`waconnect`):** Newly paired sessions now identify as **`waconnect`** on WhatsApp's Linked Devices screen instead of `whatsmeow`'s default `"whatsmeow"` label, while leaving `BaseClientPayload.UserAgent` untouched and preserving all existing paired sessions without requiring re-linking.
