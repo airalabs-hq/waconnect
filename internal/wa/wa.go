@@ -202,7 +202,7 @@ type Controller interface {
 	SendReaction(ctx context.Context, chatJID, targetMsgID, emoji string) (string, error)
 	SendMedia(ctx context.Context, chatJID, filePath, caption, mediaType, replyToID string, viewOnce bool, mentions []string) (string, error)
 	SendButtonReply(ctx context.Context, chatJID, replyToID, buttonID, buttonText string) (string, error)
-	SendLocation(ctx context.Context, chatJID string, lat, lon float64, name, address string) (string, error)
+	SendLocation(ctx context.Context, chatJID string, lat, lon float64, name, address, replyToID string) (string, error)
 	SendContact(ctx context.Context, chatJID, contactName, contactPhone, contactOrg, replyToID string) (string, error)
 	SendPoll(ctx context.Context, chatJID, question string, options []string, maxChoices int) (string, error)
 	VotePoll(ctx context.Context, chatJID, pollMsgID string, options []string) (string, error)
@@ -671,18 +671,18 @@ func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string,
 		return "", err
 	}
 	var waMsg *waE2E.Message
-	mentionJIDs, err := m.resolveMentionJIDs(ctx, cli, target, mentions)
+	mentionJIDs, err := m.resolveMentionJIDs(ctx, cli, target, mergeMentions(mentions, text))
 	if err != nil {
 		return "", err
 	}
+	var origReply *db.Message
 	if rt := strings.TrimSpace(replyToID); rt != "" || len(mentionJIDs) > 0 {
 		var ci *waE2E.ContextInfo
 		if rt != "" {
-			var orig *db.Message
 			if m.db != nil {
-				orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
+				origReply, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
 			}
-			ci = buildReplyContextInfo(target, cli.Store.ID.ToNonAD(), rt, orig)
+			ci = m.buildReplyContextInfoForTarget(ctx, cli, target, rt, origReply)
 		} else {
 			ci = &waE2E.ContextInfo{}
 		}
@@ -742,10 +742,12 @@ func (m *Manager) SendText(ctx context.Context, chatJID, text, replyToID string,
 	if ts <= 0 {
 		ts = time.Now().Unix()
 	}
+	rSender, rPreview := outgoingReplyMeta(origReply)
 	_ = m.db.UpsertMessage(ctx, db.Message{
 		ChatJID: target.ToNonAD().String(), ID: resp.ID,
 		SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
-		FromMe: true, Timestamp: ts, MsgType: "text", Body: text, ReplyToID: strings.TrimSpace(replyToID),
+		FromMe: true, Timestamp: ts, MsgType: "text", Body: text,
+		ReplyToID: strings.TrimSpace(replyToID), ReplySender: rSender, ReplyPreview: rPreview,
 	})
 	return resp.ID, nil
 }
@@ -777,6 +779,7 @@ func (m *Manager) SendReaction(ctx context.Context, chatJID, targetMsgID, emoji 
 		orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), targetMsgID)
 	}
 	sender := resolveReactionSender(target, cli.Store.ID.ToNonAD(), orig)
+	sender = m.resolveGroupParticipantForTarget(ctx, cli, target, sender)
 	msg := cli.BuildReaction(target, sender, targetMsgID, emoji)
 	resp, err := cli.SendMessage(ctx, target, msg)
 	if err != nil {
@@ -841,8 +844,31 @@ func buildReplyContextInfo(chat, ownJID types.JID, replyToID string, orig *db.Me
 	if participant != "" {
 		ci.Participant = proto.String(participant)
 	}
-	if quoted := firstNonEmpty(orig.Body, orig.MediaCaption, orig.MediaFilename); quoted != "" {
+	quoted := firstNonEmpty(orig.Body, orig.MediaCaption, orig.MediaFilename)
+	if quoted == "" && orig.MsgType != "" {
+		quoted = "[" + orig.MsgType + "]"
+	}
+	if quoted != "" {
 		ci.QuotedMessage = &waE2E.Message{Conversation: proto.String(quoted)}
+	}
+	return ci
+}
+
+// buildReplyContextInfoForTarget builds quote-reply ContextInfo and upgrades Participant
+// to @lid when targeting a LID-addressed group.
+func (m *Manager) buildReplyContextInfoForTarget(ctx context.Context, cli *whatsmeow.Client, target types.JID, replyToID string, orig *db.Message) *waE2E.ContextInfo {
+	var ownJID types.JID
+	if cli != nil && cli.Store != nil && cli.Store.ID != nil {
+		ownJID = cli.Store.ID.ToNonAD()
+	}
+	ci := buildReplyContextInfo(target, ownJID, replyToID, orig)
+	if ci != nil && ci.GetParticipant() != "" && target.Server == types.GroupServer {
+		if pJID, err := types.ParseJID(ci.GetParticipant()); err == nil && !pJID.IsEmpty() {
+			resolved := m.resolveGroupParticipantForTarget(ctx, cli, target, pJID)
+			if !resolved.IsEmpty() {
+				ci.Participant = proto.String(resolved.String())
+			}
+		}
 	}
 	return ci
 }
@@ -1828,6 +1854,21 @@ func (m *Manager) parseEventMsgWithLIDs(ctx context.Context, evt *events.Message
 	}
 	if skip {
 		return nil, nil
+	}
+	if ci := extractContextInfo(evt.Message); ci != nil && (ci.GetIsForwarded() || ci.GetForwardingScore() > 0) {
+		fwdTag := "[Forwarded]"
+		if ci.GetForwardingScore() >= 5 {
+			fwdTag = "[Forwarded many times]"
+		}
+		if body != "" {
+			if !strings.HasPrefix(body, "[Forwarded") {
+				body = fwdTag + " " + body
+			}
+		} else if msgType == "document" {
+			body = fwdTag
+		} else if msgType != "" && msgType != "text" {
+			body = fwdTag + " [" + msgType + "]"
+		}
 	}
 	var contact *db.Contact
 	if evt.Info.PushName != "" && !evt.Info.IsFromMe && senderJID != "" {

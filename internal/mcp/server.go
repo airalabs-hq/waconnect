@@ -1103,6 +1103,9 @@ func (s *Service) regMedia(srv *sdkmcp.Server) {
 			}
 			summary := fmt.Sprintf("Downloaded status %s from %s (%s, %d bytes%s) -> %s",
 				st.MsgType, firstNonEmpty(st.SenderName, st.SenderJID), firstNonEmpty(st.MediaMime, "application/octet-stream"), byteLen, frameNote, savedPath)
+			if stCap := strings.TrimSpace(st.MediaCaption); stCap != "" {
+				summary += fmt.Sprintf("\nCaption:\n<whatsapp_messages>\n%s\n</whatsapp_messages>", db.RedactOTP(stCap))
+			}
 			content = append(content, &sdkmcp.TextContent{Text: summary})
 			return &sdkmcp.CallToolResult{Content: content}, nil
 		}
@@ -1150,7 +1153,14 @@ func (s *Service) regMedia(srv *sdkmcp.Server) {
 		if strings.HasPrefix(msg.Body, "[view-once ") {
 			voTag = " [view-once]"
 		}
-		summary := fmt.Sprintf("Downloaded %s%s (%s, %d bytes%s) -> %s", msg.MsgType, voTag, firstNonEmpty(msg.MediaMime, "application/octet-stream"), byteLen, frameNote, savedPath)
+		fnTag := ""
+		if fn := strings.TrimSpace(msg.MediaFilename); fn != "" {
+			fnTag = " | file=" + fn
+		}
+		summary := fmt.Sprintf("Downloaded %s%s (%s, %d bytes%s%s) -> %s", msg.MsgType, voTag, firstNonEmpty(msg.MediaMime, "application/octet-stream"), byteLen, fnTag, frameNote, savedPath)
+		if capTxt := strings.TrimSpace(msg.MediaCaption); capTxt != "" {
+			summary += fmt.Sprintf("\nCaption:\n<whatsapp_messages>\n%s\n</whatsapp_messages>", db.RedactOTP(capTxt))
+		}
 		if args.Transcribe && (msg.MsgType == "voice_note" || msg.MsgType == "audio" || msg.MsgType == "video") {
 			tx := strings.TrimSpace(msg.Transcript)
 			if tx == "" {
@@ -1468,7 +1478,7 @@ func (s *Service) regSend(srv *sdkmcp.Server) {
 			if lat < -90 || lat > 90 || lon < -180 || lon > 180 {
 				return errResult(fmt.Sprintf("Invalid coordinates (latitude=%.5f, longitude=%.5f): latitude must be -90..90 and longitude -180..180.", lat, lon)), nil
 			}
-			id, err := s.ctrl.SendLocation(ctx, exact.JID, lat, lon, args.LocationName, args.Address)
+			id, err := s.ctrl.SendLocation(ctx, exact.JID, lat, lon, args.LocationName, args.Address, args.ReplyToID)
 			if err != nil {
 				return errResult(fmt.Sprintf("Location send failed: %v", err)), nil
 			}
@@ -2926,6 +2936,9 @@ func appendCompactMsg(b *strings.Builder, m db.Message, now time.Time, includeCh
 				content = "[document: " + m.MediaFilename + "]"
 			} else {
 				content = "[document]"
+			}
+			if body != "" && !strings.Contains(body, content) {
+				content = body + " " + content
 			}
 		default:
 			if body != "" {

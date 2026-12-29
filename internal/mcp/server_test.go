@@ -121,7 +121,7 @@ func (m *mockWA) SendButtonReply(_ context.Context, chatJID, replyToID, buttonID
 	return "mock_btn_1", nil
 }
 
-func (m *mockWA) SendLocation(_ context.Context, chatJID string, lat, lon float64, _, _ string) (string, error) {
+func (m *mockWA) SendLocation(_ context.Context, chatJID string, lat, lon float64, _, _, _ string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.actions = append(m.actions, "location:"+chatJID)

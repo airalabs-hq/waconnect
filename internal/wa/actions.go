@@ -139,16 +139,16 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	}
 
 	var ctxInfo *waE2E.ContextInfo
-	mentionJIDs, err := m.resolveMentionJIDs(ctx, cli, target, mentions)
+	mentionJIDs, err := m.resolveMentionJIDs(ctx, cli, target, mergeMentions(mentions, caption))
 	if err != nil {
 		return "", err
 	}
+	var origReply *db.Message
 	if rt := strings.TrimSpace(replyToID); rt != "" {
-		var orig *db.Message
 		if m.db != nil {
-			orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
+			origReply, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
 		}
-		ctxInfo = buildReplyContextInfo(target, cli.Store.ID.ToNonAD(), rt, orig)
+		ctxInfo = m.buildReplyContextInfoForTarget(ctx, cli, target, rt, origReply)
 	}
 	if len(mentionJIDs) > 0 {
 		if ctxInfo == nil {
@@ -183,6 +183,7 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 	case voiceSeconds > 0:
 		body = fmt.Sprintf("[%s, %ds]", kind, voiceSeconds)
 	}
+	rSender, rPreview := outgoingReplyMeta(origReply)
 	_ = m.db.UpsertMessage(ctx, db.Message{
 		ChatJID: target.ToNonAD().String(), ID: resp.ID,
 		SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
@@ -190,7 +191,7 @@ func (m *Manager) SendMedia(ctx context.Context, chatJID, filePath, caption, med
 		MediaCaption: caption, MediaMime: mimeType, MediaFilename: fileName,
 		MediaDirectPath: up.DirectPath, MediaKey: up.MediaKey,
 		MediaEncSHA256: up.FileEncSHA256, MediaSHA256: up.FileSHA256, MediaFileLength: up.FileLength,
-		ReplyToID: strings.TrimSpace(replyToID),
+		ReplyToID: strings.TrimSpace(replyToID), ReplySender: rSender, ReplyPreview: rPreview,
 	})
 	return resp.ID, nil
 }
@@ -281,7 +282,7 @@ func (m *Manager) SendButtonReply(ctx context.Context, chatJID, replyToID, butto
 		if m.db != nil {
 			orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
 		}
-		ctxInfo = buildReplyContextInfo(target, cli.Store.ID.ToNonAD(), rt, orig)
+		ctxInfo = m.buildReplyContextInfoForTarget(ctx, cli, target, rt, orig)
 	}
 
 	var waMsg *waE2E.Message
@@ -329,11 +330,12 @@ func (m *Manager) SendButtonReply(ctx context.Context, chatJID, replyToID, butto
 	if ts <= 0 {
 		ts = time.Now().Unix()
 	}
+	rSender, rPreview := outgoingReplyMeta(orig)
 	_ = m.db.UpsertMessage(ctx, db.Message{
 		ChatJID: target.ToNonAD().String(), ID: resp.ID,
 		SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
 		FromMe: true, Timestamp: ts, MsgType: "text", Body: storedBody,
-		ReplyToID: strings.TrimSpace(replyToID),
+		ReplyToID: strings.TrimSpace(replyToID), ReplySender: rSender, ReplyPreview: rPreview,
 	})
 	return resp.ID, nil
 }
@@ -384,12 +386,12 @@ func (m *Manager) SendContact(ctx context.Context, chatJID, contactName, contact
 		return "", err
 	}
 	var ctxInfo *waE2E.ContextInfo
+	var origContactReply *db.Message
 	if rt := strings.TrimSpace(replyToID); rt != "" {
-		var orig *db.Message
 		if m.db != nil {
-			orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
+			origContactReply, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
 		}
-		ctxInfo = buildReplyContextInfo(target, cli.Store.ID.ToNonAD(), rt, orig)
+		ctxInfo = m.buildReplyContextInfoForTarget(ctx, cli, target, rt, origContactReply)
 	}
 	name := strings.TrimSpace(contactName)
 	msg := &waE2E.Message{ContactMessage: &waE2E.ContactMessage{
@@ -405,11 +407,13 @@ func (m *Manager) SendContact(ctx context.Context, chatJID, contactName, contact
 	if ts <= 0 {
 		ts = time.Now().Unix()
 	}
+	rSender, rPreview := outgoingReplyMeta(origContactReply)
 	_ = m.db.UpsertMessage(ctx, db.Message{
 		ChatJID: target.ToNonAD().String(), ID: resp.ID,
 		SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
 		FromMe: true, Timestamp: ts, MsgType: "contact",
-		Body: fmt.Sprintf("[Contact: %s (+%s)]", name, digits), ReplyToID: strings.TrimSpace(replyToID),
+		Body: fmt.Sprintf("[Contact: %s (+%s)]", name, digits),
+		ReplyToID: strings.TrimSpace(replyToID), ReplySender: rSender, ReplyPreview: rPreview,
 	})
 	return resp.ID, nil
 }
@@ -511,6 +515,13 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatJID, msgID, toChat
 		mimeType := firstNonEmpty(orig.MediaMime, http.DetectContentType(data))
 		fileName := firstNonEmpty(orig.MediaFilename, "forwarded")
 		waMsg := buildMediaE2EMessage(orig.MsgType, mimeType, fileName, orig.MediaCaption, up, fwdCtx, false)
+		if orig.MsgType == "image" {
+			w, h, thumb := extractImageThumbnailAndDims(data)
+			applyImageMetadata(waMsg, w, h, thumb)
+		} else if orig.MsgType == "voice_note" && isOggOpus(data) {
+			secs, pageSizes := parseOggOpusDuration(data)
+			applyAudioMetadata(waMsg, secs, computeFallbackWaveform(pageSizes))
+		}
 		resp, sErr := cli.SendMessage(ctx, toTarget, waMsg)
 		if sErr != nil {
 			return "", fmt.Errorf("whatsapp forward failed: %w", sErr)
@@ -603,8 +614,8 @@ func (m *Manager) ForwardMessage(ctx context.Context, fromChatJID, msgID, toChat
 	return resp.ID, nil
 }
 
-// SendLocation sends a WhatsApp location pin.
-func (m *Manager) SendLocation(ctx context.Context, chatJID string, lat, lon float64, name, address string) (string, error) {
+// SendLocation sends a WhatsApp location pin (optionally quoting replyToID).
+func (m *Manager) SendLocation(ctx context.Context, chatJID string, lat, lon float64, name, address, replyToID string) (string, error) {
 	cli, err := m.connectedClient()
 	if err != nil {
 		return "", err
@@ -616,11 +627,20 @@ func (m *Manager) SendLocation(ctx context.Context, chatJID string, lat, lon flo
 	if err := m.checkNotBlocked(chatJID, target.ToNonAD().String()); err != nil {
 		return "", err
 	}
+	var ctxInfo *waE2E.ContextInfo
+	var origReply *db.Message
+	if rt := strings.TrimSpace(replyToID); rt != "" {
+		if m.db != nil {
+			origReply, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), rt)
+		}
+		ctxInfo = m.buildReplyContextInfoForTarget(ctx, cli, target, rt, origReply)
+	}
 	msg := &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
 		DegreesLatitude:  proto.Float64(lat),
 		DegreesLongitude: proto.Float64(lon),
 		Name:             proto.String(strings.TrimSpace(name)),
 		Address:          proto.String(strings.TrimSpace(address)),
+		ContextInfo:      ctxInfo,
 	}}
 	resp, err := cli.SendMessage(ctx, target, msg)
 	if err != nil {
@@ -631,10 +651,12 @@ func (m *Manager) SendLocation(ctx context.Context, chatJID string, lat, lon flo
 		ts = time.Now().Unix()
 	}
 	body := fmt.Sprintf("[Location: %s (%.5f, %.5f)]", firstNonEmpty(name, address, "pin"), lat, lon)
+	rSender, rPreview := outgoingReplyMeta(origReply)
 	_ = m.db.UpsertMessage(ctx, db.Message{
 		ChatJID: target.ToNonAD().String(), ID: resp.ID,
 		SenderJID: cli.Store.ID.ToNonAD().String(), SenderName: "Me",
 		FromMe: true, Timestamp: ts, MsgType: "location", Body: body,
+		ReplyToID: strings.TrimSpace(replyToID), ReplySender: rSender, ReplyPreview: rPreview,
 	})
 	return resp.ID, nil
 }
@@ -840,21 +862,15 @@ func (m *Manager) EditMessage(ctx context.Context, chatJID, msgID, newBody strin
 	if msgID == "" || newBody == "" {
 		return "", fmt.Errorf("edit_message_id and body are required")
 	}
-	mentionJIDs, err := m.resolveMentionJIDs(ctx, cli, target, mentions)
+	mentionJIDs, err := m.resolveMentionJIDs(ctx, cli, target, mergeMentions(mentions, newBody))
 	if err != nil {
 		return "", err
 	}
-	var payload *waE2E.Message
-	if len(mentionJIDs) > 0 {
-		payload = &waE2E.Message{
-			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-				Text:        proto.String(newBody),
-				ContextInfo: &waE2E.ContextInfo{MentionedJID: mentionJIDs},
-			},
-		}
-	} else {
-		payload = &waE2E.Message{Conversation: proto.String(newBody)}
+	var orig *db.Message
+	if m.db != nil {
+		orig, _ = m.db.GetMessage(ctx, target.ToNonAD().String(), msgID)
 	}
+	payload := buildEditPayload(orig, newBody, mentionJIDs)
 	editMsg := cli.BuildEdit(target, msgID, payload)
 	resp, err := cli.SendMessage(ctx, target, editMsg)
 	if err != nil {
@@ -862,6 +878,49 @@ func (m *Manager) EditMessage(ctx context.Context, chatJID, msgID, newBody strin
 	}
 	_ = m.db.UpdateMessageBody(ctx, target.ToNonAD().String(), msgID, newBody)
 	return resp.ID, nil
+}
+
+// buildEditPayload constructs the appropriate E2E edit message for either plain text
+// or an image/video/document caption (preserving original media pointers when known).
+func buildEditPayload(orig *db.Message, newBody string, mentionJIDs []string) *waE2E.Message {
+	var ci *waE2E.ContextInfo
+	if len(mentionJIDs) > 0 {
+		ci = &waE2E.ContextInfo{MentionedJID: mentionJIDs}
+	}
+	if orig != nil && orig.MediaDirectPath != "" && len(orig.MediaKey) > 0 {
+		switch orig.MsgType {
+		case "image":
+			return &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+				Caption: proto.String(newBody), Mimetype: proto.String(firstNonEmpty(orig.MediaMime, "image/jpeg")),
+				DirectPath: proto.String(orig.MediaDirectPath), MediaKey: orig.MediaKey,
+				FileEncSHA256: orig.MediaEncSHA256, FileSHA256: orig.MediaSHA256, FileLength: proto.Uint64(orig.MediaFileLength),
+				ContextInfo: ci,
+			}}
+		case "video":
+			return &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
+				Caption: proto.String(newBody), Mimetype: proto.String(firstNonEmpty(orig.MediaMime, "video/mp4")),
+				DirectPath: proto.String(orig.MediaDirectPath), MediaKey: orig.MediaKey,
+				FileEncSHA256: orig.MediaEncSHA256, FileSHA256: orig.MediaSHA256, FileLength: proto.Uint64(orig.MediaFileLength),
+				ContextInfo: ci,
+			}}
+		case "document":
+			fn := firstNonEmpty(orig.MediaFilename, "document")
+			return &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
+				Caption: proto.String(newBody), Mimetype: proto.String(firstNonEmpty(orig.MediaMime, "application/octet-stream")),
+				FileName: proto.String(fn), Title: proto.String(fn),
+				DirectPath: proto.String(orig.MediaDirectPath), MediaKey: orig.MediaKey,
+				FileEncSHA256: orig.MediaEncSHA256, FileSHA256: orig.MediaSHA256, FileLength: proto.Uint64(orig.MediaFileLength),
+				ContextInfo: ci,
+			}}
+		}
+	}
+	if ci != nil {
+		return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text:        proto.String(newBody),
+			ContextInfo: ci,
+		}}
+	}
+	return &waE2E.Message{Conversation: proto.String(newBody)}
 }
 
 // RevokeMessage deletes a previously sent message for everyone (or, as group admin, deletes any member's message).
@@ -886,6 +945,7 @@ func (m *Manager) RevokeMessage(ctx context.Context, chatJID, msgID string) (str
 	if target.Server == types.GroupServer && m.db != nil {
 		if orig, _ := m.db.GetMessage(ctx, canonical, msgID); orig != nil && !orig.FromMe && strings.TrimSpace(orig.SenderJID) != "" {
 			if sender, sErr := parseTargetJID(m.resolveLID(orig.SenderJID)); sErr == nil && !sender.IsEmpty() {
+				sender = m.resolveGroupParticipantForTarget(ctx, cli, target, sender)
 				revokeMsg := cli.BuildRevoke(target, sender, msgID)
 				resp, err = cli.SendMessage(ctx, target, revokeMsg)
 				if err != nil {

@@ -541,3 +541,92 @@ func TestExtractQuotedFallbackAttributionAndPreview(t *testing.T) {
 		t.Fatalf("unexpected parsed reply metadata: id=%q sender=%q preview=%q", parsed.ReplyToID, parsed.ReplySender, parsed.ReplyPreview)
 	}
 }
+
+func TestRound2LIDRepliesForwardedTagsInlineMentionsAndCaptionEdits(t *testing.T) {
+	ctx := context.Background()
+	appDB, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = appDB.Close() }()
+
+	if err := appDB.UpsertLID(ctx, "123456789012345@lid", "919876543210@s.whatsapp.net"); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager("", appDB, nil)
+	defer mgr.Close()
+
+	lidGroup := types.NewJID("120363000000000077", types.GroupServer)
+	mgr.setGroupAddressingMode(lidGroup.String(), types.AddressingModeLID)
+
+	// 1. LID-addressed group quote-reply converts participant PN -> @lid AND falls back to [image] for captionless media.
+	captionlessImg := &db.Message{
+		ChatJID: lidGroup.String(), ID: "img_1", SenderJID: "919876543210@s.whatsapp.net",
+		SenderName: "Rahul", MsgType: "image",
+	}
+	ci := mgr.buildReplyContextInfoForTarget(ctx, nil, lidGroup, "img_1", captionlessImg)
+	if ci.GetParticipant() != "123456789012345@lid" {
+		t.Fatalf("expected LID participant in LID group reply, got %q", ci.GetParticipant())
+	}
+	if ci.GetQuotedMessage().GetConversation() != "[image]" {
+		t.Fatalf("expected [image] quote fallback for captionless photo, got %q", ci.GetQuotedMessage().GetConversation())
+	}
+
+	// 2. resolveGroupParticipantForTarget maps PN -> @lid for reactions & admin deletes in LID groups.
+	gotP := mgr.resolveGroupParticipantForTarget(ctx, nil, lidGroup, types.NewJID("919876543210", types.DefaultUserServer))
+	if gotP.String() != "123456789012345@lid" {
+		t.Fatalf("expected @lid participant, got %q", gotP.String())
+	}
+
+	// 3. Incoming forwarded & viral-forwarded messages get explicit tags.
+	fwdEvt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: types.NewJID("919876543210", types.DefaultUserServer), Sender: types.NewJID("919876543210", types.DefaultUserServer)},
+			ID: "fwd_1", Timestamp: time.Now(), PushName: "Rahul",
+		},
+		Message: &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text:        proto.String("Free iPhone click here"),
+			ContextInfo: &waE2E.ContextInfo{IsForwarded: proto.Bool(true), ForwardingScore: proto.Uint32(7)},
+		}},
+	}
+	parsedFwd, _ := mgr.parseEventMsg(ctx, fwdEvt)
+	if parsedFwd == nil || parsedFwd.Body != "[Forwarded many times] Free iPhone click here" {
+		t.Fatalf("expected [Forwarded many times] prefix, got %+v", parsedFwd)
+	}
+
+	fwdImgEvt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: types.NewJID("919876543210", types.DefaultUserServer), Sender: types.NewJID("919876543210", types.DefaultUserServer)},
+			ID: "fwd_2", Timestamp: time.Now(), PushName: "Rahul",
+		},
+		Message: &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			Caption:     proto.String("Meme"),
+			ContextInfo: &waE2E.ContextInfo{IsForwarded: proto.Bool(true), ForwardingScore: proto.Uint32(1)},
+		}},
+	}
+	parsedFwdImg, _ := mgr.parseEventMsg(ctx, fwdImgEvt)
+	if parsedFwdImg == nil || parsedFwdImg.Body != "[Forwarded] [image]" || parsedFwdImg.MediaCaption != "Meme" {
+		t.Fatalf("expected [Forwarded] [image] with caption, got %+v", parsedFwdImg)
+	}
+
+	// 4. Auto-detect inline @<digits> mentions while ignoring emails.
+	gotMentions := extractInlineMentions("Hey @919876543210 and @123456789012345 check mail@12345678.com!")
+	if len(gotMentions) != 2 || gotMentions[0] != "919876543210@s.whatsapp.net" || gotMentions[1] != "123456789012345@lid" {
+		t.Fatalf("unexpected inline mentions: %v", gotMentions)
+	}
+
+	// 5. buildEditPayload builds ImageMessage/DocumentMessage caption edits when media pointers exist.
+	imgOrig := &db.Message{
+		MsgType: "image", MediaMime: "image/jpeg", MediaDirectPath: "/v/img1",
+		MediaKey: []byte("k"), MediaFileLength: 1024,
+	}
+	edImg := buildEditPayload(imgOrig, "Fixed caption @919876543210", []string{"123456789012345@lid"})
+	if edImg.GetImageMessage() == nil || edImg.GetImageMessage().GetCaption() != "Fixed caption @919876543210" ||
+		len(edImg.GetImageMessage().GetContextInfo().GetMentionedJID()) != 1 {
+		t.Fatalf("expected ImageMessage caption edit payload with mention, got %+v", edImg)
+	}
+	txtEd := buildEditPayload(&db.Message{MsgType: "text"}, "Fixed text", nil)
+	if txtEd.GetConversation() != "Fixed text" {
+		t.Fatalf("expected Conversation edit for plain text, got %+v", txtEd)
+	}
+}

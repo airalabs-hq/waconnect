@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -407,6 +408,100 @@ func (m *Manager) resolvePNToLID(ctx context.Context, cli *whatsmeow.Client, pn 
 		}
 	}
 	return ""
+}
+
+// resolveGroupParticipantForTarget converts a participant JID (or our own JID) to @lid
+// when targeting a LID-addressed group so quote-replies, reactions, and group-admin revokes
+// match WhatsApp's expected participant identifier.
+func (m *Manager) resolveGroupParticipantForTarget(ctx context.Context, cli *whatsmeow.Client, target, participant types.JID) types.JID {
+	clean := participant.ToNonAD()
+	if target.Server != types.GroupServer || clean.IsEmpty() {
+		return clean
+	}
+	if m.getGroupAddressingMode(ctx, cli, target) != types.AddressingModeLID {
+		return clean
+	}
+	if clean.Server == types.HiddenUserServer {
+		return clean
+	}
+	if cli != nil && cli.Store != nil && cli.Store.ID != nil && clean.User == cli.Store.ID.User && !cli.Store.LID.IsEmpty() {
+		return cli.Store.LID.ToNonAD()
+	}
+	if lidStr := m.resolvePNToLID(ctx, cli, clean); lidStr != "" {
+		if parsed, err := types.ParseJID(lidStr); err == nil && !parsed.IsEmpty() {
+			return parsed.ToNonAD()
+		}
+	}
+	return clean
+}
+
+var inlineMentionRe = regexp.MustCompile(`(?:^|[\s(\[.,;:!?])@(\d{8,20})\b`)
+
+// extractInlineMentions scans message text for @<digits> mentions (8-14 digits -> phone JID,
+// 15+ digits -> @lid) while ignoring email-like patterns (e.g. user@12345678.com).
+func extractInlineMentions(text string) []string {
+	if !strings.ContainsRune(text, '@') {
+		return nil
+	}
+	matches := inlineMentionRe.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool, len(matches))
+	for _, loc := range matches {
+		digits := text[loc[2]:loc[3]]
+		// Ignore domain-like patterns such as @12345678.com
+		if loc[3] < len(text) && text[loc[3]] == '.' {
+			continue
+		}
+		var jid string
+		if len(digits) >= 15 {
+			jid = digits + "@lid"
+		} else {
+			jid = digits + "@s.whatsapp.net"
+		}
+		if !seen[jid] {
+			seen[jid] = true
+			out = append(out, jid)
+		}
+	}
+	return out
+}
+
+func mergeMentions(explicit []string, text string) []string {
+	inline := extractInlineMentions(text)
+	if len(inline) == 0 {
+		return explicit
+	}
+	if len(explicit) == 0 {
+		return inline
+	}
+	out := make([]string, 0, len(explicit)+len(inline))
+	out = append(out, explicit...)
+	out = append(out, inline...)
+	return out
+}
+
+func outgoingReplyMeta(orig *db.Message) (sender, preview string) {
+	if orig == nil {
+		return "", ""
+	}
+	if orig.FromMe {
+		sender = "Me"
+	} else {
+		sender = firstNonEmpty(orig.SenderName, orig.SenderJID)
+	}
+	preview = firstNonEmpty(orig.Body, orig.MediaCaption, orig.MediaFilename)
+	if preview == "" && orig.MsgType != "" {
+		preview = "[" + orig.MsgType + "]"
+	}
+	preview = strings.ReplaceAll(strings.TrimSpace(preview), "\n", " ")
+	runes := []rune(preview)
+	if len(runes) > 120 {
+		preview = string(runes[:120]) + "..."
+	}
+	return sender, preview
 }
 
 // extractHistoryEmbeddedReactions converts reactions embedded directly on a
