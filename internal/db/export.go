@@ -149,6 +149,7 @@ func (d *DB) Export(ctx context.Context, opt ExportOptions) (ExportResult, error
 		} else {
 			outPath = filepath.Join(dir, fmt.Sprintf("%s_%s.%s", slug, tsPart, fileExt))
 		}
+		outPath = uniqueExportPath(outPath)
 	} else {
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 			return ExportResult{}, err
@@ -762,4 +763,21 @@ func sanitizeFilename(s string) string {
 		}
 	}
 	return strings.Trim(b.String(), "_")
+}
+
+// uniqueExportPath avoids clobbering an existing auto-named export created in the
+// same second (which also prevents Windows Access Denied when the earlier file is open).
+func uniqueExportPath(p string) string {
+	if _, err := os.Stat(p); os.IsNotExist(err) {
+		return p
+	}
+	ext := filepath.Ext(p)
+	base := strings.TrimSuffix(p, ext)
+	for i := 2; i < 10000; i++ {
+		cand := fmt.Sprintf("%s_%d%s", base, i, ext)
+		if _, err := os.Stat(cand); os.IsNotExist(err) {
+			return cand
+		}
+	}
+	return p
 }
