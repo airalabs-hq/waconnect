@@ -21,6 +21,8 @@
 <p align="center">
   <a href="https://registry.modelcontextprotocol.io"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/MCP%20Registry-Official-B8922E?style=flat&labelColor=1B170F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/MCP%20Registry-Official-9A7722?style=flat&labelColor=FAF6EC" /><img src="https://img.shields.io/badge/MCP%20Registry-Official-9A7722?style=flat&labelColor=FAF6EC" alt="Official MCP Registry" /></picture></a>
   &nbsp;
+  <a href="https://glama.ai/mcp/servers/airalabs-hq/waconnect"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/Glama-MCP%20Listed-B8922E?style=flat&labelColor=1B170F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/Glama-MCP%20Listed-9A7722?style=flat&labelColor=FAF6EC" /><img src="https://img.shields.io/badge/Glama-MCP%20Listed-9A7722?style=flat&labelColor=FAF6EC" alt="Listed on Glama MCP Directory" /></picture></a>
+  &nbsp;
   <a href="https://www.tensorblock.co/mcp/servers/github-airalabs-hq-waconnect-fbf57d08"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/TensorBlock-MCP%20Indexed-B8922E?style=flat&labelColor=1B170F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/TensorBlock-MCP%20Indexed-9A7722?style=flat&labelColor=FAF6EC" /><img src="https://img.shields.io/badge/TensorBlock-MCP%20Indexed-9A7722?style=flat&labelColor=FAF6EC" alt="Indexed on TensorBlock MCP Index" /></picture></a>
 </p>
 
