@@ -156,7 +156,7 @@ After restarting the daemon, reload MCP in your AI client so updated tool defini
 
 ## Tools
 
-9 consolidated tools (`~2,000` tokens total, including native 1:1 voice/video calling & dual-track call recording via `wa_call`). Pass `--mode read_only` to expose only the 4 read tools.
+9 consolidated tools (`~1,970` tokens, `7.8 KB` wire schema), including native 1:1 voice/video calling and dual-track recording via `wa_call`. Pass `--mode read_only` to expose only the 4 read tools.
 
 <div align="center">
   <picture>
@@ -168,11 +168,12 @@ After restarting the daemon, reload MCP in your AI client so updated tool defini
 
 <br />
 
-| MCP Primitive | Available |
+| Capability | Highlights |
 | :--- | :--- |
-| **Voice & Video Calling** | `wa_call` — native 1:1 voice/video calls, automatic dual-track 16 kHz WAV + H.264/MP4 recording, local TTS/audio playback, Call Links, & local call transcripts |
-| **Resources** | `whatsapp://status` · `whatsapp://brief` · `whatsapp://chat/{chat}` |
-| **Prompts** | `catch_up` · `chat_digest` · `draft_reply` |
+| **Voice &amp; Video Calling** | `wa_call`: native 1:1 voice/video calls, automatic dual-track 16 kHz WAV + H.264/MP4 recording, local TTS/audio playback, Call Links, and local Whisper call transcripts |
+| **Rich Media &amp; Local AI** | `wa_media`: inline HD photo previews, PDF text + scanned page previews, video keyframes + audio transcription, HTTP `403/404/410` CDN retry, and context-aware local Whisper (`--auto-transcribe`) |
+| **Protocol &amp; Reliability** | Auto-transcoded 64-bar Opus voice notes, image/video thumbnails &amp; dims, SSRF-hardened link previews, group `[read by: ...]` receipts, `[edited]` history, disappearing timers, accent-insensitive lookup, and automatic `@lid` chat merging |
+| **Resources &amp; Prompts** | Resources: `whatsapp://status` · `whatsapp://brief` · `whatsapp://chat/{chat}` &nbsp;\|&nbsp; Prompts: `catch_up` · `chat_digest` · `draft_reply` |
 
 <details>
 <summary>What's intentionally not included</summary>
@@ -181,8 +182,9 @@ After restarting the daemon, reload MCP in your AI client so updated tool defini
 
 - **Multi-party mesh group VoIP calling.** Native calling (`wa_call`) supports 1:1 voice and video calls with dual-track recording; for group calls, generate a shareable WhatsApp Call Link via `wa_call(action="link", video=true)`.
 - **Cloud speech-to-text.** No audio leaves your machine. `wa_media(transcribe=true)` and `wa_call(action="recordings", transcribe=true)` run your local Whisper CLI (`whisper-cli` / `mlx_whisper` / `whisper` or `WACONNECT_TRANSCRIBE_CMD`) and cache transcripts in local SQLite FTS5.
+- **Meta Business Cloud API bulk broadcasts &amp; catalog browsing.** Built for personal Linked Device accounts rather than high-volume cloud campaigns; incoming product cards, orders, and business templates are parsed natively.
 - **Editing others' messages.** Limited to your own messages per WhatsApp rules (group admins can delete members' messages for everyone).
-- **Remote hosting or web UI.** Bound strictly to loopback (`127.0.0.1` / `::1`) so WhatsApp traffic stays local.
+- **Hosted SaaS or web UI.** Bound strictly to loopback (`127.0.0.1` / `::1`) by default so WhatsApp traffic stays local; self-hosted Docker and authenticated tunnel setups are supported via `--allow-non-loopback` (see [docs/REMOTE_CLIENTS.md](docs/REMOTE_CLIENTS.md)).
 
 </details>
 
@@ -219,7 +221,7 @@ Measured on Apple M4 (`CGO_ENABLED=0`, 2,000 messages, 500 contacts).
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/benchmarks-light.svg" />
-    <img src=".github/assets/benchmarks-light.svg" alt="waconnect v2.0 benchmarks on Apple M4: ResolveChat 133 ns, tools/list 0.11 ms (9 tools), wa_brief 0.15 ms, wa_chat 0.15 ms, wa_search 1.37 ms" width="100%" />
+    <img src=".github/assets/benchmarks-light.svg" alt="waconnect benchmarks on Apple M4: ResolveChat 148 ns, tools/list 0.13 ms (7,867 B, 9 tools), wa_brief 0.18 ms, wa_chat 0.19 ms, wa_search 1.44 ms" width="100%" />
   </picture>
 </div>
 
@@ -235,7 +237,7 @@ Measured on Apple M4 (`CGO_ENABLED=0`, 2,000 messages, 500 contacts).
 
 <br />
 
-One background `waconnect serve` process holds the WhatsApp connection via `whatsmeow`, syncs into SQLite (`~/.waconnect/waconnect.db`), serves MCP on `127.0.0.1:18742/mcp`, and streams live events on `/events`. Agents using `stdio` talk through `waconnect stdio`, which auto-starts the daemon if it isn't running. Pass `--profile <name>` to run multiple isolated WhatsApp accounts side by side.
+One background `waconnect serve` process holds the WhatsApp connection via `whatsmeow` (with `daemon.lock` handoff for zero-relink upgrades, 12-hour presence keepalive, sleep/wake reconnect watchdog, monotonic `HistorySync`, automatic `@lid` chat merging, and app-state LTHash self-healing), syncs into SQLite (`~/.waconnect/waconnect.db`, WAL + `_txlock=immediate`), serves MCP on `127.0.0.1:18742/mcp`, and streams live events on `/events`. Agents using `stdio` talk through `waconnect stdio`, which auto-starts the daemon and auto-loads tokens. Pass `--profile <name>` to run multiple isolated WhatsApp accounts side by side.
 
 ## Privacy & Safety
 
@@ -268,6 +270,7 @@ waconnect stop                       # Stop the background daemon (--all for eve
 ```bash
 waconnect pair                               # Print QR code in terminal
 waconnect pair --phone 919876543210          # Pair with an 8-digit phone code
+waconnect pair --device-name "MacBook"       # Optional custom Linked Devices label
 waconnect export --chat "Rahul" --format whatsapp  # Native WhatsApp phone .txt export
 waconnect export --chat "Rahul" --format zip       # Native .zip bundle (_chat.txt + media)
 waconnect export --chat "Rahul" --format md        # Markdown/json/jsonl/csv/txt (omit --chat for all)
