@@ -341,7 +341,8 @@ Requires Go 1.27+ (see [`go.mod`](go.mod)), with no CGO or external system libra
 <br />
 
 <p align="center">
-  Built with <a href="https://github.com/tulir/whatsmeow">whatsmeow</a>, <a href="https://github.com/rotsch-repos/agentcaller">agentcaller</a>, <a href="https://github.com/modelcontextprotocol/go-sdk">go-sdk</a>, and <a href="https://gitlab.com/cznic/sqlite">modernc.org/sqlite</a>.
+  Built with <a href="https://github.com/tulir/whatsmeow">whatsmeow</a>, <a href="https://github.com/rotsch-repos/agentcaller">agentcaller</a>, <a href="https://github.com/modelcontextprotocol/go-sdk">go-sdk</a>, and <a href="https://gitlab.com/cznic/sqlite">modernc.org/sqlite</a>.<br />
+  Indexed on <a href="https://registry.modelcontextprotocol.io">Official MCP Registry</a> &nbsp;·&nbsp; <a href="https://www.tensorblock.co/mcp/servers/github-airalabs-hq-waconnect-fbf57d08">TensorBlock MCP Index</a>.
 </p>
 
 <br />
