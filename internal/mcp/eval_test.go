@@ -86,10 +86,10 @@ func TestAgentErgonomicsEvalSuite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. tools/list wire byte budget (< 28 KB with 100% parameter descriptions, titles, annotations, and zero outputSchema).
+	// 1. tools/list wire byte budget (< 32 KB with 100% parameter descriptions, titles, annotations, and zero outputSchema).
 	tlRaw := postRawRPC(t, ts.URL+"/mcp", tokens.Full, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": map[string]any{}})
-	if len(tlRaw) >= 28000 {
-		t.Fatalf("tools/list exceeded 28000B budget: got %dB\n%s", len(tlRaw), string(tlRaw))
+	if len(tlRaw) >= 32000 {
+		t.Fatalf("tools/list exceeded 32000B budget: got %dB\n%s", len(tlRaw), string(tlRaw))
 	}
 	if bytes.Contains(tlRaw, []byte("outputSchema")) {
 		t.Fatalf("tools/list unexpectedly contains outputSchema: %s", string(tlRaw))

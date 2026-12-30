@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "waconnect",
   "display_name": "WhatsApp (waconnect)",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "description": "Zero-hop, pure-Go local WhatsApp MCP server with privacy firewall, FTS5 search, media/voice notes, and native VoIP calling.",
   "long_description": "Local-first WhatsApp MCP hub powered by Go + SQLite FTS5. Runs privately on localhost with a fail-closed privacy firewall (blocklist, allowlist, or send_allowlist), OTP redaction, inline image & video keyframe viewing, OGG Opus voice notes, local Whisper transcription, scheduled messages, auto-replies, and native voice/video calling.",
   "author": {

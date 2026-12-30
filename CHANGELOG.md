@@ -4,6 +4,13 @@ All notable changes to `waconnect` are documented in this file.
 
 The release workflow automatically publishes the matching version section below as the GitHub Release notes (and falls back to categorized commit notes if a tag has no entry here yet).
 
+## [v2.0.5] — Crisp Multi-Paragraph Tool Definitions, Explicit Mode Precedence & Full Disambiguation
+
+### MCP Tool Definitions & Agent Ergonomics
+- **Explicit two-way sibling boundaries:** Clarified exact ownership across all multi-mode tool pairs (`wa_send` creates new scheduled sends vs `wa_manage` lists/cancels queued jobs; `wa_manage` manages WhatsApp's remote contact blocklist vs `wa_firewall` hides chats locally from AI agents; `wa_media` transcribes chat/Status media vs `wa_call` transcribes recorded 1:1 phone calls).
+- **Scannable structured descriptions & cross-parameter semantics:** Reformatted all 9 tool descriptions into short, high-density paragraphs covering mode precedence (`wa_send` dispatch order, `wa_chat` `export_format`/`after` precedence), cross-parameter pairings, fallback behavior, and normal return shapes.
+- **Accuracy fix:** Documented `react_emoji="remove"|"none"` to clear reactions and empty `vote_options` to retract poll votes in `wa_send`.
+
 ## [v2.0.4] — Full MCP Tool Definition Quality (100% Schema Coverage), DTLS Security Patch & CodeQL Scanning
 
 ### MCP Tool Definitions & Agent Selection Quality
