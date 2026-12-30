@@ -19,11 +19,13 @@
 </p>
 
 <p align="center">
-  <a href="https://registry.modelcontextprotocol.io/?q=io.github.airalabs-hq%2Fwaconnect"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/MCP%20Registry-Official-B8922E?style=flat&labelColor=1B170F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/MCP%20Registry-Official-9A7722?style=flat&labelColor=FAF6EC" /><img src="https://img.shields.io/badge/MCP%20Registry-Official-9A7722?style=flat&labelColor=FAF6EC" alt="Official MCP Registry" /></picture></a>
+  <a href="https://registry.modelcontextprotocol.io/?q=io.github.airalabs-hq%2Fwaconnect"><img src=".github/assets/badges/award-mcp-registry.svg" alt="Official MCP Registry" height="20" /></a>
   &nbsp;
-  <a href="https://glama.ai/mcp/servers/airalabs-hq/waconnect"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/Glama-MCP%20Listed-B8922E?style=flat&labelColor=1B170F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/Glama-MCP%20Listed-9A7722?style=flat&labelColor=FAF6EC" /><img src="https://img.shields.io/badge/Glama-MCP%20Listed-9A7722?style=flat&labelColor=FAF6EC" alt="Listed on Glama MCP Directory" /></picture></a>
+  <a href="https://glama.ai/mcp/servers/airalabs-hq/waconnect"><img src="https://glama.ai/mcp/servers/airalabs-hq/waconnect/badges/score.svg" alt="waconnect MCP server score on Glama" height="20" /></a>
   &nbsp;
-  <a href="https://www.tensorblock.co/mcp/servers/github-airalabs-hq-waconnect-fbf57d08"><picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/TensorBlock-MCP%20Indexed-B8922E?style=flat&labelColor=1B170F" /><source media="(prefers-color-scheme: light)" srcset="https://img.shields.io/badge/TensorBlock-MCP%20Indexed-9A7722?style=flat&labelColor=FAF6EC" /><img src="https://img.shields.io/badge/TensorBlock-MCP%20Indexed-9A7722?style=flat&labelColor=FAF6EC" alt="Indexed on TensorBlock MCP Index" /></picture></a>
+  <a href="https://glama.ai/mcp/servers/airalabs-hq/waconnect/score"><img src=".github/assets/badges/award-tdqs.svg" alt="TDQS A · 4.9/5" height="20" /></a>
+  &nbsp;
+  <a href="https://www.tensorblock.co/mcp/servers/github-airalabs-hq-waconnect-fbf57d08"><img src=".github/assets/badges/award-tensorblock.svg" alt="Indexed on TensorBlock MCP Index" height="20" /></a>
 </p>
 
 <p align="center">
