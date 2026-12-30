@@ -4,6 +4,12 @@ All notable changes to `waconnect` are documented in this file.
 
 The release workflow automatically publishes the matching version section below as the GitHub Release notes (and falls back to categorized commit notes if a tag has no entry here yet).
 
+## [v2.0.6] — Final Tool Definition Polish (Cross-Parameter Semantics, Error Contracts & Zero Duplication)
+
+### MCP Tool Definitions & Agent Ergonomics
+- **Eliminated schema duplication & clarified cross-parameter semantics:** Tightened `wa_brief`, `wa_search`, `wa_media`, `wa_send`, `wa_manage`, `wa_call`, `wa_pair`, and `wa_firewall` descriptions to add pure non-schema precedence, fallback, clamping, and error-handling rules (preserving `wa_chat` at `5.0/5.0`).
+- **Contract consistency:** Removed the stale `wa_firewall` `action` default note so description and `required: ["action"]` match strictly, and documented explicit error/failure semantics for `wa_manage` and `wa_call`.
+
 ## [v2.0.5] — Crisp Multi-Paragraph Tool Definitions, Explicit Mode Precedence & Full Disambiguation
 
 ### MCP Tool Definitions & Agent Ergonomics
