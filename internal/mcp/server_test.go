@@ -585,8 +585,8 @@ func TestZeroHopToolsInlineQRFirewallAndStdio(t *testing.T) {
 	if len(lines) != 2 || !strings.Contains(lines[1], "wa_brief") || !strings.Contains(lines[1], "wa_chat") {
 		t.Fatalf("unexpected stdio output: %s", stdoutBuf.String())
 	}
-	if len(lines[1]) >= 8400 {
-		t.Fatalf("expected compact 9-tool tools/list < 8400B, got %dB:\n%s", len(lines[1]), lines[1])
+	if len(lines[1]) >= 28000 {
+		t.Fatalf("expected compact 9-tool tools/list < 28000B, got %dB:\n%s", len(lines[1]), lines[1])
 	}
 }
 

@@ -86,13 +86,44 @@ func TestAgentErgonomicsEvalSuite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. tools/list wire byte budget (< 8400 B for all 9 polymorphic full-feature tools including wa_call, zero outputSchema).
+	// 1. tools/list wire byte budget (< 28 KB with 100% parameter descriptions, titles, annotations, and zero outputSchema).
 	tlRaw := postRawRPC(t, ts.URL+"/mcp", tokens.Full, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": map[string]any{}})
-	if len(tlRaw) >= 8400 {
-		t.Fatalf("tools/list exceeded 8400B budget: got %dB\n%s", len(tlRaw), string(tlRaw))
+	if len(tlRaw) >= 28000 {
+		t.Fatalf("tools/list exceeded 28000B budget: got %dB\n%s", len(tlRaw), string(tlRaw))
 	}
 	if bytes.Contains(tlRaw, []byte("outputSchema")) {
 		t.Fatalf("tools/list unexpectedly contains outputSchema: %s", string(tlRaw))
+	}
+	var tlParsed struct {
+		Result struct {
+			Tools []struct {
+				Name        string         `json:"name"`
+				Title       string         `json:"title"`
+				Description string         `json:"description"`
+				Annotations map[string]any `json:"annotations"`
+				InputSchema struct {
+					Properties map[string]struct {
+						Description string `json:"description"`
+					} `json:"properties"`
+				} `json:"inputSchema"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(tlRaw, &tlParsed); err != nil {
+		t.Fatalf("unmarshal tools/list: %v", err)
+	}
+	for _, tool := range tlParsed.Result.Tools {
+		if strings.TrimSpace(tool.Title) == "" || strings.TrimSpace(tool.Description) == "" {
+			t.Fatalf("tool %q missing title or description", tool.Name)
+		}
+		if len(tool.Annotations) < 4 {
+			t.Fatalf("tool %q missing full 4-field MCP annotations: %+v", tool.Name, tool.Annotations)
+		}
+		for propName, prop := range tool.InputSchema.Properties {
+			if strings.TrimSpace(prop.Description) == "" {
+				t.Fatalf("tool %q property %q missing schema description", tool.Name, propName)
+			}
+		}
 	}
 
 	// 2. Resources, dynamic ResourceTemplate (whatsapp://chat/{chat}), and 3 native Prompts.

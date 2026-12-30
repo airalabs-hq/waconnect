@@ -4,6 +4,18 @@ All notable changes to `waconnect` are documented in this file.
 
 The release workflow automatically publishes the matching version section below as the GitHub Release notes (and falls back to categorized commit notes if a tag has no entry here yet).
 
+## [v2.0.4] — Full MCP Tool Definition Quality (100% Schema Coverage), DTLS Security Patch & CodeQL Scanning
+
+### MCP Tool Definitions & Agent Selection Quality
+- **100% parameter schema documentation across all 9 tools:** Added explicit `title`, complete 4-field MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), per-parameter JSON Schema `description`s, defaults, and bounds across all 115 input parameters (`wa_brief`, `wa_chat`, `wa_search`, `wa_media`, `wa_send`, `wa_manage`, `wa_call`, `wa_pair`, `wa_firewall`).
+- **Crisp sibling disambiguation & behavioral transparency:** Rewrote every tool description with explicit when/when-not usage boundaries referencing sibling tools, clear mode-selection rules, irreversible/rate-limit/privacy disclosures, return shapes, and explanation of `wa_firewall`'s intentional one-way CLI unblock boundary.
+- **Automated schema regression gate:** Added unit test assertions verifying 100% parameter description coverage, display titles, and full 4-field MCP annotations on every tool, validated cleanly with `mcp-tdqs lint --fail-on warning` (`0 errors, 0 warnings`).
+
+### Security & Maintenance
+- **Patched 7 `pion/dtls/v3` CVEs (`3.1.2 → 3.1.14`):** Merged Dependabot security update (`#3`) covering 2 Critical, 2 High, and 3 Medium DTLS vulnerabilities used by native WebRTC calling.
+- **Enabled GitHub CodeQL (Go) scanning:** Added `.github/workflows/codeql.yml` for continuous static security analysis on `master`, pull requests, and weekly schedules.
+- **README polish:** Deep-linked the Official MCP Registry badge directly to `io.github.airalabs-hq/waconnect` and refreshed verified Apple M4 benchmark figures.
+
 ## [v2.0.3] — Ecosystem Hardening, Allowlist Firewall, Rich Media/PDF/Video AI, Zero-Relink Upgrades & Cross-OS Polish
 
 ### Zero-Relink Upgrades, Reliability & 2026 WhatsApp Protocol

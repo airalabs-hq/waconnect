@@ -561,10 +561,10 @@ func TestAuditStatusSnapshotFieldsBeforeServerIDAndToolsListUnder8000(t *testing
 	ctx := context.Background()
 	ts, _, mwa, tokens := setupTestServer(t, true)
 
-	// 1. tools/list wire payload strictly < 8000 bytes (and < 8400 budget).
+	// 1. tools/list wire payload stays under 28 KB with 100% documented schemas across all 9 tools.
 	tlRaw := postRawRPC(t, ts.URL+"/mcp", tokens.Full, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": map[string]any{}})
-	if len(tlRaw) >= 8000 {
-		t.Fatalf("expected tools/list < 8000B target, got %dB\n%s", len(tlRaw), string(tlRaw))
+	if len(tlRaw) >= 28000 {
+		t.Fatalf("expected tools/list < 28000B budget, got %dB\n%s", len(tlRaw), string(tlRaw))
 	}
 
 	// 2. StatusSnapshot timelock, passkey, and history sync progress surfaced in wa_brief and whatsapp://status.
