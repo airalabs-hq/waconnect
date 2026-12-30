@@ -4,6 +4,12 @@ All notable changes to `waconnect` are documented in this file.
 
 The release workflow automatically publishes the matching version section below as the GitHub Release notes (and falls back to categorized commit notes if a tag has no entry here yet).
 
+## [v2.0.7] — Zero-Redundancy Tool Schemas & Scannable Mode-Precedence Formatting
+
+### MCP Tool Definitions
+- **Eliminated description-to-schema duplication** across `wa_brief`, `wa_search`, `wa_media`, `wa_send`, `wa_manage`, `wa_call`, `wa_pair`, and `wa_firewall` (preserving `wa_chat` unchanged at `5.0/5.0`).
+- **Improved scannability:** Structured multi-mode parameter rules for `wa_send`, `wa_manage`, and `wa_call` into crisp bullet points and tightened prose across all tools.
+
 ## [v2.0.6] — Final Tool Definition Polish (Cross-Parameter Semantics, Error Contracts & Zero Duplication)
 
 ### MCP Tool Definitions & Agent Ergonomics

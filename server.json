@@ -3,7 +3,7 @@
   "name": "io.github.airalabs-hq/waconnect",
   "title": "waconnect",
   "description": "Local-first WhatsApp MCP hub with inline QR pairing, 1:1 voice/video calls, and privacy firewall.",
-  "version": "2.0.6",
+  "version": "2.0.7",
   "websiteUrl": "https://github.com/airalabs-hq/waconnect",
   "repository": {
     "url": "https://github.com/airalabs-hq/waconnect",
