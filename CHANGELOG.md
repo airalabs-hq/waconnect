@@ -4,6 +4,17 @@ All notable changes to `waconnect` are documented in this file.
 
 The release workflow automatically publishes the matching version section below as the GitHub Release notes (and falls back to categorized commit notes if a tag has no entry here yet).
 
+## [v2.0.8] — Deleted-Message Retention & WhatsApp Status Views / Likes
+
+### Local History & Search
+- **Always-on deleted-message retention:** Revoked (`Delete for everyone`) and locally deleted (`Delete for me`) messages preserve their original text, edit history, media caption, filename, or voice transcript in `original_body` instead of wiping it.
+- **Readable & searchable deleted history:** `wa_chat` and `wa_search` display `[deleted] (was: "...")` / `[deleted for me] (was: "...")` with full OTP redaction and privacy-firewall enforcement, and `wa_search` now matches preserved `original_body` without any schema migration or session relink.
+
+### WhatsApp Status Views & Likes
+- **New `wa_manage` `status_views` action:** Inspect who viewed and liked (`💚`) your own WhatsApp Status updates with merged view/like timestamps, LID-to-contact name resolution, and privacy-firewall filtering.
+- **Inline counts in `status_list`:** Your own synced Statuses now display compact view & like counts (`| N view(s), M like(s)`).
+- **Phone `HistorySync` Status receipt ingestion:** Imports `StatusV3Messages` along with embedded reactions and `UserReceipt` `read`/`played` views so views recorded while offline sync automatically.
+
 ## [v2.0.7] — Zero-Redundancy Tool Schemas & Scannable Mode-Precedence Formatting
 
 ### MCP Tool Definitions

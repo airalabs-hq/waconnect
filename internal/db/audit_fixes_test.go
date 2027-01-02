@@ -1063,3 +1063,100 @@ func TestPruneOldMessagesDryRunAndRealPrune(t *testing.T) {
 		t.Fatal("firewall tables damaged by prune")
 	}
 }
+
+func TestDeletedRetentionAndStatusViewsLikes(t *testing.T) {
+	ctx := context.Background()
+	d, err := db.Open(filepath.Join(t.TempDir(), "del_status.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+
+	alice := "919800111111@s.whatsapp.net"
+	bob := "919800222222@s.whatsapp.net"
+	aliceLID := "201999888777@lid"
+	now := time.Now().Unix()
+
+	if err := d.UpsertBatch(ctx, db.Batch{
+		Contacts: []db.Contact{
+			{JID: alice, Phone: "919800111111", FullName: "Alice Rao"},
+			{JID: bob, Phone: "919800222222", FullName: "Bob Blocked"},
+		},
+		Chats: []db.Chat{
+			{JID: alice, Name: "Alice Rao", Phone: "919800111111", LastMessageAt: now},
+		},
+		Messages: []db.Message{
+			{ChatJID: alice, ID: "m_txt", SenderJID: alice, SenderName: "Alice Rao", Timestamp: now - 50, MsgType: "text", Body: "My verification code is 558899 at cafe"},
+			{ChatJID: alice, ID: "m_edit_del", SenderJID: alice, SenderName: "Alice Rao", Timestamp: now - 40, MsgType: "text", Body: "Initial draft"},
+			{ChatJID: alice, ID: "m_img", SenderJID: alice, SenderName: "Alice Rao", Timestamp: now - 30, MsgType: "image", MediaCaption: "Receipt photo"},
+			{ChatJID: alice, ID: "m_doc", SenderJID: alice, SenderName: "Alice Rao", Timestamp: now - 20, MsgType: "document", MediaFilename: "budget_q1.pdf"},
+			{ChatJID: alice, ID: "m_dfm", SenderJID: "me", FromMe: true, Timestamp: now - 10, MsgType: "text", Body: "Deleted on my phone"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.UpsertLID(ctx, aliceLID, alice)
+
+	// 1. Revoke preserves text, edited+revoked chain, media caption, and document filename; double-revoke is idempotent.
+	_ = d.MarkMessageDeleted(ctx, alice, "m_txt")
+	_ = d.MarkMessageDeleted(ctx, alice, "m_txt")
+	if m, _ := d.GetMessage(ctx, alice, "m_txt"); m == nil || m.MsgType != "deleted" || m.Body != "[deleted]" || m.OriginalBody != "My verification code is 558899 at cafe" {
+		t.Fatalf("m_txt unexpected: %+v", m)
+	}
+
+	_ = d.UpdateMessageBody(ctx, alice, "m_edit_del", "Updated text")
+	_ = d.MarkMessageDeleted(ctx, alice, "m_edit_del")
+	if m, _ := d.GetMessage(ctx, alice, "m_edit_del"); m == nil || m.OriginalBody != "Updated text (originally: Initial draft)" {
+		t.Fatalf("m_edit_del unexpected: %+v", m)
+	}
+
+	_ = d.MarkMessageDeleted(ctx, alice, "m_img")
+	if m, _ := d.GetMessage(ctx, alice, "m_img"); m == nil || m.MediaCaption != "" || m.OriginalBody != "[image] Receipt photo" {
+		t.Fatalf("m_img unexpected: %+v", m)
+	}
+
+	_ = d.MarkMessageDeleted(ctx, alice, "m_doc")
+	if m, _ := d.GetMessage(ctx, alice, "m_doc"); m == nil || m.OriginalBody != "[document: budget_q1.pdf]" {
+		t.Fatalf("m_doc unexpected: %+v", m)
+	}
+
+	// 2. DeleteForMe preserves original_body with '[deleted for me]' and subsequent revoke upgrades label without clobbering original_body.
+	_ = d.MarkMessageDeletedForMe(ctx, alice, "m_dfm")
+	if m, _ := d.GetMessage(ctx, alice, "m_dfm"); m == nil || m.MsgType != "deleted" || m.Body != "[deleted for me]" || m.OriginalBody != "Deleted on my phone" {
+		t.Fatalf("m_dfm unexpected after delete-for-me: %+v", m)
+	}
+	_ = d.MarkMessageDeleted(ctx, alice, "m_dfm")
+	if m, _ := d.GetMessage(ctx, alice, "m_dfm"); m == nil || m.Body != "[deleted]" || m.OriginalBody != "Deleted on my phone" {
+		t.Fatalf("m_dfm unexpected after revoke: %+v", m)
+	}
+
+	// 3. SearchMessages finds deleted content by OriginalBody and redacts OTP!
+	hits, err := d.SearchMessages(ctx, db.SearchOptions{Query: "cafe", Limit: 5})
+	if err != nil || len(hits) != 1 || hits[0].Message.ID != "m_txt" || strings.Contains(hits[0].Message.OriginalBody, "558899") || !strings.Contains(hits[0].Message.OriginalBody, "[REDACTED_OTP]") {
+		t.Fatalf("SearchMessages deleted original_body failed: hits=%+v err=%v", hits, err)
+	}
+
+	// 4. StatusViewsForIDs & StatusReactionsForIDs resolve LIDs, ignore 'delivered'-only receipts, and filter blocked contacts.
+	_ = d.UpsertStatus(ctx, db.StatusUpdate{
+		ID: "st_own", SenderJID: "me", SenderName: "Me", FromMe: true, Timestamp: now - 60, MsgType: "video", MediaCaption: "Launch demo",
+	})
+	_ = d.UpsertMessageReceipts(ctx, "status@broadcast", []string{"st_own"}, aliceLID, "", "read", now-30)
+	_ = d.UpsertMessageReceipts(ctx, "status@broadcast", []string{"st_own"}, bob, "", "read", now-25)
+	_ = d.UpsertMessageReceipts(ctx, "status@broadcast", []string{"st_own"}, "919800333333@s.whatsapp.net", "", "delivered", now-20)
+	_ = d.UpsertReaction(ctx, db.Reaction{ChatJID: "status@broadcast", TargetMsgID: "st_own", SenderJID: aliceLID, Emoji: "💚", Timestamp: now - 28})
+	_ = d.UpsertReaction(ctx, db.Reaction{ChatJID: "status@broadcast", TargetMsgID: "st_own", SenderJID: bob, Emoji: "💚", Timestamp: now - 24})
+	_ = d.SetChatBlocked(ctx, bob, true)
+
+	own, err := d.ListOwnStatuses(ctx, now-3600, 10)
+	if err != nil || len(own) != 1 || own[0].ID != "st_own" {
+		t.Fatalf("ListOwnStatuses unexpected: %+v err=%v", own, err)
+	}
+	views := d.StatusViewsForIDs(ctx, []string{"st_own"})["st_own"]
+	if len(views) != 1 || views[0].ViewerJID != alice || views[0].ViewerName != "Alice Rao" || views[0].Status != "read" {
+		t.Fatalf("StatusViewsForIDs unexpected (blocked/delivered should be excluded): %+v", views)
+	}
+	likes := d.StatusReactionsForIDs(ctx, []string{"st_own"})["st_own"]
+	if len(likes) != 1 || likes[0].SenderJID != alice || likes[0].SenderName != "Alice Rao" || likes[0].Emoji != "💚" {
+		t.Fatalf("StatusReactionsForIDs unexpected: %+v", likes)
+	}
+}

@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	Version            = "2.0.7"
+	Version            = "2.0.8"
 	maxPayloadRunes    = 12000
 	maxBatchChatsRead  = 5
 	maxBatchManage     = 25
@@ -1768,7 +1768,7 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 		Name:        "wa_manage",
 		Title:       "Manage WhatsApp Account, Chats, Groups & Automation",
 		Description: "Administer WhatsApp account profile/privacy, chat states, contacts, labels, groups, communities, channels, Status metadata, WhatsApp's remote contact blocklist, existing scheduled sends, and local auto-reply triggers.\nUse for admin mutations, account/group/channel lookups, remote WhatsApp blocking (block_contact), and listing/canceling scheduled jobs (schedule_list/schedule_cancel). Do NOT use to read/browse chats (use wa_chat), search messages (use wa_search), send/edit/revoke or create new scheduled sends (use wa_send), control calls (use wa_call), or hide chats locally from AI agents (use wa_firewall).\nParameter rules:\n- Batching: chats[] overrides chat for up to 25 chat-state targets and is ignored on group/community actions.\n- Scopes & toggles: reset_invite=true converts read-only group_invite_link into a mutating revocation; from_me scopes message_id ownership on star/pin/delete_for_me/label_message; subgroup pairs with community chat on community_link/unlink.\n- Fallbacks & resolution: text defaults to 'pending' on schedule_list and substitutes when message_id (schedule_cancel) or invite_link (resolve_link) is omitted; chat and participants enforce strict unambiguous matching.\nBehavior & errors: requires a paired session and full-access token. Destructive actions (delete_chat, clear_chat, delete_for_me, contact_delete, group_leave, group_remove, status_delete, channel_delete_post, schedule_cancel, autoreply_delete) permanently remove data or membership. Ambiguous targets return candidates without mutating, firewalled targets error immediately (mutating actions require send access), missing fields return self-correcting errors, batch calls report per-target outcomes, and responses return ok:<action> confirmations or lists capped at 12 KB.",
-		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["mark_read","mark_unread","mark_played","archive","unarchive","mute","unmute","pin","unpin","pin_message","unpin_message","keep_message","unkeep_message","lock_chat","unlock_chat","star","unstar","delete_chat","clear_chat","delete_for_me","disappearing","default_disappearing","typing","profile_pic","user_info","business_profile","presence","set_presence","check_whatsapp","contacts_list","contact_save","contact_delete","blocklist","block_contact","unblock_contact","set_about","set_push_name","set_profile_photo","contact_qr_link","resolve_link","order_details","privacy_get","privacy_set","label_list","label_edit","label_chat","label_message","call_reject","schedule_list","schedule_cancel","autoreply_list","autoreply_add","autoreply_toggle","autoreply_delete","status_list","status_post","status_delete","status_privacy","status_mute","status_unmute","status_reply","channel_list","channel_info","channel_preview","channel_messages","channel_mark_viewed","channel_follow","channel_unfollow","channel_mute","channel_unmute","channel_react","channel_create","channel_post","channel_delete_post","channel_live_updates","group_list","group_info","group_create","group_preview_invite","group_join","group_rename","group_description","group_photo","group_announce","group_locked","group_approval","group_member_add_mode","group_requests","group_approve","group_reject","group_add","group_remove","group_promote","group_demote","group_invite_link","group_leave","community_create","community_subgroups","community_participants","community_link","community_unlink"],"description":"Administrative action across chat states, contacts, privacy, labels, schedules, auto-replies, Statuses, Channels, Groups, or Communities."},"chat":{"type":"string","description":"Target chat, contact, group, community, or channel (name, phone, JID, or @lid)."},"chats":{"type":"array","items":{"type":"string"},"description":"Up to 25 target chats for batch chat-state actions."},"subgroup":{"type":"string","description":"Child group name or JID for community_link/community_unlink."},"message_id":{"type":"string","description":"Message ID, schedule ID, or auto-reply rule ID."},"from_me":{"type":"boolean","default":false,"description":"Whether message_id was sent by you."},"delete_media":{"type":"boolean","default":false,"description":"Also delete media files on delete_chat or clear_chat."},"duration":{"type":"string","description":"Span for mute ('8h','1w','forever'), disappearing ('off','24h','7d','90d'), pin_message ('24h','7d','30d'), typing ('composing','paused','recording'), or autoreply cooldown seconds."},"label":{"type":"string","description":"Business label ID or name (label_edit, label_chat, label_message)."},"name":{"type":"string","description":"Name for group/community/channel create or rename, contact_save, set_push_name, label_edit, or autoreply_add."},"description":{"type":"string","description":"Group/channel description, privacy_set setting key, or autoreply_add match keyword."},"invite_link":{"type":"string","description":"Group/channel invite URL or code."},"file_path":{"type":"string","description":"Local media file path (set_profile_photo, group_photo, status_post, channel_post, channel_create)."},"enabled":{"type":"boolean","description":"Toggle for group settings, label_chat/message, autoreply_toggle, or autoreply_add DM-only scope."},"text":{"type":"string","description":"Text value for set_about, status_post/reply, channel_post, privacy_set value, order_details token, autoreply_add reply body, or schedule_list filter."},"call_id":{"type":"string","description":"Incoming WhatsApp call ID for call_reject."},"server_id":{"type":"integer","description":"Channel post server ID (channel_mark_viewed, channel_react, channel_delete_post)."},"before_server_id":{"type":"integer","description":"Pagination cursor for channel_messages: posts older than this server ID."},"emoji":{"type":"string","description":"Reaction emoji for channel_react (empty removes)."},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Max rows for list actions (default 25, max 100)."},"participants":{"type":"array","items":{"type":"string"},"description":"Member names, phones, or JIDs for group membership/admin actions."},"phones":{"type":"array","items":{"type":"string"},"description":"International phone digits for check_whatsapp, user_info, contact_save, or contact_delete."},"reset_invite":{"type":"boolean","default":false,"description":"Revoke and regenerate the invite link on group_invite_link."}}}`),
+		InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["mark_read","mark_unread","mark_played","archive","unarchive","mute","unmute","pin","unpin","pin_message","unpin_message","keep_message","unkeep_message","lock_chat","unlock_chat","star","unstar","delete_chat","clear_chat","delete_for_me","disappearing","default_disappearing","typing","profile_pic","user_info","business_profile","presence","set_presence","check_whatsapp","contacts_list","contact_save","contact_delete","blocklist","block_contact","unblock_contact","set_about","set_push_name","set_profile_photo","contact_qr_link","resolve_link","order_details","privacy_get","privacy_set","label_list","label_edit","label_chat","label_message","call_reject","schedule_list","schedule_cancel","autoreply_list","autoreply_add","autoreply_toggle","autoreply_delete","status_list","status_views","status_post","status_delete","status_privacy","status_mute","status_unmute","status_reply","channel_list","channel_info","channel_preview","channel_messages","channel_mark_viewed","channel_follow","channel_unfollow","channel_mute","channel_unmute","channel_react","channel_create","channel_post","channel_delete_post","channel_live_updates","group_list","group_info","group_create","group_preview_invite","group_join","group_rename","group_description","group_photo","group_announce","group_locked","group_approval","group_member_add_mode","group_requests","group_approve","group_reject","group_add","group_remove","group_promote","group_demote","group_invite_link","group_leave","community_create","community_subgroups","community_participants","community_link","community_unlink"],"description":"Administrative action across chat states, contacts, privacy, labels, schedules, auto-replies, Statuses, Channels, Groups, or Communities."},"chat":{"type":"string","description":"Target chat, contact, group, community, or channel (name, phone, JID, or @lid)."},"chats":{"type":"array","items":{"type":"string"},"description":"Up to 25 target chats for batch chat-state actions."},"subgroup":{"type":"string","description":"Child group name or JID for community_link/community_unlink."},"message_id":{"type":"string","description":"Message ID, status ID, schedule ID, or auto-reply rule ID."},"from_me":{"type":"boolean","default":false,"description":"Whether message_id was sent by you."},"delete_media":{"type":"boolean","default":false,"description":"Also delete media files on delete_chat or clear_chat."},"duration":{"type":"string","description":"Span for mute ('8h','1w','forever'), disappearing ('off','24h','7d','90d'), pin_message ('24h','7d','30d'), typing ('composing','paused','recording'), or autoreply cooldown seconds."},"label":{"type":"string","description":"Business label ID or name (label_edit, label_chat, label_message)."},"name":{"type":"string","description":"Name for group/community/channel create or rename, contact_save, set_push_name, label_edit, or autoreply_add."},"description":{"type":"string","description":"Group/channel description, privacy_set setting key, or autoreply_add match keyword."},"invite_link":{"type":"string","description":"Group/channel invite URL or code."},"file_path":{"type":"string","description":"Local media file path (set_profile_photo, group_photo, status_post, channel_post, channel_create)."},"enabled":{"type":"boolean","description":"Toggle for group settings, label_chat/message, autoreply_toggle, or autoreply_add DM-only scope."},"text":{"type":"string","description":"Text value for set_about, status_post/reply, channel_post, privacy_set value, order_details token, autoreply_add reply body, or schedule_list filter."},"call_id":{"type":"string","description":"Incoming WhatsApp call ID for call_reject."},"server_id":{"type":"integer","description":"Channel post server ID (channel_mark_viewed, channel_react, channel_delete_post)."},"before_server_id":{"type":"integer","description":"Pagination cursor for channel_messages: posts older than this server ID."},"emoji":{"type":"string","description":"Reaction emoji for channel_react (empty removes)."},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Max rows for list actions (default 25, max 100)."},"participants":{"type":"array","items":{"type":"string"},"description":"Member names, phones, or JIDs for group membership/admin actions."},"phones":{"type":"array","items":{"type":"string"},"description":"International phone digits for check_whatsapp, user_info, contact_save, or contact_delete."},"reset_invite":{"type":"boolean","default":false,"description":"Revoke and regenerate the invite link on group_invite_link."}}}`),
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false, OpenWorldHint: boolPtr(true)},
 	}, func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
 		var args manageArgs
@@ -2019,16 +2019,121 @@ func (s *Service) regManage(srv *sdkmcp.Server) {
 			if len(items) == 0 {
 				b.WriteString("(no recent status updates synced)\n")
 			} else {
+				var ownIDs []string
+				for _, st := range items {
+					if st.FromMe {
+						ownIDs = append(ownIDs, st.ID)
+					}
+				}
+				viewsByID := s.db.StatusViewsForIDs(ctx, ownIDs)
+				likesByID := s.db.StatusReactionsForIDs(ctx, ownIDs)
 				for _, st := range items {
 					content := firstNonEmpty(st.Body, st.MediaCaption, "["+st.MsgType+"]")
 					if st.MsgType != "text" && st.Body == "" && st.MediaCaption != "" {
 						content = "[" + st.MsgType + "] " + st.MediaCaption
 					}
-					fmt.Fprintf(&b, "- [%s] %s: %s (id:%s)\n", fmtCompactTime(st.Timestamp, now), db.SanitizeUntrusted(st.SenderName), db.SanitizeUntrusted(db.RedactOTP(content)), st.ID)
+					stats := ""
+					if st.FromMe {
+						vc := len(viewsByID[st.ID])
+						lc := len(likesByID[st.ID])
+						if vc > 0 || lc > 0 {
+							stats = fmt.Sprintf(" | %d view(s), %d like(s)", vc, lc)
+						}
+					}
+					fmt.Fprintf(&b, "- [%s] %s: %s%s (id:%s)\n", fmtCompactTime(st.Timestamp, now), db.SanitizeUntrusted(st.SenderName), db.SanitizeUntrusted(db.RedactOTP(content)), stats, st.ID)
 				}
 			}
 			b.WriteString("</whatsapp_messages>")
 			return textResult(b.String()), nil
+		}
+		if action == "status_views" {
+			if s.db.IsBlocked("status@broadcast") {
+				return errResult("WhatsApp Status is blocked by the privacy firewall. Ask the user to allow `status@broadcast` via CLI (`waconnect firewall allow status@broadcast`)."), nil
+			}
+			now := time.Now()
+			var ownStatuses []db.StatusUpdate
+			if targetID := firstNonEmpty(args.MessageID, args.Text); targetID != "" {
+				st, err := s.db.GetStatus(ctx, targetID)
+				if err != nil {
+					return errResult(fmt.Sprintf("Failed to load status %q: %v", targetID, err)), nil
+				}
+				if st == nil {
+					return errResult(fmt.Sprintf("No synced Status matched id %q. Call wa_manage(action=\"status_list\") to find status IDs.", targetID)), nil
+				}
+				if !st.FromMe {
+					return errResult(fmt.Sprintf("Status %q was posted by %s; WhatsApp only provides viewer lists for your own posted Status updates.", st.ID, db.SanitizeUntrusted(st.SenderName))), nil
+				}
+				st.Body = db.RedactOTP(st.Body)
+				st.MediaCaption = db.RedactOTP(st.MediaCaption)
+				ownStatuses = []db.StatusUpdate{*st}
+			} else {
+				afterTS := now.Add(-7 * 24 * time.Hour).Unix()
+				if d := strings.TrimSpace(args.Duration); d != "" {
+					parsed, pErr := db.ParseTimeSpec(d, now)
+					if pErr != nil || parsed <= 0 {
+						return errResult(fmt.Sprintf("Invalid status_views duration %q (use e.g. '24h', '7d', 'today', or RFC3339).", d)), nil
+					}
+					afterTS = parsed
+				}
+				var err error
+				ownStatuses, err = s.db.ListOwnStatuses(ctx, afterTS, clamp(args.Limit, 10, 50))
+				if err != nil {
+					return errResult(fmt.Sprintf("Failed to list your statuses: %v", err)), nil
+				}
+			}
+			ids := make([]string, len(ownStatuses))
+			for i, st := range ownStatuses {
+				ids[i] = st.ID
+			}
+			viewsByID := s.db.StatusViewsForIDs(ctx, ids)
+			likesByID := s.db.StatusReactionsForIDs(ctx, ids)
+			var b strings.Builder
+			fmt.Fprintf(&b, "Your WhatsApp Status views & likes (%d status(es)):\n<whatsapp_messages>\n", len(ownStatuses))
+			if len(ownStatuses) == 0 {
+				b.WriteString("(no own status updates synced in this window)\n")
+			} else {
+				for _, st := range ownStatuses {
+					content := firstNonEmpty(st.Body, st.MediaCaption, "["+st.MsgType+"]")
+					if st.MsgType != "text" && st.Body == "" && st.MediaCaption != "" {
+						content = "[" + st.MsgType + "] " + st.MediaCaption
+					}
+					vs := viewsByID[st.ID]
+					ls := likesByID[st.ID]
+					fmt.Fprintf(&b, "- [%s] %s — %d view(s), %d like(s) (id:%s)\n",
+						fmtCompactTime(st.Timestamp, now), db.SanitizeUntrusted(db.RedactOTP(content)), len(vs), len(ls), st.ID)
+					likeByJID := make(map[string]db.StatusReaction, len(ls))
+					for _, l := range ls {
+						likeByJID[l.SenderJID] = l
+					}
+					seenJID := make(map[string]bool, len(vs))
+					for _, v := range vs {
+						seenJID[v.ViewerJID] = true
+						if l, liked := likeByJID[v.ViewerJID]; liked {
+							fmt.Fprintf(&b, "  • %s — viewed %s · %s liked %s\n",
+								db.SanitizeUntrusted(v.ViewerName), fmtCompactTime(v.Timestamp, now), db.SanitizeUntrusted(l.Emoji), fmtCompactTime(l.Timestamp, now))
+						} else {
+							fmt.Fprintf(&b, "  • %s — viewed %s\n",
+								db.SanitizeUntrusted(v.ViewerName), fmtCompactTime(v.Timestamp, now))
+						}
+					}
+					for _, l := range ls {
+						if seenJID[l.SenderJID] {
+							continue
+						}
+						fmt.Fprintf(&b, "  • %s — %s liked %s\n",
+							db.SanitizeUntrusted(l.SenderName), db.SanitizeUntrusted(l.Emoji), fmtCompactTime(l.Timestamp, now))
+					}
+					if len(vs) == 0 && len(ls) == 0 {
+						b.WriteString("  (no views or likes recorded)\n")
+					}
+				}
+			}
+			b.WriteString("</whatsapp_messages>")
+			out := b.String()
+			if len([]rune(out)) > 12000 {
+				out = truncateRunes(out, 11900) + "\n[truncated at 12KB — pass message_id or smaller limit/duration]\n</whatsapp_messages>"
+			}
+			return textResult(out), nil
 		}
 		if action == "status_post" {
 			if s.db.IsSendBlocked("status@broadcast") {
@@ -3325,6 +3430,13 @@ func appendCompactMsg(b *strings.Builder, m db.Message, now time.Time, includeCh
 				content = body
 			} else {
 				content = "[" + m.MsgType + "]"
+			}
+			if m.MsgType == "deleted" && m.OriginalBody != "" {
+				orig := singleLine(m.OriginalBody)
+				if !alreadyRedacted {
+					orig = db.RedactOTP(orig)
+				}
+				content += ` (was: "` + orig + `")`
 			}
 		}
 		if capText != "" {

@@ -641,3 +641,72 @@ func TestAuditStatusSnapshotFieldsBeforeServerIDAndToolsListUnder8000(t *testing
 		t.Fatalf("expected wa_call recordings transcribe to pass chat prompt context, got err=%v body=%s", err, extractText(txRes))
 	}
 }
+
+func TestDeletedMessageDisplayAndStatusViewsMCP(t *testing.T) {
+	ts, d, _, tokens := setupTestServer(t, true)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	peer := "919876543210@s.whatsapp.net"
+	likerOnly := "915555555555@s.whatsapp.net"
+
+	// 1. Deleted messages render [deleted] (was: "...") and [deleted for me] (was: "...") with OTP redaction.
+	_ = d.UpsertMessage(ctx, db.Message{
+		ChatJID: peer, ID: "del_rev", SenderJID: peer, SenderName: "Rahul Sharma",
+		Timestamp: now - 30, MsgType: "text", Body: "My secret code is 443322 for dinner",
+	})
+	_ = d.UpsertMessage(ctx, db.Message{
+		ChatJID: peer, ID: "del_me", SenderJID: "me", FromMe: true,
+		Timestamp: now - 20, MsgType: "text", Body: "Removed from my phone",
+	})
+	_ = d.MarkMessageDeleted(ctx, peer, "del_rev")
+	_ = d.MarkMessageDeletedForMe(ctx, peer, "del_me")
+
+	chatRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_chat", map[string]any{"chat": "Rahul Sharma", "limit": 10})
+	chatTxt := extractText(chatRes)
+	if err != nil || chatRes.IsError {
+		t.Fatalf("wa_chat failed: err=%v body=%s", err, chatTxt)
+	}
+	if !strings.Contains(chatTxt, `[deleted] (was: "My secret code is [REDACTED_OTP] for dinner")`) || strings.Contains(chatTxt, "443322") {
+		t.Fatalf("expected OTP-redacted deleted message preview in wa_chat:\n%s", chatTxt)
+	}
+	if !strings.Contains(chatTxt, `[deleted for me] (was: "Removed from my phone")`) {
+		t.Fatalf("expected deleted-for-me preview in wa_chat:\n%s", chatTxt)
+	}
+
+	searchRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_search", map[string]any{"query": "dinner"})
+	searchTxt := extractText(searchRes)
+	if err != nil || searchRes.IsError || !strings.Contains(searchTxt, `[deleted] (was: "My secret code is [REDACTED_OTP] for dinner")`) {
+		t.Fatalf("expected wa_search to find deleted original_body:\n%s", searchTxt)
+	}
+
+	// 2. status_list shows inline view/like counts on own statuses, and status_views lists viewers + 💚 likes.
+	_ = d.UpsertStatus(ctx, db.StatusUpdate{
+		ID: "st_my_1", SenderJID: "me", SenderName: "Me", FromMe: true,
+		Timestamp: now - 120, MsgType: "image", MediaCaption: "Sunset view",
+	})
+	_ = d.UpsertStatus(ctx, db.StatusUpdate{
+		ID: "st_peer_1", SenderJID: peer, SenderName: "Rahul Sharma", FromMe: false,
+		Timestamp: now - 100, MsgType: "text", Body: "Peer story",
+	})
+	_ = d.UpsertMessageReceipts(ctx, "status@broadcast", []string{"st_my_1"}, peer, "", "read", now-90)
+	_ = d.UpsertReaction(ctx, db.Reaction{ChatJID: "status@broadcast", TargetMsgID: "st_my_1", SenderJID: peer, Emoji: "💚", Timestamp: now - 85})
+	_ = d.UpsertReaction(ctx, db.Reaction{ChatJID: "status@broadcast", TargetMsgID: "st_my_1", SenderJID: likerOnly, SenderName: "Priya", Emoji: "💚", Timestamp: now - 80})
+
+	listRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{"action": "status_list"})
+	listTxt := extractText(listRes)
+	if err != nil || listRes.IsError || !strings.Contains(listTxt, "1 view(s), 2 like(s)") {
+		t.Fatalf("expected inline view/like summary in status_list, got err=%v body:\n%s", err, listTxt)
+	}
+
+	viewsRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{"action": "status_views", "message_id": "st_my_1"})
+	viewsTxt := extractText(viewsRes)
+	if err != nil || viewsRes.IsError || !strings.Contains(viewsTxt, "Rahul Sharma") || !strings.Contains(viewsTxt, "💚 liked") || !strings.Contains(viewsTxt, "Priya") {
+		t.Fatalf("expected merged viewers and likes in status_views, got err=%v body:\n%s", err, viewsTxt)
+	}
+
+	// Non-own status ID returns clear explanation.
+	peerViewsRes, err := mcp.CallTool(ctx, ts.URL+"/mcp", tokens.Full, "wa_manage", map[string]any{"action": "status_views", "message_id": "st_peer_1"})
+	if err != nil || !peerViewsRes.IsError || !strings.Contains(extractText(peerViewsRes), "only provides viewer lists for your own") {
+		t.Fatalf("expected error for peer status_views, got err=%v isErr=%v body=%s", err, peerViewsRes.IsError, extractText(peerViewsRes))
+	}
+}

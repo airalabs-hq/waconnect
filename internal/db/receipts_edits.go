@@ -122,3 +122,174 @@ func (d *DB) ReceiptsForMessages(ctx context.Context, chatJID string, msgIDs []s
 	}
 	return out
 }
+
+// StatusView records a contact's read/played view receipt on a WhatsApp Status update.
+type StatusView struct {
+	ViewerJID  string `json:"viewer_jid"`
+	ViewerName string `json:"viewer_name,omitempty"`
+	Status     string `json:"status"` // "read" or "played"
+	Timestamp  int64  `json:"timestamp"`
+}
+
+// StatusReaction records an emoji reaction (e.g. 💚 like) on a WhatsApp Status update.
+type StatusReaction struct {
+	SenderJID  string `json:"sender_jid"`
+	SenderName string `json:"sender_name,omitempty"`
+	Emoji      string `json:"emoji"`
+	Timestamp  int64  `json:"timestamp"`
+}
+
+// StatusViewsForIDs batch-fetches read/played status views for the given Status IDs,
+// resolving LIDs and contact names while filtering explicitly blocked contacts.
+func (d *DB) StatusViewsForIDs(ctx context.Context, statusIDs []string) map[string][]StatusView {
+	if len(statusIDs) == 0 || d.IsBlocked("status@broadcast") {
+		return nil
+	}
+	seen := make(map[string]bool, len(statusIDs))
+	ph := make([]string, 0, minInt(len(statusIDs), 200))
+	args := make([]any, 0, minInt(len(statusIDs), 200)+1)
+	args = append(args, "status@broadcast")
+	for _, id := range statusIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ph = append(ph, "?")
+		args = append(args, id)
+		if len(ph) == 200 {
+			break
+		}
+	}
+	if len(ph) == 0 {
+		return nil
+	}
+	rows, err := d.r.QueryContext(ctx, fmt.Sprintf(`
+		SELECT msg_id, reader_jid, reader_name, status, timestamp
+		FROM message_receipts
+		WHERE chat_jid = ? AND msg_id IN (%s) AND status IN ('read', 'played')
+		ORDER BY timestamp ASC, reader_jid ASC
+	`, strings.Join(ph, ",")), args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	out := make(map[string][]StatusView)
+	idxByMsg := make(map[string]map[string]int)
+	for rows.Next() {
+		var msgID, rawJID, rawName, status string
+		var ts int64
+		if rows.Scan(&msgID, &rawJID, &rawName, &status, &ts) != nil {
+			continue
+		}
+		resolved := d.ResolveLID(strings.TrimSpace(rawJID))
+		if resolved == "" || d.IsExplicitlyBlocked(resolved) {
+			continue
+		}
+		name := d.resolveVoterName(resolved, rawName)
+		byViewer := idxByMsg[msgID]
+		if byViewer == nil {
+			byViewer = make(map[string]int)
+			idxByMsg[msgID] = byViewer
+		}
+		if pos, exists := byViewer[resolved]; exists {
+			cur := out[msgID][pos]
+			if receiptRank(status) > receiptRank(cur.Status) {
+				cur.Status = status
+			}
+			if ts > cur.Timestamp {
+				cur.Timestamp = ts
+			}
+			if cur.ViewerName == "" || strings.Contains(cur.ViewerName, "@") {
+				cur.ViewerName = name
+			}
+			out[msgID][pos] = cur
+			continue
+		}
+		byViewer[resolved] = len(out[msgID])
+		out[msgID] = append(out[msgID], StatusView{
+			ViewerJID:  resolved,
+			ViewerName: name,
+			Status:     status,
+			Timestamp:  ts,
+		})
+	}
+	return out
+}
+
+// StatusReactionsForIDs batch-fetches emoji likes/reactions targeting the given Status IDs,
+// resolving LIDs and contact names while filtering explicitly blocked contacts.
+func (d *DB) StatusReactionsForIDs(ctx context.Context, statusIDs []string) map[string][]StatusReaction {
+	if len(statusIDs) == 0 || d.IsBlocked("status@broadcast") {
+		return nil
+	}
+	seen := make(map[string]bool, len(statusIDs))
+	ph := make([]string, 0, minInt(len(statusIDs), 200))
+	args := make([]any, 0, minInt(len(statusIDs), 200))
+	for _, id := range statusIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ph = append(ph, "?")
+		args = append(args, id)
+		if len(ph) == 200 {
+			break
+		}
+	}
+	if len(ph) == 0 {
+		return nil
+	}
+	rows, err := d.r.QueryContext(ctx, fmt.Sprintf(`
+		SELECT target_msg_id, sender_jid, sender_name, emoji, timestamp
+		FROM reactions
+		WHERE target_msg_id IN (%s) AND emoji != ''
+		ORDER BY timestamp ASC, sender_jid ASC
+	`, strings.Join(ph, ",")), args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	out := make(map[string][]StatusReaction)
+	idxByMsg := make(map[string]map[string]int)
+	for rows.Next() {
+		var msgID, rawJID, rawName, emoji string
+		var ts int64
+		if rows.Scan(&msgID, &rawJID, &rawName, &emoji, &ts) != nil || emoji == "" {
+			continue
+		}
+		resolved := d.ResolveLID(strings.TrimSpace(rawJID))
+		if resolved == "" || d.IsExplicitlyBlocked(resolved) {
+			continue
+		}
+		name := d.resolveVoterName(resolved, rawName)
+		bySender := idxByMsg[msgID]
+		if bySender == nil {
+			bySender = make(map[string]int)
+			idxByMsg[msgID] = bySender
+		}
+		if pos, exists := bySender[resolved]; exists {
+			cur := out[msgID][pos]
+			if ts >= cur.Timestamp {
+				cur.Emoji = emoji
+				cur.Timestamp = ts
+			}
+			if cur.SenderName == "" || strings.Contains(cur.SenderName, "@") {
+				cur.SenderName = name
+			}
+			out[msgID][pos] = cur
+			continue
+		}
+		bySender[resolved] = len(out[msgID])
+		out[msgID] = append(out[msgID], StatusReaction{
+			SenderJID:  resolved,
+			SenderName: name,
+			Emoji:      emoji,
+			Timestamp:  ts,
+		})
+	}
+	return out
+}

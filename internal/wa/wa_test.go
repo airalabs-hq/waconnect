@@ -616,8 +616,8 @@ func TestV10ReactionsEventRSVPDeleteForMeAndAppStateHandlers(t *testing.T) {
 		t.Fatalf("expected synced label with 1 chat, got %+v", lbls)
 	}
 	mgr.handleEvent(&events.DeleteForMe{ChatJID: chatJID, MessageID: "msg_1"})
-	if m, _ := d.GetMessage(ctx, chatJID.String(), "msg_1"); m != nil {
-		t.Fatalf("expected msg_1 deleted by DeleteForMe event, got %+v", m)
+	if m, _ := d.GetMessage(ctx, chatJID.String(), "msg_1"); m == nil || m.MsgType != "deleted" || m.Body != "[deleted for me]" || m.OriginalBody != "Lunch at 1?" {
+		t.Fatalf("expected msg_1 preserved as [deleted for me] with OriginalBody='Lunch at 1?', got %+v", m)
 	}
 }
 

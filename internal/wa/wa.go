@@ -1373,7 +1373,7 @@ func (m *Manager) handleEvent(rawEvt any) {
 	case *events.DeleteForMe:
 		if m.db != nil && evt.MessageID != "" {
 			if chatJID := m.normalizeJID(ctx, evt.ChatJID, nil); chatJID != "" {
-				_ = m.db.DeleteMessageLocal(ctx, chatJID, evt.MessageID)
+				_ = m.db.MarkMessageDeletedForMe(ctx, chatJID, evt.MessageID)
 			}
 		}
 
@@ -2173,8 +2173,97 @@ func (m *Manager) ingestHistorySync(ctx context.Context, evt *events.HistorySync
 	if callMsgs := m.extractHistoryCallLogs(ctx, evt.Data.GetCallLogRecords(), localLIDs); len(callMsgs) > 0 {
 		batch.Messages = append(batch.Messages, callMsgs...)
 	}
+	type statusReceiptRec struct {
+		statusID  string
+		viewerJID string
+		status    string
+		ts        int64
+	}
+	var syncedStatuses []db.StatusUpdate
+	var statusReceipts []statusReceiptRec
+	if cli != nil {
+		ownJID, ownLID := m.ownJIDStrings()
+		for _, webMsg := range evt.Data.GetStatusV3Messages() {
+			if webMsg == nil {
+				continue
+			}
+			parsed, err := cli.ParseWebMessage(types.StatusBroadcastJID, webMsg)
+			if err != nil || parsed == nil || parsed.Message == nil {
+				continue
+			}
+			statusID := strings.TrimSpace(parsed.Info.ID)
+			if statusID == "" {
+				continue
+			}
+			m.recordAltLIDPair(ctx, parsed.Info.Sender, parsed.Info.SenderAlt, localLIDs)
+			isVO := parsed.IsViewOnce || parsed.IsViewOnceV2 || parsed.IsViewOnceV2Extension || isViewOnceWrapped(parsed.RawMessage)
+			msgType, body, caption, mime, _, _, media, skip := extractContentWithFlags(parsed.Message, isVO)
+			ts := parsed.Info.Timestamp.Unix()
+			if ts <= 0 {
+				ts = time.Now().Unix()
+			}
+			if !skip {
+				senderJID := m.normalizeJID(ctx, parsed.Info.Sender, localLIDs)
+				if senderJID == "" && parsed.Info.IsFromMe {
+					senderJID = ownJID
+				}
+				senderName := parsed.Info.PushName
+				if parsed.Info.IsFromMe {
+					senderName = "Me"
+				} else if senderName == "" {
+					senderName = senderJID
+				}
+				syncedStatuses = append(syncedStatuses, db.StatusUpdate{
+					ID: statusID, SenderJID: senderJID, SenderName: senderName,
+					FromMe: parsed.Info.IsFromMe, Timestamp: ts, MsgType: msgType,
+					Body: body, MediaCaption: caption, MediaMime: mime,
+					MediaDirectPath: media.directPath, MediaKey: media.mediaKey,
+					MediaEncSHA256: media.encSHA256, MediaSHA256: media.fileSHA256,
+					MediaFileLength: media.fileLength,
+				})
+			}
+			if embedded := m.extractHistoryEmbeddedReactions(ctx, "status@broadcast", statusID, ts, webMsg.GetReactions(), localLIDs); len(embedded) > 0 {
+				batch.Reactions = append(batch.Reactions, embedded...)
+			}
+			for _, ur := range webMsg.GetUserReceipt() {
+				if ur == nil {
+					continue
+				}
+				rawViewer := strings.TrimSpace(ur.GetUserJID())
+				if rawViewer == "" {
+					continue
+				}
+				vJID, pErr := types.ParseJID(rawViewer)
+				if pErr != nil {
+					continue
+				}
+				viewer := m.normalizeJID(ctx, vJID, localLIDs)
+				if viewer == "" || viewer == ownJID || viewer == ownLID {
+					continue
+				}
+				var st string
+				var rTS int64
+				if pTS := ur.GetPlayedTimestamp(); pTS > 0 {
+					st, rTS = "played", pTS
+				} else if rdTS := ur.GetReadTimestamp(); rdTS > 0 {
+					st, rTS = "read", rdTS
+				} else {
+					continue
+				}
+				statusReceipts = append(statusReceipts, statusReceiptRec{
+					statusID: statusID, viewerJID: viewer, status: st, ts: rTS,
+				})
+			}
+		}
+	}
 	_ = m.db.UpsertBatch(ctx, batch)
 	if m.db != nil {
+		for _, st := range syncedStatuses {
+			_ = m.db.UpsertStatus(ctx, st)
+		}
+		for _, sr := range statusReceipts {
+			_ = m.db.UpsertMessageReceipts(ctx, "status@broadcast", []string{sr.statusID}, sr.viewerJID, "", sr.status, sr.ts)
+		}
 		for _, eu := range ephUpdates {
 			_ = m.db.SetChatEphemeral(ctx, eu.chatJID, eu.secs)
 		}

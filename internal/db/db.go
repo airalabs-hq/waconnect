@@ -2953,8 +2953,46 @@ func (d *DB) UpdateMessageBody(ctx context.Context, chatJID, msgID, newBody stri
 }
 
 func (d *DB) MarkMessageDeleted(ctx context.Context, chatJID, msgID string) error {
+	return d.markMessageDeletedWithLabel(ctx, chatJID, msgID, "[deleted]")
+}
+
+// MarkMessageDeletedForMe preserves a deleted-for-me message's prior content in original_body
+// and marks it as '[deleted for me]' instead of dropping the row from local history.
+func (d *DB) MarkMessageDeletedForMe(ctx context.Context, chatJID, msgID string) error {
+	return d.markMessageDeletedWithLabel(ctx, chatJID, msgID, "[deleted for me]")
+}
+
+func (d *DB) markMessageDeletedWithLabel(ctx context.Context, chatJID, msgID, label string) error {
 	resolved := d.ResolveLID(chatJID)
-	if _, err := d.w.ExecContext(ctx, `UPDATE messages SET body = '[deleted]', media_caption = '', msg_type = 'deleted' WHERE chat_jid = ? AND id = ?`, resolved, msgID); err != nil {
+	msgID = strings.TrimSpace(msgID)
+	if resolved == "" || msgID == "" {
+		return nil
+	}
+	if _, err := d.w.ExecContext(ctx, `
+		UPDATE messages
+		SET original_body = CASE
+				WHEN msg_type = 'deleted' THEN original_body
+				WHEN body != '' AND body NOT IN ('[deleted]', '[deleted for me]') THEN
+					CASE
+						WHEN original_body != '' AND original_body != body THEN body || ' (originally: ' || original_body || ')'
+						WHEN msg_type NOT IN ('', 'text') THEN '[' || msg_type || '] ' || body
+						ELSE body
+					END
+				WHEN media_caption != '' THEN
+					CASE
+						WHEN original_body != '' AND original_body != media_caption THEN '[' || msg_type || '] ' || media_caption || ' (originally: ' || original_body || ')'
+						ELSE '[' || msg_type || '] ' || media_caption
+					END
+				WHEN media_filename != '' THEN '[' || msg_type || ': ' || media_filename || ']'
+				WHEN transcript != '' THEN '[' || msg_type || '] ' || transcript
+				WHEN msg_type NOT IN ('', 'text', 'deleted') THEN '[' || msg_type || ']'
+				ELSE original_body
+			END,
+			body = CASE WHEN msg_type = 'deleted' AND body = '[deleted]' THEN body ELSE ? END,
+			media_caption = '',
+			msg_type = 'deleted'
+		WHERE chat_jid = ? AND id = ?
+	`, label, resolved, msgID); err != nil {
 		return err
 	}
 	d.refreshChatPreviewIfLatest(ctx, resolved, msgID)
@@ -4113,6 +4151,40 @@ func (d *DB) DeleteStatusLocal(ctx context.Context, id string) error {
 	return err
 }
 
+// ListOwnStatuses returns your own posted WhatsApp Status updates since afterTS (newest first).
+func (d *DB) ListOwnStatuses(ctx context.Context, afterTS int64, limit int) ([]StatusUpdate, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 10
+	}
+	if d.IsBlocked("status@broadcast") {
+		return []StatusUpdate{}, nil
+	}
+	rows, err := d.r.QueryContext(ctx, `
+		SELECT id, sender_jid, sender_name, from_me, timestamp, msg_type, body, media_caption, media_mime
+		FROM statuses
+		WHERE from_me = 1 AND timestamp >= ?
+		ORDER BY timestamp DESC LIMIT ?
+	`, afterTS, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []StatusUpdate
+	for rows.Next() {
+		var s StatusUpdate
+		var fromMe int
+		if rows.Scan(&s.ID, &s.SenderJID, &s.SenderName, &fromMe, &s.Timestamp, &s.MsgType, &s.Body, &s.MediaCaption, &s.MediaMime) != nil {
+			continue
+		}
+		s.FromMe = fromMe != 0
+		s.SenderName = "Me"
+		s.Body = RedactOTP(s.Body)
+		s.MediaCaption = RedactOTP(s.MediaCaption)
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
 // ListStatuses returns recent WhatsApp Status updates (respecting privacy firewall and OTP redaction).
 func (d *DB) ListStatuses(ctx context.Context, senderJID string, afterTS int64, limit int) ([]StatusUpdate, error) {
 	if limit <= 0 || limit > 100 {
@@ -4677,7 +4749,8 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 				if !strings.Contains(foldAccents(m.Body), qFold) &&
 					!strings.Contains(foldAccents(m.MediaCaption), qFold) &&
 					!strings.Contains(foldAccents(m.MediaFilename), qFold) &&
-					!strings.Contains(foldAccents(m.Transcript), qFold) {
+					!strings.Contains(foldAccents(m.Transcript), qFold) &&
+					!strings.Contains(foldAccents(m.OriginalBody), qFold) {
 					continue
 				}
 				m.FromMe = fromMe != 0
@@ -4699,6 +4772,61 @@ func (d *DB) SearchMessages(ctx context.Context, opt SearchOptions) ([]SearchHit
 					d.resolveMessageDisplayLocked(&msgs[i])
 				}
 				d.mu.RUnlock()
+			}
+		}
+	}
+	if err == nil && q != "" {
+		// Also match preserved pre-delete/pre-edit original_body (not indexed in messages_fts).
+		qFold := foldAccents(q)
+		origConds := append([]string{"m.original_body != ''"}, conds[1:]...)
+		origSQL := fmt.Sprintf(`
+			SELECT m.chat_jid, m.id, m.sender_jid, m.sender_name, m.from_me, m.timestamp,
+			       m.msg_type, m.body, m.media_caption, m.media_mime, m.media_filename, m.transcript, m.reply_to_id, m.reply_sender, m.reply_preview, m.edited, m.original_body, m.starred, m.receipt_status, m.pinned_until, m.kept
+			FROM messages m
+			WHERE %s ORDER BY m.timestamp DESC
+		`, strings.Join(origConds, " AND "))
+		if oRows, oErr := d.r.QueryContext(ctx, origSQL, args[1:]...); oErr == nil {
+			seenKey := make(map[string]bool, len(msgs))
+			for i := range msgs {
+				seenKey[msgs[i].ChatJID+"\x00"+msgs[i].ID] = true
+			}
+			var extra []Message
+			for oRows.Next() {
+				var m Message
+				var fromMe, edited, starred, kept int
+				if oRows.Scan(&m.ChatJID, &m.ID, &m.SenderJID, &m.SenderName, &fromMe, &m.Timestamp,
+					&m.MsgType, &m.Body, &m.MediaCaption, &m.MediaMime, &m.MediaFilename, &m.Transcript, &m.ReplyToID, &m.ReplySender, &m.ReplyPreview, &edited, &m.OriginalBody, &starred, &m.ReceiptStatus, &m.PinnedUntil, &kept) != nil {
+					break
+				}
+				if seenKey[m.ChatJID+"\x00"+m.ID] || !strings.Contains(foldAccents(m.OriginalBody), qFold) {
+					continue
+				}
+				m.FromMe = fromMe != 0
+				m.Edited = edited != 0
+				m.Starred = starred != 0
+				m.Kept = kept != 0
+				extra = append(extra, m)
+				if len(extra) >= fetchLimit {
+					break
+				}
+			}
+			_ = oRows.Close()
+			if len(extra) > 0 {
+				d.mu.RLock()
+				for i := range extra {
+					d.resolveMessageDisplayLocked(&extra[i])
+				}
+				d.mu.RUnlock()
+				msgs = append(msgs, extra...)
+				sort.Slice(msgs, func(i, j int) bool {
+					if msgs[i].Timestamp != msgs[j].Timestamp {
+						return msgs[i].Timestamp > msgs[j].Timestamp
+					}
+					return msgs[i].ID > msgs[j].ID
+				})
+				if len(msgs) > fetchLimit {
+					msgs = msgs[:fetchLimit]
+				}
 			}
 		}
 	}

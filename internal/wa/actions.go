@@ -2012,7 +2012,7 @@ func (m *Manager) ManageChat(ctx context.Context, req ManageChatReq) (string, er
 			return "", fmt.Errorf("delete_for_me failed: %w", err)
 		}
 		if m.db != nil {
-			_ = m.db.DeleteMessageLocal(ctx, canonical, msgID)
+			_ = m.db.MarkMessageDeletedForMe(ctx, canonical, msgID)
 		}
 		return fmt.Sprintf("Deleted message %s for you in %s", msgID, canonical), nil
 
